@@ -305,7 +305,9 @@ def write_geotiff(
         try:
             band = dataset.GetRasterBand(1)
             if nodata is not None:
-                band.SetNoDataValue(float(nodata))
+                band.SetNoDataValue(
+                    int(nodata) if type_code in (gdal.GDT_Int64, gdal.GDT_UInt64) else float(nodata)
+                )
             band.WriteArray(array)
             dataset.SetGeoTransform(tuple(float(v) for v in geotransform))
             if projection:

@@ -1,0 +1,317 @@
+"""Warp single-band rasters onto the affine grid of a model clone."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from itertools import batched, chain
+from pathlib import Path
+
+import numpy as np
+from osgeo import gdal, osr
+
+from .._paths import PathInput, as_path
+from ..configuration.output_raster_base import same_crs
+from ._io import (
+    PreprocessingError,
+    RasterData,
+    ValueScale,
+    _gdal,
+    check_no_collisions,
+    check_not_manifest,
+    check_same_geometry,
+    natural_sorted,
+    read_raster,
+    remove_stale_manifest,
+    write_geotiff,
+    write_manifest,
+)
+
+
+class AlignmentArgumentError(PreprocessingError):
+    """An alignment argument is missing or conflicts with raster metadata."""
+
+    def __init__(self, parameter: str, message: str) -> None:
+        super().__init__(parameter, message)
+        self.parameter = parameter
+        self.message = message
+
+    def __str__(self) -> str:
+        return self.message
+
+
+def _projection(embedded: str, supplied: str | None, label: str) -> str:
+    if supplied is None:
+        return embedded
+    srs = osr.SpatialReference()
+    try:
+        status = srs.SetFromUserInput(supplied)
+    except RuntimeError as exc:
+        raise PreprocessingError(f"Invalid {label} CRS: {supplied}.") from exc
+    if status != 0:
+        raise PreprocessingError(f"Invalid {label} CRS: {supplied}.")
+    if embedded and not srs.IsSame(osr.SpatialReference(wkt=embedded)):
+        raise PreprocessingError(f"The supplied {label} CRS conflicts with the embedded CRS.")
+    return embedded or srs.ExportToWkt()
+
+
+def _resampling(dataset, scale: ValueScale | None, method: str | None) -> str:
+    tag = dataset.GetMetadataItem("PCRASTER_VALUESCALE")
+    if tag:
+        # GDAL calls PCRaster's directional scale VS_DIRECTION.
+        tagged = (
+            ValueScale.DIRECTIONAL
+            if tag == "VS_DIRECTION"
+            else ValueScale(tag.removeprefix("VS_").lower())
+        )
+        if scale is not None and scale != tagged:
+            raise AlignmentArgumentError(
+                "value_scale",
+                f"The source is {tagged}, conflicting with the requested {scale} value scale.",
+            )
+        scale = tagged
+    scale = ValueScale(scale or ValueScale.SCALAR)
+    if scale == ValueScale.LDD:
+        raise PreprocessingError("An LDD cannot be resampled. Derive it from the aligned DEM.")
+    choices = ("nearest", "mode")
+    if scale == ValueScale.SCALAR:
+        choices = ("bilinear", "cubic", "average", *choices)
+    if method is None:
+        return choices[0]
+    if method not in choices:
+        raise PreprocessingError(f"Resampling {scale} data requires one of {', '.join(choices)}.")
+    return method
+
+
+def _check_coverage(source, clone: RasterData, projection: str) -> None:
+    # In a different CRS the clone edges can curve in source pixel space.
+    # Test every boundary pixel vertex, independently of the band's no-data mask.
+    options = ["SRC_METHOD=GEOTRANSFORM"]
+    if projection:
+        options.extend([f"SRC_SRS={projection}", f"DST_SRS={clone.projection}"])
+    transform = gdal.Transformer(source, None, options)
+    west, dx, _, north, _, dy = clone.geotransform
+    east, south = west + clone.cols * dx, north + clone.rows * dy
+    boundary = chain(
+        ((west + i * dx, y) for i in range(clone.cols + 1) for y in (north, south)),
+        ((x, north + j * dy) for j in range(1, clone.rows) for x in (west, east)),
+    )
+    if projection and projection != clone.projection and not same_crs(projection, clone.projection):
+        # A projected grid can enclose a singularity (e.g. the pole) while
+        # every point on its perimeter is inside the source raster.
+        centers = (
+            (west + (col + 0.5) * dx, north + (row + 0.5) * dy)
+            for row in range(clone.rows)
+            for col in range(clone.cols)
+        )
+        boundary = chain(boundary, centers)
+    # Inverse CRS and affine round trips may place an edge a fraction of a
+    # millionth of a source pixel outside an otherwise coincident boundary.
+    tolerance = 1e-7
+    for points in batched(boundary, 4096):
+        pixels, success = transform.TransformPoints(True, points)
+        if not all(success) or any(
+            not (
+                -tolerance <= x <= source.RasterXSize + tolerance
+                and -tolerance <= y <= source.RasterYSize + tolerance
+            )
+            for x, y, _ in pixels
+        ):
+            raise PreprocessingError(f"{source.GetDescription()} does not cover the clone extent.")
+
+
+def _warp_source(source, method: str):
+    """Normalize missing samples and encode labels that GDAL would round."""
+    band = source.GetRasterBand(1)
+    if gdal.DataTypeIsComplex(band.DataType):
+        raise PreprocessingError("Alignment requires real-valued raster data.")
+    if band.GetScale() not in (None, 1) or band.GetOffset() not in (None, 0):
+        raise PreprocessingError("Unpack the source scale and offset before alignment.")
+
+    # Mode compares wide values as float32. Nearest can also round 64-bit
+    # integer identifiers when GDAL converts them to its working type.
+    encode = (method == "mode" and gdal.GetDataTypeSize(band.DataType) > 16) or (
+        method == "nearest" and band.DataType in (gdal.GDT_Int64, gdal.GDT_UInt64)
+    )
+    explicit_mask = band.GetMaskFlags() not in (gdal.GMF_ALL_VALID, gdal.GMF_NODATA)
+    if (
+        not encode
+        and not explicit_mask
+        and band.DataType
+        not in (gdal.GDT_Float32, gdal.GDT_Float64, gdal.GDT_Int64, gdal.GDT_UInt64)
+    ):
+        return source, None
+
+    values = band.ReadAsArray()
+    valid = np.isfinite(values)
+    if (sentinel := band.GetNoDataValue()) is not None:
+        valid &= values != sentinel
+    if explicit_mask:
+        valid &= band.GetMaskBand().ReadAsArray() != 0
+    if encode:
+        labels, indices = np.unique(values[valid], return_inverse=True)
+        if labels.size > 2**24 and method == "mode":
+            raise PreprocessingError("Too many distinct classes for GDAL mode. Use nearest.")
+        samples = np.zeros(values.shape, dtype=np.uint32)
+        samples[valid] = indices.ravel() + 1
+        dtype, missing = gdal.GDT_UInt32, 0
+    else:
+        labels = None
+        samples = values.astype(np.float64, copy=False)
+        samples[~valid] = np.nan
+        dtype, missing = gdal.GDT_Float64, float("nan")
+    prepared = gdal.GetDriverByName("MEM").Create(
+        "", source.RasterXSize, source.RasterYSize, 1, dtype
+    )
+    prepared.SetGeoTransform(source.GetGeoTransform())
+    prepared.GetRasterBand(1).WriteArray(samples)
+    prepared.GetRasterBand(1).SetNoDataValue(missing)
+    return prepared, labels
+
+
+def _warp(source, clone: RasterData, method: str, projection: str) -> RasterData:
+    nodata = source.GetRasterBand(1).GetNoDataValue()
+    prepared, labels = _warp_source(source, method)
+    # A pre-created target keeps even non-round origins and pixel sizes exact.
+    # NaN distinguishes gaps from valid interpolated values equal to the old sentinel.
+    warped = gdal.GetDriverByName("MEM").Create("", clone.cols, clone.rows, 1, gdal.GDT_Float64)
+    warped.SetGeoTransform(clone.geotransform)
+    warped.SetProjection(clone.projection)
+    warped.GetRasterBand(1).SetNoDataValue(float("nan"))
+    gdal.Warp(
+        warped,
+        prepared,
+        srcSRS=projection or None,
+        dstSRS=clone.projection or None,
+        resampleAlg="near" if method == "nearest" else method,
+        errorThreshold=0,
+        warpOptions=["INIT_DEST=NO_DATA"],
+        overviewLevel="NONE",
+        transformerOptions=["SRC_METHOD=GEOTRANSFORM"],
+        # Horizontal alignment must leave cell values alone even when the
+        # input or target CRS includes a vertical reference.
+        options=["-novshift"]
+        if any(
+            crs and osr.SpatialReference(wkt=crs).GetAxesCount() > 2
+            for crs in (projection, clone.projection)
+        )
+        else [],
+    )
+    result = warped.ReadAsArray()
+    valid = np.isfinite(result)
+    if labels is not None:
+        # Preserve the original class dtype, including large integer identifiers.
+        restored = np.zeros(result.shape, dtype=labels.dtype)
+        restored[valid] = labels[result[valid].astype(np.intp) - 1]
+        result = restored
+    if nodata is not None:
+        if result.dtype.kind in "iu":
+            limits = np.iinfo(result.dtype)
+            if not (limits.min <= nodata <= limits.max and nodata == int(nodata)):
+                nodata = None
+        else:
+            # Compare against the sentinel the floating-point output can store.
+            nodata = float(nodata)
+    if nodata is not None and np.any(result[valid] == nodata):
+        # Interpolation produced the sentinel as a legitimate measurement.
+        nodata = None
+    if not valid.all():
+        if nodata is None:
+            if labels is not None and labels.dtype in (np.int64, np.uint64):
+                # The source has an explicit mask instead of a sentinel. Use
+                # a free integer label so no class needs a lossy float cast.
+                nodata = int(labels[0]) - 1 if labels.size else 0
+                if nodata < np.iinfo(labels.dtype).min:
+                    nodata = int(labels[-1]) + 1
+                if nodata > np.iinfo(labels.dtype).max:
+                    raise PreprocessingError("Masked 64-bit class IDs need a source no-data value.")
+            else:
+                result = result.astype(np.float64, copy=False)
+                nodata = float("nan")
+        result[~valid] = nodata
+    return RasterData(result, nodata, warped.GetGeoTransform(), warped.GetProjection())
+
+
+def align(
+    input_path: PathInput,
+    clone: PathInput,
+    output_dir: PathInput,
+    value_scale: ValueScale | None = None,
+    resampling: str | None = None,
+    source_crs: str | None = None,
+    clone_crs: str | None = None,
+) -> list[Path]:
+    """Align a raster or directory of rasters to a north-up clone and write GeoTIFFs."""
+    path, reference_path, destination = map(as_path, (input_path, clone, output_dir))
+    directory = path.is_dir()
+    files = (
+        natural_sorted(
+            p
+            for p in path.iterdir()
+            if p.is_file() and p.suffix.lower() in (".tif", ".tiff", ".map")
+        )
+        if directory
+        else [path]
+    )
+    if not files:
+        raise PreprocessingError(f"No raster files in {path}.")
+    targets = [(p, destination / f"{p.stem}.tif") for p in files]
+    check_no_collisions(targets)
+    protected = {p.resolve() for p in [*files, reference_path]}
+    if any(target.resolve() in protected for _, target in targets):
+        raise PreprocessingError(
+            "An output would overwrite an input or the clone. Choose another directory."
+        )
+    for _, target in targets:
+        if any(Path(f"{target}{ext}").exists() for ext in (".msk", ".ovr", ".aux.xml")):
+            raise PreprocessingError(
+                f"{target} has GDAL sidecar files. Choose a clean output path."
+            )
+    reference = read_raster(reference_path)
+    if reference.is_rotated or reference.cell_size <= 0 or reference.geotransform[5] >= 0:
+        raise PreprocessingError("Alignment requires a north-up clone.")
+    reference = replace(reference, projection=_projection(reference.projection, clone_crs, "clone"))
+    if directory:
+        check_not_manifest(reference_path, destination, "The clone")
+        remove_stale_manifest(destination)
+    # Series members commonly share an affine grid. Coverage depends only on
+    # that geometry and the effective CRS, so check each source grid once.
+    covered_grids = set()
+    for file, target in targets:
+        if not file.is_file():
+            raise FileNotFoundError(f"Raster not found: {file}")
+        try:
+            with _gdal().OpenEx(str(file), gdal.OF_RASTER) as dataset:
+                if (
+                    dataset.RasterCount != 1
+                    or dataset.GetGeoTransform(can_return_null=True) is None
+                ):
+                    raise PreprocessingError(
+                        f"{file} must be a single-band raster with an affine transform."
+                    )
+                method = _resampling(dataset, value_scale, resampling)
+                projection = _projection(dataset.GetProjection(), source_crs, "source")
+                if bool(projection) != bool(reference.projection):
+                    missing = "clone" if projection else "source"
+                    raise AlignmentArgumentError(
+                        f"{missing}_crs",
+                        f"{file}: supply the missing {missing} CRS to align these grids.",
+                    )
+                grid = (
+                    dataset.RasterXSize,
+                    dataset.RasterYSize,
+                    dataset.GetGeoTransform(),
+                    projection,
+                )
+                if grid not in covered_grids:
+                    _check_coverage(dataset, reference, projection)
+                    covered_grids.add(grid)
+                result = _warp(dataset, reference, method, projection)
+            check_same_geometry(reference, result, "align")
+            write_geotiff(
+                target, result.array, reference.geotransform, reference.projection, result.nodata
+            )
+        except RuntimeError as exc:
+            raise PreprocessingError(f"Cannot align {file}: {exc}") from exc
+    if directory:
+        write_manifest(destination, [(str(file), str(target)) for file, target in targets])
+    return [target for _, target in targets]

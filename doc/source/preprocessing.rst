@@ -298,3 +298,36 @@ To use this command, the following conditions must be met:
   back as missing;
 - ``map`` members are written on a north-up grid with square cells, the only
   geometry the PCRaster map format expresses.
+
+Align Rasters to the Clone Grid
+```````````````````````````````
+
+Use ``rubem preprocess align`` to put a source raster on the clone's coordinate reference system (CRS), origin, pixel size, and dimensions. The clone may be a north-up GeoTIFF or PCRaster map. Its cells define the grid, including cells where the clone has missing data.
+
+.. code-block:: console
+
+    rubem preprocess align soil.tif --clone clone.map --clone-crs EPSG:31983 --value-scale nominal -o aligned
+    rubem preprocess tif2map aligned/soil.tif --value-scale nominal -o maps
+
+    rubem preprocess align rainfall/ --clone clone.tif --resampling average -o rainfall_aligned
+    rubem preprocess tif2mapseries rainfall_aligned --clone clone.tif --prefix rain -o maps
+
+Python callers can use the same operation directly. The return value is the list of GeoTIFF paths written, in input order.
+
+.. code-block:: python
+
+    from rubem.preprocessing.alignment import align
+
+    rainfall_files = align("rainfall", "clone.tif", "rainfall_aligned", resampling="average")
+
+Use the CRS that describes the clone's existing coordinates. ``--clone-crs`` and ``--source-crs`` supply missing metadata. When both inputs have a CRS, the source is reprojected as needed. When neither has a CRS, the tool assumes the same local coordinate system. If only one has a CRS, supply the missing one.
+
+Set ``--value-scale`` for untagged class rasters. A PCRaster value-scale tag supplies the default when present. Other sources default to ``scalar``.
+
+- Scalar values default to ``bilinear``. Use ``average`` to aggregate continuous observations onto coarser cells, or choose ``cubic``, ``nearest``, or ``mode``.
+- Boolean, nominal, ordinal, and directional values default to ``nearest`` and also accept ``mode``. Both methods select existing values.
+- Derive an LDD from the aligned DEM. The command refuses to resample drainage directions.
+
+Inputs must be single-band rasters with an affine transform. Unpack bands with a scale or offset before alignment. Each source must cover the clone grid. The command rejects incomplete coverage and excludes source no-data and masked samples from resampling.
+
+A directory contributes its ``.tif``, ``.tiff``, and ``.map`` files in natural order. Each output is a GeoTIFF named after its source stem. Use a separate output directory. Each file is replaced atomically after geometry verification, and a directory run writes ``manifest.csv`` once every input succeeds.

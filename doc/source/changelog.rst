@@ -13,6 +13,7 @@ The format follows `Keep a Changelog <https://keepachangelog.com/en/1.1.0/>`__.
 Added
 `````
 
+- Added ``rubem preprocess align`` to reproject and resample a raster or directory onto the exact clone grid, with value-scale-aware resampling and checks for incomplete coverage (`#384 <https://github.com/LabSid-USP/RUBEM/issues/384>`__).
 - Added ``rubem calibrate``: a differential evolution (SciPy) over the free
   calibration parameters, with ``w3`` derived from the other two weights,
   minimizing ``1000 (100 (1 - NSE))^2`` on the station series of one output

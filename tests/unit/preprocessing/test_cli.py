@@ -70,3 +70,39 @@ class TestPreprocessCommand:
         assert error.value.code == 1
         assert "cannot be opened as a raster" in captured.err
         assert "Traceback" not in captured.err
+
+    @pytest.mark.unit
+    def test_align_prints_the_written_path(self, tmp_path, capsys, restore_logging):
+        config = write_synthetic_dataset(str(tmp_path))
+        dem = config["RASTERS"]["dem"]
+        out = tmp_path / "aligned"
+        main(["preprocess", "align", dem, "--clone", dem, "-o", str(out)])
+        [target] = out.glob("*.tif")
+        assert capsys.readouterr().out.strip() == str(target)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("missing", ["source", "clone"])
+    def test_align_names_the_missing_crs_option(self, missing, tmp_path, capsys, restore_logging):
+        import numpy as np
+
+        from rubem.preprocessing._io import write_geotiff
+
+        data = np.ones((1, 1))
+        grid = (0, 1, 0, 1, 0, -1)
+        bare = write_geotiff(tmp_path / "bare.tif", data, grid)
+        tagged = write_geotiff(tmp_path / "tagged.tif", data, grid, "EPSG:4326")
+        src, clone = (bare, tagged) if missing == "source" else (tagged, bare)
+        with pytest.raises(SystemExit) as error:
+            main(
+                [
+                    "preprocess",
+                    "align",
+                    str(src),
+                    "--clone",
+                    str(clone),
+                    "-o",
+                    str(tmp_path / "out"),
+                ]
+            )
+        assert error.value.code == 1
+        assert f"--{missing}-crs" in capsys.readouterr().err

@@ -1,0 +1,210 @@
+import csv
+
+import numpy as np
+import pytest
+
+from rubem.configuration.output_raster_base import same_crs
+from rubem.preprocessing._io import (
+    PreprocessingError,
+    ValueScale,
+    read_raster,
+    write_geotiff,
+    write_pcraster_map,
+)
+from rubem.preprocessing.alignment import align
+
+pytestmark = pytest.mark.unit
+TRANSFORM = (0.0, 500.0, 0.0, 1500.0, 0.0, -500.0)
+
+
+def _raster(path, array, transform=TRANSFORM, crs="", nodata=None):
+    return write_geotiff(path, np.asarray(array), transform, projection=crs, nodata=nodata)
+
+
+def test_bilinear_aligns_shifted_nonround_origin(tmp_path):
+    src = _raster(
+        tmp_path / "dem.tif", np.arange(16, dtype=np.int16).reshape(4, 4), (0.2, 1, 0, 4.2, 0, -1)
+    )
+    grid = (0.7, 1, 0, 3.7, 0, -1)
+    clone = _raster(tmp_path / "clone.tif", np.ones((2, 3)), grid)
+    [out] = align(src, clone, tmp_path / "out")
+    aligned = read_raster(out)
+    assert aligned.geotransform == grid
+    np.testing.assert_allclose(aligned.array, [[2.5, 3.5, 4.5], [6.5, 7.5, 8.5]])
+
+
+def test_fine_grid_averages_and_coarse_classes_repeat(tmp_path):
+    fine = _raster(tmp_path / "fine.tif", np.arange(16, dtype=np.uint8).reshape(4, 4))
+    coarse = _raster(tmp_path / "coarse.tif", [[1, 5], [2, 7]], (0, 1000, 0, 1500, 0, -1000))
+    [out] = align(fine, coarse, tmp_path / "out", resampling="average")
+    np.testing.assert_array_equal(read_raster(out).array, [[2.5, 4.5], [10.5, 12.5]])
+    [out] = align(coarse, fine, tmp_path / "out", value_scale=ValueScale.NOMINAL)
+    np.testing.assert_array_equal(
+        read_raster(out).array, np.repeat(np.repeat([[1, 5], [2, 7]], 2, axis=0), 2, axis=1)
+    )
+
+
+def test_reprojection_samples_expected_longitudes(tmp_path):
+    src = _raster(tmp_path / "degrees.tif", [[10, 20, 30, 40]], (-2, 1, 0, 1, 0, -2), "EPSG:4326")
+    clone = _raster(
+        tmp_path / "mercator.tif",
+        np.ones((1, 2)),
+        (-100000, 100000, 0, 50000, 0, -100000),
+        "EPSG:3857",
+    )
+    [out] = align(src, clone, tmp_path / "out", resampling="nearest")
+    aligned = read_raster(out)
+    assert same_crs(aligned.projection, read_raster(clone).projection)
+    np.testing.assert_array_equal(aligned.array, [[20, 30]])
+
+
+@pytest.mark.parametrize("missing", ["source", "clone"])
+def test_requires_crs_for_unlabelled_side(tmp_path, missing):
+    src = _raster(tmp_path / "src.tif", [[5]], crs="" if missing == "source" else "EPSG:3857")
+    clone = _raster(tmp_path / "clone.tif", [[0]], crs="" if missing == "clone" else "EPSG:3857")
+    with pytest.raises(PreprocessingError, match=f"missing {missing} CRS"):
+        align(src, clone, tmp_path / "out")
+    [out] = align(src, clone, tmp_path / "out", **{f"{missing}_crs": "EPSG:3857"})
+    assert read_raster(out).projection
+    with pytest.raises(PreprocessingError, match="conflicts"):
+        align(src, clone, tmp_path / "out", source_crs="EPSG:4326", clone_crs="EPSG:4326")
+
+
+@pytest.mark.parametrize(
+    "scale", [ValueScale.BOOLEAN, ValueScale.ORDINAL, ValueScale.NOMINAL, ValueScale.DIRECTIONAL]
+)
+def test_interpolation_refused_for_class_and_direction_scales(tmp_path, scale):
+    src = _raster(tmp_path / "source.tif", [[1]])
+    with pytest.raises(PreprocessingError, match="nearest, mode"):
+        align(src, src, tmp_path / "out", value_scale=scale, resampling="bilinear")
+
+
+def test_directional_pcraster_tag_selects_nearest(tmp_path):
+    values = np.array([[0.01, 6.2]])
+    directions = write_pcraster_map(
+        tmp_path / "direction.map", values, ValueScale.DIRECTIONAL, TRANSFORM
+    )
+    [out] = align(directions, directions, tmp_path / "out")
+    np.testing.assert_array_equal(read_raster(out).array, read_raster(directions).array)
+    with pytest.raises(PreprocessingError, match="nearest, mode"):
+        align(directions, directions, tmp_path / "out", resampling="average")
+
+
+def test_ldd_tag_is_honored_without_an_explicit_scale(tmp_path):
+    ldd = write_pcraster_map(tmp_path / "ldd.map", np.array([[5]]), ValueScale.LDD, TRANSFORM)
+    with pytest.raises(PreprocessingError, match="LDD"):
+        align(ldd, ldd, tmp_path / "out")
+
+
+def test_directory_writes_natural_order_manifest_and_refuses_partial_rerun(tmp_path):
+    src_dir, out = tmp_path / "rasters", tmp_path / "out"
+    a = _raster(src_dir / "soil2.tiff", [[1.0, -99.0]], nodata=-99)
+    b = _raster(src_dir / "soil10.tif", [[2.0, 3.0]])
+    clone = _raster(tmp_path / "clone.tif", [[0.0, 0.0]])
+    assert align(src_dir, clone, out) == [out / "soil2.tif", out / "soil10.tif"]
+    with (out / "manifest.csv").open(newline="") as f:
+        assert list(csv.reader(f)) == [
+            ["source", "target"],
+            [str(a), str(out / "soil2.tif")],
+            [str(b), str(out / "soil10.tif")],
+        ]
+    np.testing.assert_array_equal(read_raster(out / "soil2.tif").mask(), [[True, False]])
+    original = (out / "soil10.tif").read_bytes()
+    _raster(b, [[4.0, 5.0]], (0.1, 500, 0, 1500, 0, -500))
+    with pytest.raises(PreprocessingError, match="cover"):
+        align(src_dir, clone, out)
+    assert (out / "soil10.tif").read_bytes() == original
+    assert not (out / "manifest.csv").exists()
+
+
+@pytest.mark.unit
+def test_mask_and_nodata_are_both_excluded_from_average(tmp_path):
+    from osgeo import gdal
+
+    src = _raster(
+        tmp_path / "masked.tif", np.array([[20, -99], [10, 10]], dtype=np.int16), nodata=-99
+    )
+    with gdal.Open(str(src), gdal.GA_Update) as ds:
+        band = ds.GetRasterBand(1)
+        band.CreateMaskBand(gdal.GMF_PER_DATASET)
+        band.GetMaskBand().WriteArray(np.array([[0, 255], [255, 255]], dtype=np.uint8))
+    clone = _raster(tmp_path / "target.tif", np.ones((1, 1)), (0, 1000, 0, 1500, 0, -1000))
+    [output] = align(src, clone, tmp_path / "out", resampling="average")
+    assert read_raster(output).array.item() == 10
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("dtype, label", [(np.int32, 2**24 + 1), (np.int64, 2**53 + 1)])
+def test_mode_preserves_wide_class_ids_and_missing_samples(tmp_path, dtype, label):
+    nodata = int(np.iinfo(dtype).min)
+    values = np.array([[label, label + 2], [nodata, label]], dtype=dtype)
+    src = _raster(tmp_path / "classes.tif", values, nodata=nodata)
+    [output] = align(src, src, tmp_path / "out", value_scale=ValueScale.NOMINAL, resampling="mode")
+    aligned = read_raster(output)
+    assert aligned.nodata == nodata
+    np.testing.assert_array_equal(aligned.array, values)
+
+
+@pytest.mark.unit
+def test_reprojection_detects_interior_gap_at_pole(tmp_path):
+    src = _raster(
+        tmp_path / "latitude.tif", np.ones((89, 360)), (-180, 1, 0, 89, 0, -1), "EPSG:4326"
+    )
+    clone = _raster(
+        tmp_path / "polar.tif",
+        np.ones((16, 16)),
+        (-400000, 50000, 0, 400000, 0, -50000),
+        "EPSG:3413",
+    )
+    with pytest.raises(PreprocessingError, match="cover"):
+        align(src, clone, tmp_path / "out")
+
+
+@pytest.mark.unit
+def test_interpolated_sentinel_remains_a_valid_value(tmp_path):
+    src = _raster(tmp_path / "source.tif", np.array([[-1, 1, 0, 0]], dtype=np.int16), nodata=0)
+    clone = _raster(tmp_path / "clone.tif", np.ones((1, 2)), (0, 1000, 0, 1500, 0, -500))
+    [output] = align(src, clone, tmp_path / "out", resampling="average")
+    data = read_raster(output)
+    assert data.array[0, 0] == 0
+    np.testing.assert_array_equal(data.mask(), [[True, False]])
+
+
+@pytest.mark.unit
+def test_output_collision_and_stale_mask_leave_files_intact(tmp_path):
+    src = _raster(tmp_path / "source.tif", np.ones((2, 2)))
+    before = src.read_bytes()
+    with pytest.raises(PreprocessingError, match="overwrite"):
+        align(src, src, tmp_path)
+    assert src.read_bytes() == before
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "source.tif.msk").write_bytes(b"external mask")
+    with pytest.raises(PreprocessingError, match="sidecar"):
+        align(src, src, out)
+    assert not (out / "source.tif").exists()
+
+
+@pytest.mark.parametrize("dtype, sentinel", [(np.uint32, -9999), (np.int32, -9999.5)])
+def test_masked_classes_with_unrepresentable_source_sentinel(tmp_path, dtype, sentinel):
+    from osgeo import gdal
+
+    src = _raster(tmp_path / "classes.tif", np.array([[3, 4]], dtype=dtype), nodata=sentinel)
+    with gdal.Open(str(src), gdal.GA_Update) as ds:
+        ds.CreateMaskBand(gdal.GMF_PER_DATASET)
+        ds.GetRasterBand(1).GetMaskBand().WriteArray(np.array([[0, 255]], dtype=np.uint8))
+    [out] = align(src, src, tmp_path / "out", value_scale=ValueScale.NOMINAL, resampling="mode")
+    result = read_raster(out)
+    np.testing.assert_array_equal(result.mask(), [[False, True]])
+    assert result.array[0, 1] == 4
+
+
+def test_continuous_warp_masks_int64_sentinel_before_float_conversion(tmp_path):
+    value = 2**62
+    src = _raster(
+        tmp_path / "large.tif", np.array([[value, value + 1]], dtype=np.int64), nodata=value + 1
+    )
+    [out] = align(src, src, tmp_path / "out", resampling="average")
+    result = read_raster(out)
+    np.testing.assert_array_equal(result.mask(), [[True, False]])
+    assert result.array[0, 0] == value
