@@ -1,300 +1,221 @@
 Data Pre-processing
 ===================
 
-RUBEM model applications require data input at a specific format and quantity. This manual provides the steps for using the preprocessing scripts to prepare model data for the RUBEM model. The scripts described here are available in the `RUBEM repository on GitHub <https://github.com/LabSid-USP/RUBEM>`__. We recommend that you use a specific Conda environment for this step.
+Use ``rubem preprocess`` to inspect rasters and prepare inputs for the RUBEM
+model. See :doc:`fileformats` for the formats and PCRaster value scales the
+model expects.
 
-Conda Environment
-------------------
+Install the preprocessing extra
+-------------------------------
 
-A conda environment is used to run the scripts available for preprocessing. A :file:`conda_env.yml` file is available for creating the environment with necessary libraries and packages for running all scripts. For more details see the `related documentation. <https://conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html#creating-an-environment-from-an-environment-yml-file>`__
-
-Use the terminal or an Anaconda Prompt for the following steps:
-
-1. Create the environment from the environment.yml file:
-
-.. code-block:: console
-
-    conda env create -f conda_env.yml
-
-Activate the new environment:
+Follow :doc:`installation` to create and activate the RUBEM environment with
+PCRaster and GDAL. From the RUBEM source directory, install the package with
+the ``preprocessing`` extra, which supplies the kriging dependencies:
 
 .. code-block:: console
 
-    conda activate myenv
+   pip install ".[preprocessing]"
 
-Verify that the new environment was installed correctly:
+Run ``rubem preprocess --help`` to list the tools. Add ``--help`` after a
+subcommand, for example ``rubem preprocess tif2map --help``, to see its
+arguments and options.
 
-.. code-block:: console
+The commands that write series (``tif2mapseries``, ``mapseries2tif``, ``krige``
+and ``kp``) remove any previous :file:`manifest.csv` in the output directory
+before writing the first member. They write a new manifest with source and
+target columns after all members have been processed. If validation fails
+before writing starts, an earlier manifest may still be present.
 
-    conda env list
+info
+----
 
-Available Scripts
-------------------
-
-TIFF/GeoTIFF to PCRaster Map File Format
-````````````````````````````````````````
-
-The function of the script allows to convert a file in format :file:`.tif` to a :file:`.map` file.
-
-.. note::
-
-    The model requires input rasters to be in PCRaster map format, each file also has to match the appropriate PCRaster value format, see :doc:`File Formats </fileformats>` for more information.
-
-For correct output file format code, change the line 55 (``outputType``) from :file:`preprocessing/tif2map.py` must be modified according to table follows:
-
-+-------------+--------------------+
-| Soutce type | Target value scale |
-+=============+====================+
-| GDT_Byte    | VS_BOOLEAN         |
-+-------------+--------------------+
-| GDT_Int32   | VS_NOMINAL         |
-+-------------+--------------------+
-| GDT_Float32 | VS_SCALAR          |
-+-------------+--------------------+
-| GDT_Float64 | VS_SCALAR          |
-+-------------+--------------------+
-
-Call the function as shown:
-
-.. code-block:: python
-
-    tif2map('/path/to/files/to/be/converted')
-
-TIFF/GeoTIFF to PCRaster Tss File Format
-````````````````````````````````````````
-
-The function of the script allows to convert a series of :file:`.tif` to pcraster map-series at format :file:`*.001`, :file:`*.002` .... These maps represent the meteorological forcing map-series, that are series of input maps with the time step indicated in each filename. The filenames have a strict format with 8 characters before a dot (.), and three characters after the dot.
-
-Call the function as shown:
-
-.. code-block:: python
-
-    myModel= tif2pcrTss('/path/to/tiff/series','run','/path/to/clone.map')
-
-First argument folder must have an structure as follows:
+Inspect the first band of a raster that GDAL can read, such as a GeoTIFF
+or PCRaster map:
 
 .. code-block:: console
 
-    +---series
-    |   etp1.tif
-    |   etp2.tif
-    |   etp3.tif
-    ...
+   rubem preprocess info dem.tif
 
-Define second argument as "run" output files look like follow:
+The command prints the file path, raster dimensions, cell width, west and
+north coordinates, rotation status, data type, no-data value, valid cell
+count, and projection. It also prints the range when the band has valid cells.
 
-.. code-block:: console
+tif2map
+-------
 
-    +---series
-    |   run00000.001
-    |   run00000.001
-    |   run00000.001
-    ...
-
-
-Third argument must be a file in format ``VS_BOOLEAN`` :file:`.map` and ``nrOfTimeSteps`` must match the number of files to be converted (e.g. 8 files of ``etp``, ``nrOfTimeSteps = 8``).
-
-.. note::
-
-    A pre-existing :file:`manifest.csv` in the output directory is removed before
-    any map is written, so its presence after the run means every step
-    completed; a step skipped for being entirely no-data does not leave a
-    stale map at its target either.
-
-PCRaster Tss File Format to TIFF/GeoTIFF
-````````````````````````````````````````
-
-The function of the script allows to convert a series of pcraster map-series at format :file:`*.001`, :file:`*.002` ... to :file:`*.tif` file format.
-
-Call the function as shown:
-
-.. code-block:: python
-
-    pcrTss2Tif('/path/to/files/to/be/converted', '/path/to/DEM.tif')
-
-First argument folder must have an structure as follows:
+Convert one or more GeoTIFFs to individual PCRaster maps:
 
 .. code-block:: console
 
-    +---series
-    |   run00000.001
-    |   run00000.001
-    |   run00000.001
-    ...
+   rubem preprocess tif2map landuse.tif -o maps --value-scale nominal
 
-Second argument corresponds to the Digital Elevation Model in :file:`*.tif` format used to get mask coordinates, projection and driver information for the conversion.
+Supply file paths, directories containing ``.tif`` or ``.tiff`` files, or both.
+Each map uses the input file stem, such as :file:`maps/landuse.map`. If
+``-o`` is omitted, the map is written next to its input. Inputs that would
+produce the same output path are rejected.
 
-.. note::
+Choose the value scale required by the model input with ``--value-scale``.
+The choices are ``scalar`` (the default), ``boolean``, ``nominal``, ``ordinal``,
+``directional``, and ``ldd``. The raster must be north-up, with square cells
+and eastward-increasing column coordinates. Missing cells become PCRaster
+missing values. By default, an entirely missing raster is an error.
+``--all-nodata warn`` writes it with a warning, and ``--all-nodata skip`` skips it
+with a warning.
 
-    When no georeference is given, every member must still share the geometry
-    of the first one; the GeoTIFF files then carry no projection. If the
-    requested no-data value cannot be represented by a member's data type
-    (for example, the default ``-9999`` on a Boolean or LDD map), the output
-    band is promoted to the smallest type that holds both the data and the
-    no-data value; a fractional no-data value is rejected on an integer
-    value scale. A member is also rejected if a valid cell already equals
-    the no-data value, which would otherwise make it unreadable as data on
-    the next read. As above, a pre-existing :file:`manifest.csv` is removed
-    before any file is written.
+tif2mapseries
+-------------
 
-Get Maximum and Minimum Value Map
-``````````````````````````````````
-
-This script allows you to get a map for variables as Minimum NDVI and Maximum NDVI from an historical series of files in :file:`*.tif` format. To run the script, the following variables must be set:
-
-.. code-block:: python
-
-    Input_path =  'Directory containing the files'
-    dem_source = 'Path to Digital Elevation Model (DEM) with same resolution and size that input_path files'
-    outpath_min = 'Path and name minimum output file, example=/path/ndvi_min.tif'
-    outpath_max = 'Path and name maximum output file, example=/path/ndvi_max.tif'
-
-``Input_path`` folder must have an structure as follows:
+Build a PCRaster forcing series from a directory of GeoTIFFs:
 
 .. code-block:: console
 
-    +---series
-    |   etp1.tif
-    |   etp2.tif
-    |   etp3.tif
-    ...
+   rubem preprocess tif2mapseries etp --prefix etp --clone dem.tif -o forcing
 
-.. note::
+Files are read in natural filename order, so :file:`etp2.tif` comes before
+:file:`etp10.tif`. The command assigns consecutive steps starting at
+``--first-step`` (default ``1``), producing names such as :file:`etp00000.001`
+and :file:`etp00000.002`. Use a prefix of one to seven characters without
+dots or path separators. If ``-o`` is omitted, outputs go in the input directory.
 
-    ``outpath_min`` and ``outpath_max`` must not resolve to the same file, or
-    the maximum would silently overwrite the minimum. The computed minimum
-    and maximum are also rejected if a cell with at least one valid value in
-    the series already equals the requested no-data value.
+Each raster must match the size and transform of ``--clone`` or, if omitted,
+the first GeoTIFF. The coordinate reference systems (CRSs) must also match if
+both rasters have one. The same grid, value-scale, and all-no-data rules as
+for ``tif2map`` apply. With ``--all-nodata skip``, a skipped input keeps its step
+number, is omitted from the manifest, and any existing map for that step
+is removed.
 
-Kriging Method
-``````````````
+mapseries2tif
+-------------
 
-The RUBEM model uses meteorological forcing variables as precipitation and evapotranspiration. In general, meteorological data is available for specific locations (stations). This script allows you to generate spatialized maps for the variable from discrete data using the kriging method.
+Export a PCRaster series as GeoTIFFs:
 
-Call the function as shown:
+.. code-block:: console
 
-.. code-block:: python
+   rubem preprocess mapseries2tif forcing --prefix etp --georeference dem.tif -o exported
 
-    Krige_Interpolation('/path/for/output/files/','/path/and/filename/dem.map','/path/and/filename/CSV/file/data.csv')
+The command selects files in the input directory that match the prefix and
+PCRaster 8.3 series format. Each GeoTIFF keeps the step encoded in the source
+name, so :file:`etp00000.001` becomes :file:`etp0000001.tif` and gaps in the
+numbering are preserved. If ``-o`` is omitted, outputs go in the input directory.
 
-The first argument corresponds to the folder to store the maps generated. The second argument corresponds to the Digital Elevation Model in :file:`*.tif` format used to get mask coordinates, projection and resolution for the files created.
+All members must match the size and transform of ``--georeference`` or, if
+omitted, the first member. CRSs must match when both rasters carry one.
+The georeference supplies the output CRS. Without it, the GeoTIFFs have no CRS.
 
-The third argument must be a file in format :file:`*.csv`, each row corresponds to one station data. First and second columns correspond to station Longitude and Latitude, others columns contain data for each timestep. Figure below shows an example of the format of the file.
+The output no-data value (``--nodata``) defaults to ``-9999``. The output band
+is widened when necessary to hold that value, for example when exporting a
+Boolean map. A fractional no-data value is rejected on an integer value scale.
+A member is also rejected if any valid cell already equals the requested
+no-data value.
 
-.. image:: _static/screenshots/preprocessing-1.png
-   :width: 400
-   :align: center
-   :alt: Example of the format of the CSV file.
+minmax
+------
 
-----------
+Compute per-cell extremes over a GeoTIFF series, for example to derive
+minimum and maximum NDVI maps:
 
-To use this script, the following conditions must be met:
+.. code-block:: console
 
-- A minimum of 3 stations data is mandatory, and every station must have its
-  own coordinate: two stations sharing a coordinate are rejected even when 3
-  or more stations are present, because ordinary kriging cannot invert a
-  system with two identical points;
-- No value data is not allowed; station coordinates and values must also be
-  finite (no ``nan``/``inf``);
-- Projection of station coordinates must correspond to DEM projection;
-- The DEM (clone) geometry must be north-up: rotated, sheared or south-up
-  grids are rejected;
-- ``nrOfTimeSteps`` must be minor or equal to the number of columns data;
-- The variogram model must be one of ``spherical``, ``exponential`` or
-  ``gaussian``, the only models both the variogram-fitting and the
-  interpolation library support with the same three parameters
-  (``psill``, ``range``, ``nugget``); for a geographic (longitude/latitude)
-  coordinate reference system the variogram is fit with the same
-  great-circle distance the interpolation uses;
-- No interpolated cell may equal the requested no-data value (after the
-  negative-value policy is applied), or it would be read back as missing.
+   rubem preprocess minmax ndvi --min ndvi_min.tif --max ndvi_max.tif
+
+Supply files, directories of GeoTIFFs, or both. The minimum and maximum are
+written to two distinct GeoTIFF paths. Missing cells are ignored, and a cell
+missing in every raster remains missing in both outputs.
+
+Every input must match the size and transform of the first raster, or the
+raster given with ``--georeference``. This reference supplies the output grid
+and CRS. CRSs must match when both the input and reference carry one.
+Computed extremes that equal the requested no-data value are rejected.
+
+krige
+-----
+
+Interpolate station observations, such as precipitation, onto a raster grid
+using ordinary kriging:
+
+.. code-block:: console
+
+   rubem preprocess krige stations.csv --clone dem.tif -o rain --prefix prec
+
+The default station file is a semicolon-delimited matrix without a header.
+Each row contains one station's ``x;y`` coordinates followed by its value
+for each time step. For a projected DEM that covers these coordinates,
+this example supplies five stations and two steps:
+
+.. code-block:: text
+
+   250;1250;10;1
+   1250;1250;20;1
+   250;250;30;1
+   1250;250;40;1
+   750;750;50;1
+
+For one observation per row, use ``--stations-format long`` and the header
+``step;id;x;y;value``. Steps in that file start at 1 and have no gaps. Each
+station must appear once per step with the same coordinates.
+
+Use at least three stations with distinct coordinate pairs, finite
+coordinates, and a finite observation at every step. Use the coordinate
+system of the clone for the station coordinates (longitude and latitude
+for a geographic CRS). The clone must be a north-up raster with square
+cells and eastward-increasing column coordinates. The command interpolates
+at every cell center on that grid. In ``auto`` mode it uses Euclidean distances
+for a projected CRS and great-circle distances for a geographic CRS or a
+clone without a CRS.
+Use ``--coordinates-type euclidean`` for projected station coordinates when
+the clone has no CRS.
+
+The command writes one scalar PCRaster map per step, such as
+:file:`rain/prec0000.001`. By default it processes every step in the file.
+Use ``--steps`` to take the first *N* steps, up to the number available, and
+``--first-step`` to change the starting number in the output names. The
+supported variogram models are ``spherical`` (the default), ``exponential``,
+and ``gaussian``. The default negative-value policy clamps negative results
+to zero. After applying the policy, the command rejects any valid output
+cell that equals the requested no-data value.
 
 Class A Pan Coefficient (Kp) Series
-```````````````````````````````````
+-----------------------------------
 
-The model reads the Class A pan coefficient (:math:`kp`) as an input raster
-series (see :ref:`class-a-pan-coefficient-raster-series`). When that series is
-not available but the climate data behind it is, ``rubem preprocess kp`` builds
-it from a wind speed series and a relative humidity series, with the formula of
-the model itself:
-
-.. math::
-   :nowrap:
-
-    \[kp = 0.482 + 0.024 \cdot \ln{(B)} - 0.000376 \cdot U_2 + 0.0045 \cdot UR \]
-
-where:
-
-- :math:`B` – Class A pan border width, the fetch distance, between 20 and 30 m (m);
-- :math:`U_2` – average wind speed at 2 m above the ground surface (m/s);
-- :math:`UR` – relative humidity (%).
-
-Call the command as shown:
+Use ``rubem preprocess kp`` to build the
+:ref:`Class A pan coefficient series <class-a-pan-coefficient-raster-series>`
+from wind speed and relative humidity:
 
 .. code-block:: console
 
-    rubem preprocess kp --wind /path/to/u2 --humidity /path/to/ur \
-        --fetch 25 -o /path/to/kp --prefix kp
+   rubem preprocess kp --wind u2 --humidity ur --fetch 25 -o kp --prefix kp
 
-The two inputs are directories of GeoTIFF files (or explicit files, repeating
-``--wind`` and ``--humidity``) that form two series of the same length on the
-same grid. The members are paired in natural order of their file names
-(``u2_2`` before ``u2_10``): the nth wind speed raster is evaluated with the
-nth relative humidity raster, and one member of the :math:`kp` series is
-written per pair.
+The calculation uses the same formula as the model:
 
-The options are:
+.. math::
 
-- ``--wind``: wind speed at 2 m (m/s), a directory of GeoTIFF files or a file
-  (repeatable);
-- ``--humidity``: relative humidity (%), a directory of GeoTIFF files or a
-  file (repeatable);
-- ``--fetch``: the fetch distance :math:`B` in meters, one value for the whole
-  grid; a value outside the 20 to 30 m the formula was fitted for is accepted
-  with a warning;
-- ``--fetch-raster``: the fetch distance in meters as a raster on the geometry
-  of the series, instead of ``--fetch``; exactly one of the two is required;
-- ``-o``, ``--output-dir``: where the members and ``manifest.csv`` are written;
-- ``--prefix``: prefix of the member file names;
-- ``--format``: ``map`` (default) writes PCRaster maps named like the other
-  input series (:file:`kp000000.001`, :file:`kp000000.002`, ...), ``tif``
-  writes GeoTIFF files named like the model outputs
-  (:file:`kp00000001.tif`, :file:`kp00000002.tif`, ...);
-- ``--first-step``: step number of the first member (default ``1``);
-- ``--nodata``: missing value written to the members (default ``-9999.0``).
+   kp = 0.482 + 0.024 \cdot \ln(B) - 0.000376 \cdot U_2 + 0.0045 \cdot UR
 
-A cell missing in the wind speed, in the relative humidity or in the fetch
-raster is missing in :math:`kp`, and the command warns about it: the model
-reports a :math:`kp` member that carries missing cells, so the inputs should
-cover every cell of the clone. Every member is written through a temporary
-file and renamed into place, and ``manifest.csv`` is written last, with one row
-per input raster (both sources of a member point at the same target), so its
-presence means the run completed.
+- :math:`B` is the fetch distance (Class A pan border width) in meters.
+- :math:`U_2` is the average wind speed at 2 m above the ground in m/s.
+- :math:`UR` is the relative humidity in percent.
 
-.. note::
+Supply a directory of GeoTIFFs for each series or repeat ``--wind`` and
+``--humidity`` for individual files. The tool pairs members by position after
+ordering the files within each directory by natural filename order. The
+series must have the same length. Every raster must share the size and
+transform of the first wind raster, with matching CRSs when both carry one.
 
-    The model refuses a :math:`kp` raster that is not positive in every valid
-    cell, as :math:`kp` divides the potential evapotranspiration. The tool
-    applies the same rule: it evaluates the whole series first and, if any cell
-    of any member is not positive or not finite, reports every offending member
-    with its number of cells and writes nothing. Such a result usually means
-    the inputs are not in the units the formula expects (wind speed at 2 m in
-    m/s, relative humidity in %, fetch distance in m).
+Give exactly one of ``--fetch`` (a scalar) and ``--fetch-raster`` (a raster on
+the same grid). The scalar must be finite and positive, and every valid cell
+in a fetch raster must be positive. Fetch distances outside the 20 to 30 m
+range used to fit the formula produce a warning.
 
-    The value range configured for the :math:`kp` input, ``[0, 1]``, is only
-    reported by the model, not enforced, and the formula rises above 1 for a
-    relative humidity close to 100 %: a member with cells above the maximum of
-    that range is written, with a warning naming the member and the number of
-    cells.
+By default, each pair produces one PCRaster map, for example
+:file:`kp/kp000000.001`.
+PCRaster output requires a north-up grid with square cells and
+eastward-increasing column coordinates. Use ``--format tif`` to produce
+GeoTIFFs such as :file:`kp/kp00000001.tif`. The manifest records the wind
+and humidity inputs for each output.
 
-To use this command, the following conditions must be met:
-
-- Both series must have the same number of members, and every raster must
-  share the geometry (size, transform and coordinate reference system) of the
-  first wind speed raster, as must the fetch raster;
-- The fetch distance must be positive, as a scalar and in every valid cell of
-  the fetch raster: the formula takes its logarithm;
-- No valid cell may equal the requested no-data value, or it would be read
-  back as missing;
-- ``map`` members are written on a north-up grid with square cells, the only
-  geometry the PCRaster map format expresses.
+A cell missing from any input is missing in the output, with a warning.
+Supply coverage for the model clone to avoid missing-cell reports during a
+simulation. If any valid cell has a non-positive or non-finite result, the
+tool reports each offending member and aborts before writing any member.
+It also rejects a valid result that equals the output no-data value.
+Results above 1 are written with a warning.
