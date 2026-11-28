@@ -240,6 +240,9 @@ Changed
 Fixed
 `````
 
+- Corrected the Gaussian variogram range in ``rubem preprocess krige`` so
+  interpolation uses the curve fitted to the station data
+  (`#387 <https://github.com/LabSid-USP/RUBEM/issues/387>`__).
 - Fixed the regression test oracle (corrected fixture inputs, structured
   comparators, byte-exact reproduction on a frozen environment).
 - Stopped changing the process working directory during a run; time series

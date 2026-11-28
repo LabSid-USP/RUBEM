@@ -200,12 +200,11 @@ To use this script, the following conditions must be met:
 - The DEM (clone) geometry must be north-up: rotated, sheared or south-up
   grids are rejected;
 - ``nrOfTimeSteps`` must be minor or equal to the number of columns data;
-- The variogram model must be one of ``spherical``, ``exponential`` or
-  ``gaussian``, the only models both the variogram-fitting and the
-  interpolation library support with the same three parameters
-  (``psill``, ``range``, ``nugget``); for a geographic (longitude/latitude)
-  coordinate reference system the variogram is fit with the same
-  great-circle distance the interpolation uses;
+- The variogram model must be ``spherical``, ``exponential`` or ``gaussian``.
+  For a Gaussian model, RUBEM passes seven eighths of the range fitted by
+  scikit-gstat to PyKrige so interpolation uses the fitted curve. The two
+  libraries use the same range for spherical and exponential models.
+  For geographic coordinates, both fitting and interpolation use great-circle distances.
 - No interpolated cell may equal the requested no-data value (after the
   negative-value policy is applied), or it would be read back as missing.
 
