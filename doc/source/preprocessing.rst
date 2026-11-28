@@ -40,7 +40,7 @@ The function of the script allows to convert a file in format :file:`.tif` to a 
 
     The model requires input rasters to be in PCRaster map format, each file also has to match the appropriate PCRaster value format, see :doc:`File Formats </fileformats>` for more information.
 
-For correct output file format code, change the line 55 (``outputType``) from :file:`preprocessing/tif2map.py` must be modified according to table follows:
+The legacy script selects the PCRaster value scale through ``outputType`` in :file:`preprocessing/tif2map.py`. The supported values are listed below.
 
 +-------------+--------------------+
 | Soutce type | Target value scale |
@@ -175,6 +175,15 @@ Use ``rubem preprocess check-stations`` on monthly rainfall depths from gauges i
 
     $ rubem preprocess check-stations stations.csv --start-year 1990 -o report.csv
     $ rubem preprocess check-stations monthly.csv --stations-format long --delimiter , --start-year 1990 --start-month 7 --year-start-month 10 -o water-years.csv
+
+The same check is available from Python. It returns the report path and raises a ``ValueError`` for invalid station data.
+
+.. code-block:: python
+
+    from rubem.preprocessing.station_consistency import check_stations
+
+    report = check_stations("monthly.csv", "water-years.csv", stations_format="long",
+                            delimiter=",", start_year=1990, start_month=7, year_start_month=10)
 
 Step 1 is the specified calendar year and month (January by default). Each step advances one month. For an October water year, the label 1990 covers October 1990 through September 1991. Both kriging layouts are supported: ``x;y;v1;v2;...`` with station IDs numbered from 1, and ``step;id;x;y;value`` with a header. The checker accepts blank rainfall cells and, in the long layout, absent station observations and internal step gaps. Use zero only for an observed dry month.
 

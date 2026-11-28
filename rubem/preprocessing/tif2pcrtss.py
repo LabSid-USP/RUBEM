@@ -32,6 +32,7 @@ warnings.warn(
     stacklevel=2,
 )
 
+import errno
 import glob
 import os
 
@@ -67,8 +68,10 @@ class Tif2pcrTss(DynamicModel):
         """Prepare the set of input variables to run the timestep 1"""
 
         # files
-        self.Raster_files = glob.glob(os.path.join(self.Raster_path, "*.tif"))
-        os.chdir(self.Raster_path)
+        self._output_path = os.path.realpath(self.Raster_path, strict=True)
+        if not os.path.isdir(self._output_path):
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), self.Raster_path)
+        self.Raster_files = glob.glob(os.path.join(self._output_path, "*.tif"))
 
     def dynamic(self):
         """Return PCRaster MAP Series files from .tif format files
@@ -85,7 +88,7 @@ class Tif2pcrTss(DynamicModel):
 
         pcr_file = numpy2pcr(Scalar, file_array, -999)
 
-        self.report(pcr_file, self.file_name)
+        self.report(pcr_file, os.path.join(self._output_path, self.file_name))
 
 
 if __name__ == "__main__":

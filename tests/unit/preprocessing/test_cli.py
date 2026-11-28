@@ -70,3 +70,29 @@ class TestPreprocessCommand:
         assert error.value.code == 1
         assert "cannot be opened as a raster" in captured.err
         assert "Traceback" not in captured.err
+
+    @pytest.mark.unit
+    def test_check_stations_reports_and_maps_errors(self, tmp_path, capsys, restore_logging):
+        source, report = tmp_path / "stations.csv", tmp_path / "report.csv"
+        source.write_text("".join(f"{i},0" + ",1" * 36 + "\n" for i in range(4)))
+        command = [
+            "preprocess",
+            "check-stations",
+            str(source),
+            "--start-year",
+            "2000",
+            "--delimiter",
+            ",",
+            "-o",
+        ]
+
+        main([*command, str(report)])
+        output = capsys.readouterr().out
+        assert str(report) in output
+        assert "flagged 0 of 12 station-year ratios" in output
+        assert report.is_file()
+
+        with pytest.raises(SystemExit) as error:
+            main([*command, str(source)])
+        assert error.value.code == 1
+        assert "different files" in capsys.readouterr().err

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from rubem.preprocessing._io import PreprocessingError
-from rubem.preprocessing.kriging_series import MAX_MISSING_CELLS, StationsFormat, read_stations
+from rubem.preprocessing.stations import MAX_MISSING_CELLS, StationsFormat, read_stations
 
 pytestmark = pytest.mark.unit
 

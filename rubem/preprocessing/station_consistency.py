@@ -9,9 +9,9 @@ import numpy as np
 
 from .._paths import PathInput, as_path
 from ._io import AtomicOutput, PreprocessingError
-from .kriging_series import (
+from .stations import (
     StationsFormat,
-    _duplicate_station_coordinates,
+    duplicate_station_coordinates,
     read_stations,
 )
 
@@ -248,7 +248,7 @@ def check_stations(
     if len(delimiter) != 1:
         raise PreprocessingError("The delimiter must be a single character.")
     data = read_stations(source, StationsFormat(stations_format), delimiter, allow_missing=True)
-    duplicates = _duplicate_station_coordinates(data)
+    duplicates = duplicate_station_coordinates(data)
     if duplicates:
         raise PreprocessingError(duplicates)
     if (data.values < 0).any():

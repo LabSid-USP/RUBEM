@@ -1,12 +1,10 @@
 import csv
-import subprocess
-import sys
 
 import numpy as np
 import pytest
 
 from rubem.preprocessing._io import PreprocessingError
-from rubem.preprocessing.station_consistency import _regional_vector
+from rubem.preprocessing.station_consistency import _regional_vector, check_stations
 
 pytestmark = pytest.mark.unit
 
@@ -37,32 +35,8 @@ def write_matrix(path, station_values):
             writer.writerow([-46, -23 + station / 10, *values])
 
 
-def check_stations(stations, report, *options):
-    return subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "rubem",
-            "preprocess",
-            "check-stations",
-            str(stations),
-            "--start-year",
-            "2000",
-            "-o",
-            str(report),
-            *options,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-
-
-def read_report(stations, report, *options):
-    result = check_stations(stations, report, *options)
-    assert result.returncode == 0, result.stderr
-    assert "station-year ratios" in result.stdout
+def read_report(stations, report, **options):
+    assert check_stations(stations, report, start_year=2000, **options) == report
     with report.open(encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle)
         assert REPORT_COLUMNS <= set(reader.fieldnames or [])
@@ -115,26 +89,22 @@ def test_flags_start_at_the_gauge_step_change(tmp_path):
     assert {key for key, row in rows.items() if flagged(row)} == {("5", 2004), ("5", 2005)}
     assert all(float(rows["5", year]["ratio"]) > 1.2 for year in (2004, 2005))
 
-    wider_band = read_report(
-        stations, tmp_path / "wide.csv", "--ratio-min", "0.5", "--ratio-max", "2"
-    )
+    wider_band = read_report(stations, tmp_path / "wide.csv", ratio_min=0.5, ratio_max=2)
     assert not any(flagged(row) for row in wider_band.values())
 
 
-@pytest.mark.parametrize(
-    "option,excluding_limit", [("--ratio-min", "1.01"), ("--ratio-max", "0.99")]
-)
+@pytest.mark.parametrize("option,excluding_limit", [("ratio_min", 1.01), ("ratio_max", 0.99)])
 def test_ratio_limits_include_the_boundary(tmp_path, option, excluding_limit):
     stations = tmp_path / "stations.csv"
     write_matrix(stations, [monthly_values((8, 16, 24, 24, 16, 8))] * 4)
 
-    rows = read_report(stations, tmp_path / "report.csv", option, "1")
+    rows = read_report(stations, tmp_path / "report.csv", **{option: 1})
 
     assert len(rows) == 24
     assert all(float(row["ratio"]) == pytest.approx(1) for row in rows.values())
     assert not any(flagged(row) for row in rows.values())
 
-    excluded = read_report(stations, tmp_path / "excluded.csv", option, excluding_limit)
+    excluded = read_report(stations, tmp_path / "excluded.csv", **{option: excluding_limit})
     assert excluded.keys() == rows.keys()
     assert all(flagged(row) for row in excluded.values())
 
@@ -149,7 +119,7 @@ def test_missing_year_does_not_advance_either_double_mass_axis(tmp_path):
                 if station != "D" or not 25 <= step <= 36:
                     writer.writerow([step, station, -46, -23 + scale / 10, scale * value])
 
-    rows = read_report(stations, tmp_path / "report.csv", "--stations-format", "long")
+    rows = read_report(stations, tmp_path / "report.csv", stations_format="long")
 
     assert len(rows) == 24
     missing = rows["D", 2002]
@@ -177,12 +147,9 @@ def test_hydrological_year_starts_in_october_and_uses_start_year_label(tmp_path)
     rows = read_report(
         stations,
         tmp_path / "report.csv",
-        "--start-month",
-        "9",
-        "--year-start-month",
-        "10",
-        "--min-months",
-        "11",
+        start_month=9,
+        year_start_month=10,
+        min_months=11,
     )
 
     assert int(rows["1", 1999]["months"]) == 1
@@ -213,10 +180,8 @@ def test_report_cannot_overwrite_station_input(tmp_path):
     write_matrix(stations, [monthly_values(MONTHLY_RAINFALL)] * 4)
     original = stations.read_bytes()
 
-    result = check_stations(stations, stations)
-
-    assert result.returncode == 1, result.stderr
-    assert "Traceback" not in result.stderr
+    with pytest.raises(PreprocessingError, match="different files"):
+        check_stations(stations, stations, start_year=2000)
     assert stations.read_bytes() == original
 
 
@@ -288,3 +253,21 @@ def test_staggered_constant_regional_index_has_no_correlation(tmp_path):
     write_matrix(stations, values)
     rows = read_report(stations, tmp_path / "report.csv")
     assert all(row["correlation"] == "" for row in rows.values())
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"start_month": 0}, "start year and start months"),
+        ({"year_start_month": 13}, "start year and start months"),
+        ({"min_months": 13}, "min_months"),
+        ({"ratio_min": 1.5, "ratio_max": 1.2}, "Ratio bounds"),
+        ({"ratio_max": float("inf")}, "Ratio bounds"),
+        ({"delimiter": ""}, "delimiter"),
+    ],
+)
+def test_python_call_validates_options_without_a_command_parser(tmp_path, options, message):
+    output = tmp_path / "report.csv"
+    with pytest.raises(PreprocessingError, match=message):
+        check_stations(tmp_path / "stations.csv", output, start_year=2000, **options)
+    assert not output.exists()

@@ -32,10 +32,14 @@ warnings.warn(
     stacklevel=2,
 )
 
+import errno
 import glob
+import logging
 import os
 
 from osgeo import gdal
+
+logger = logging.getLogger(__name__)
 
 
 def tif2map(Tifs_Dir):
@@ -49,25 +53,22 @@ def tif2map(Tifs_Dir):
 
     """
 
-    # change the current directory
-    # to specified directory
-    os.chdir(Tifs_Dir)
-
-    # folders containing files to read
-    Raster_path = os.getcwd()
+    raster_path = os.path.realpath(Tifs_Dir, strict=True)
+    if not os.path.isdir(raster_path):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), Tifs_Dir)
 
     # files
-    Raster_files = glob.glob(os.path.join(Raster_path, "*.tif"))
+    Raster_files = glob.glob(os.path.join(raster_path, "*.tif"))
 
     # Type output data --- options: gdal.GDT_Byte= BOOLEAN ; gdal.GDT_Int32= NOMINAL ; gdal.GDT_Float32=SCALAR
     outputType = gdal.GDT_Int32
 
-    for x in range(len(Raster_files)):
-        print(x)
+    for raster_file in Raster_files:
+        logger.info("Converting %s", raster_file)
         ## convert to PCRaster file format
         out_map = gdal.Translate(
-            str((Raster_files[x][:-4]) + ".map"),
-            Raster_files[x],
+            raster_file[:-4] + ".map",
+            raster_file,
             format="PCraster",
             outputType=outputType,
         )
@@ -76,5 +77,6 @@ def tif2map(Tifs_Dir):
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     # Example invocation; edit the paths before running the module directly.
     tif2map("/path/to/files/to/be/converted")

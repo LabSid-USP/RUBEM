@@ -11,13 +11,36 @@ class TestRequireRuntimeDeps:
     @pytest.mark.unit
     def test_missing_dependencies_are_named_with_an_actionable_source(self, monkeypatch):
         monkeypatch.setattr(_deps.importlib.util, "find_spec", lambda name: None)
-        with pytest.raises(SystemExit) as error:
+        with pytest.raises(_deps.MissingDependencyError) as error:
             _deps.require_runtime_deps()
         message = str(error.value)
         for name in _deps._CONDA_ONLY_DEPENDENCIES:
             assert name in message
         assert "conda-forge" in message
         assert _deps._ENVIRONMENT_YML_URL in message
+
+
+class TestRequirePreprocessingDeps:
+    @pytest.mark.unit
+    def test_broken_installation_provides_the_same_guidance(self, monkeypatch):
+        def broken_spec(name):
+            raise ValueError(f"{name}.__spec__ is None")
+
+        monkeypatch.setattr(_deps.importlib.util, "find_spec", broken_spec)
+        with pytest.raises(_deps.MissingDependencyError, match="pykrige, skgstat"):
+            _deps.require_preprocessing_deps()
+
+    @pytest.mark.unit
+    def test_missing_dependencies_are_named_with_an_actionable_extra(self, monkeypatch):
+        monkeypatch.setattr(_deps.importlib.util, "find_spec", lambda name: None)
+
+        with pytest.raises(_deps.MissingDependencyError) as error:
+            _deps.require_preprocessing_deps()
+
+        assert str(error.value) == (
+            "This preprocessing tool needs the optional dependencies pykrige, skgstat. "
+            "Install them with 'pip install \"rubem[preprocessing]\"'."
+        )
 
 
 class TestRequireCalibrationDeps:
@@ -62,7 +85,7 @@ class TestRequireCalibrationDeps:
     def test_missing_dependencies_are_named_with_an_actionable_extra(self, monkeypatch):
         monkeypatch.setattr(_deps.importlib.util, "find_spec", lambda name: None)
 
-        with pytest.raises(SystemExit) as error:
+        with pytest.raises(_deps.MissingDependencyError) as error:
             _deps.require_calibration_deps()
 
         message = str(error.value)
