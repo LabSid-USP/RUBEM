@@ -404,6 +404,46 @@ class TestMapSeries2Tif:
 
 class TestCommands:
     @pytest.mark.unit
+    @pytest.mark.parametrize("command", ["tif2map", "tif2mapseries"])
+    @pytest.mark.parametrize(
+        "value_scale,dtype",
+        [
+            (ValueScale.SCALAR, np.float32),
+            (ValueScale.DIRECTIONAL, np.float32),
+            (ValueScale.NOMINAL, np.int32),
+            (ValueScale.ORDINAL, np.int32),
+        ],
+    )
+    def test_preserves_valid_minus_9999(
+        self, tmp_path, capsys, restore_logging, command, value_scale, dtype
+    ):
+        import pcraster as pcr
+
+        ensure_gdal_drivers()
+        inputs = tmp_path / "in"
+        write_geotiff(inputs / "grid1.tif", np.array([[-9999, 7, 8]], dtype=dtype), TRANSFORM)
+        write_geotiff(
+            inputs / "grid2.tif", np.array([[-9999, 7, -1]], dtype=dtype), TRANSFORM, nodata=-1
+        )
+        args = [
+            "preprocess",
+            command,
+            str(inputs),
+            "-o",
+            str(tmp_path / "out"),
+            "--value-scale",
+            value_scale,
+        ]
+        if command == "tif2mapseries":
+            args.extend(["--prefix", "grid"])
+
+        main(args)
+
+        first, second = (pcr.readmap(path) for path in capsys.readouterr().out.splitlines())
+        np.testing.assert_array_equal(pcr.pcr2numpy(first, 12345), [[-9999, 7, 8]])
+        np.testing.assert_array_equal(pcr.pcr2numpy(second, 12345), [[-9999, 7, 12345]])
+
+    @pytest.mark.unit
     def test_tif2map_prints_the_maps_written(self, tmp_path, capsys, restore_logging):
         geotiffs(tmp_path / "in", count=2)
 

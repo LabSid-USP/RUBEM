@@ -130,6 +130,29 @@ class TestReadWrite:
         np.testing.assert_allclose(data.array[data.mask()], [1.75, 90.0, 180.0])
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("value_scale", [ValueScale.NOMINAL, ValueScale.ORDINAL])
+    def test_reserved_int32_value_is_allowed_only_as_nodata(self, tmp_path, value_scale):
+        import pcraster as pcr
+
+        missing = np.iinfo(np.int32).min
+        array = np.array([[missing, -9999]], dtype=np.int32)
+        target = tmp_path / "ids.map"
+        with pytest.raises(PreprocessingError, match=f"{missing} is reserved"):
+            write_pcraster_map(target, array, value_scale, TRANSFORM)
+        assert not target.exists()
+
+        write_pcraster_map(target, array, value_scale, TRANSFORM, nodata=missing)
+        np.testing.assert_array_equal(
+            pcr.pcr2numpy(pcr.readmap(str(target)), 12345), [[12345, -9999]]
+        )
+
+    @pytest.mark.unit
+    def test_wide_integer_cannot_wrap_to_missing(self, tmp_path):
+        array = np.array([[2**31, 7]], dtype=np.uint32)
+        with pytest.raises(PreprocessingError, match="outside the usable int32 range"):
+            write_pcraster_map(tmp_path / "ids.map", array, ValueScale.NOMINAL, TRANSFORM)
+
+    @pytest.mark.unit
     def test_reading_errors_are_explicit(self, tmp_path):
         with pytest.raises(FileNotFoundError):
             read_raster(tmp_path / "absent.tif")

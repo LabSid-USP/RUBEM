@@ -328,7 +328,8 @@ def write_pcraster_map(
     PCRaster maps are north-up only, with axes that increase east and north
     (``cell_x > 0``, ``cell_y < 0``); a rotated, sheared, south-up or mirrored
     transform is refused. Cells equal to ``nodata`` (or not finite) become
-    missing values.
+    missing values. A valid cell that would overflow int32 or use PCRaster's
+    reserved integer missing value is refused.
     """
     import pcraster as pcr
 
@@ -350,15 +351,24 @@ def write_pcraster_map(
         ValueScale.DIRECTIONAL: pcr.Directional,
         ValueScale.LDD: pcr.Ldd,
     }[value_scale]
+    floating = value_scale in (ValueScale.SCALAR, ValueScale.DIRECTIONAL)
+    valid = np.isfinite(array)
+    if nodata is not None:
+        valid &= array != nodata
+    if floating:
+        missing = np.nan
+    else:
+        # Check before narrowing so overflow cannot turn a valid cell into the marker.
+        missing = np.int64(np.iinfo(np.int32).min)
+        if np.any(valid & ((array <= missing) | (array >= -missing))):
+            raise PreprocessingError(
+                f"{destination}: a valid cell is outside the usable int32 range for a "
+                f"{value_scale} map ({missing} is reserved for missing cells)."
+            )
+    data = np.full(array.shape, missing, dtype=np.float64 if floating else np.int32)
+    np.copyto(data, array, where=valid, casting="unsafe")
     rows, cols = array.shape
     pcr.setclone(rows, cols, cell, west, north)
-    floating = value_scale in (ValueScale.SCALAR, ValueScale.DIRECTIONAL)
-    data = np.array(array, dtype=np.float64 if floating else np.int32)
-    missing = -9999.0 if floating else -9999
-    invalid = ~np.isfinite(np.asarray(array, dtype=float))
-    if nodata is not None:
-        invalid |= np.asarray(array) == nodata
-    data[invalid] = missing
     field = pcr.numpy2pcr(scale, data, missing)
     with AtomicOutput(destination) as temporary:
         pcr.report(field, str(temporary))
