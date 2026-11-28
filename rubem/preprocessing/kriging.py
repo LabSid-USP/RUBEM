@@ -138,4 +138,4 @@ if __name__ == "__main__":
     dynamicModel = DynamicFramework(myModel, nrOfTimeSteps)
     dynamicModel.run()
 
-    print("Elapsed time: {} seconds".format(time.time() - t1))
+    print("Elapsed time: {} seconds".format(time.time() - t1))  # noqa: T201 (script output)
