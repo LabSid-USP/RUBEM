@@ -123,7 +123,9 @@ def project_land_cover(
         cover[~np.isfinite(protected)] = np.nan
         keep |= protected == 1
     cover[keep] = base[keep]
-    cover[~np.isfinite(base)] = np.nan
+    if fixed:
+        # At a base-cover gap we cannot tell whether a fixed class occupied the cell.
+        cover[~np.isfinite(base)] = np.nan
 
     classes = {int(value) for value in np.unique(cover[np.isfinite(cover)])}
     missing = {}

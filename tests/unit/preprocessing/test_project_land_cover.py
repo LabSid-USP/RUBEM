@@ -207,3 +207,12 @@ def test_vrt_source_is_preserved_on_rerun(scenario, tmp_path, capsys):
     assert "would be overwritten" in capsys.readouterr().err
     assert previous_ndvi.read_bytes() == original
     assert (out / "manifest.csv").is_file()
+
+
+@pytest.mark.parametrize(("fixed", "expected"), [([], 3), ([9], np.nan)])
+def test_base_cover_gap_needs_base_class_only_for_preservation(scenario, tmp_path, fixed, expected):
+    scenario["base-cover"] = raster(tmp_path / "gap.tif", [NODATA, 4, 9, 4, 4])
+    scenario["fixed-class"] = fixed
+    run(scenario)
+    cover = read_raster(scenario["output-dir"] / "projected_cover.map")
+    np.testing.assert_equal(np.where(cover.mask(), cover.array, np.nan)[0, 0], expected)
