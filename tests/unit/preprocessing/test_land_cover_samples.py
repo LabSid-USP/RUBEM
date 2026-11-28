@@ -100,9 +100,9 @@ class TestSampleTable:
         [
             ("", "empty"),
             ("ndvi,class_id\n1,0.2\n", "columns class_id,ndvi"),
-            ("class_id,ndvi\n", "no land-cover class"),
-            ("class_id,ndvi\n9,0.2\n", "no land-cover class"),
-            ("class_id,ndvi\n1,1.01\n", "outside [-1, 1]"),
+            ("class_id,ndvi\n", "NDVI samples to fit"),
+            ("class_id,ndvi\n3.00000000000000001,0.2\n", "nonnegative Int32"),
+            ("class_id,ndvi\n1,1.01\n", r"outside \[-1, 1\]"),
             ("class_id,ndvi\n-1,0.2\n", "nonnegative Int32"),
             ("class_id,ndvi\n-9999,0.2\n", "nonnegative Int32"),
             ("class_id,ndvi\n-2147483648,0.2\n", "nonnegative Int32"),
@@ -118,6 +118,10 @@ class TestSampleTable:
 
         with pytest.raises(PreprocessingError, match=match):
             fit_triangles(clone(), table, (), {9})
+
+    def test_only_fixed_samples_leave_no_candidate_classes(self, tmp_path):
+        table = write_table(tmp_path / "samples.csv", [(9, 0.2)])
+        assert fit_triangles(clone(), table, (), {9}) == []
 
     def test_missing_table(self, tmp_path):
         with pytest.raises(FileNotFoundError, match="Sample table not found"):
@@ -205,11 +209,17 @@ class TestHistoricalRasters:
         assert_population(fitted[0], [0.0, 1.0])
 
     def test_degenerate_raster_class(self, tmp_path):
-        pair = write_pair(tmp_path, "flat", [[0.5, 0.5], [0.5, 0.5]], [[6, 6], [6, 6]])
+        pair = write_pair(tmp_path, "flat", np.full((10, 10), 0.3), np.full((10, 10), 6))
 
-        fitted = fit_triangles(clone(), None, [pair], set())
+        fitted = fit_triangles(clone((10, 10)), None, [pair], set())
 
-        assert fitted == [Triangle(6, 0.5, 0.5, 0.5)]
+        assert fitted == [Triangle(6, 0.3, 0.3, 0.3)]
+
+    def test_float32_class_above_int32_is_excluded(self, tmp_path):
+        pair = write_pair(
+            tmp_path, "wide", [[0.5, 0.5], [0.5, 0.5]], [[4, 2**31], [4, 4]], cover_dtype=np.float32
+        )
+        assert fit_triangles(clone(), None, [pair], set()) == [Triangle(4, 0.5, 0.5, 0.5)]
 
     def test_geometry_and_crs_must_match_the_clone(self, tmp_path):
         other_shape = write_pair(tmp_path, "shape", np.zeros((3, 3)), np.ones((3, 3)))
@@ -257,12 +267,8 @@ class TestSourceSelection:
 
     def test_a_history_entry_must_be_a_pair(self):
         with pytest.raises(PreprocessingError, match="pair of paths"):
-            fit_triangles(clone(), None, [(tmp_path_placeholder(),)], set())
+            fit_triangles(clone(), None, [("ndvi.tif",)], set())
 
     def test_fixed_ids_are_nonnegative_int32(self):
         with pytest.raises(PreprocessingError, match="nonnegative Int32"):
             fit_triangles(clone(), None, (), {-1})
-
-
-def tmp_path_placeholder():
-    return "ndvi.tif"

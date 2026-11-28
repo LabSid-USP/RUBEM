@@ -6,6 +6,7 @@ import csv
 import json
 import logging
 from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -29,9 +30,10 @@ from .land_cover_samples import fit_triangles
 logger = logging.getLogger(__name__)
 
 
-def _aligned_values(clone: RasterData, path: Path) -> np.ndarray:
-    raster = read_raster(path)
-    check_same_geometry(clone, raster, str(path))
+def _aligned_values(clone: RasterData, raster: RasterData) -> np.ndarray:
+    check_same_geometry(clone, raster, raster.source)
+    if raster.array.dtype.kind not in "iuf":
+        raise PreprocessingError(f"{raster.source}: expected a real-valued raster.")
     return np.where(clone.mask() & raster.mask(), raster.array.astype(np.float64), np.nan)
 
 
@@ -90,29 +92,32 @@ def project_land_cover(
     if not lookup_tables:
         raise PreprocessingError("Supply at least one land use lookup table.")
     fixed = set(fixed_classes)
-    if any(value < 0 or value > np.iinfo(np.int32).max for value in fixed):
-        raise PreprocessingError("Fixed class IDs must be nonnegative Int32 values.")
 
-    grid = read_raster(clone)
-    base = _aligned_values(grid, base_cover)
+    read_input = partial(read_raster, output_paths=frozenset(targets))
+    grid = read_input(clone)
+
+    def values(path: Path) -> np.ndarray:
+        return _aligned_values(grid, read_input(path))
+
+    base = values(base_cover)
     ids = np.unique(base[np.isfinite(base)])
     if np.any((ids != np.trunc(ids)) | (ids < 0) | (ids > np.iinfo(np.int32).max)):
         raise PreprocessingError(f"{base_cover}: land cover IDs must be nonnegative Int32 values.")
 
-    triangles = fit_triangles(grid, samples, history, fixed)
+    triangles = fit_triangles(grid, samples, history, fixed, read=read_input)
     ndvi = projected_ndvi(
-        _aligned_values(grid, base_ndvi) if base_ndvi is not None else None,
-        _aligned_values(grid, base_erosivity) if base_erosivity is not None else None,
-        _aligned_values(grid, projected_erosivity),
-        _aligned_values(grid, erodibility),
-        _aligned_values(grid, ls),
+        values(base_ndvi) if base_ndvi is not None else None,
+        values(base_erosivity) if base_erosivity is not None else None,
+        values(projected_erosivity),
+        values(erodibility),
+        values(ls),
         percent=percent_change,
         absolute=absolute_tolerance,
     )
     cover = classify(ndvi, triangles)
     keep = np.isin(base, list(fixed))
     if protected_mask is not None:
-        protected = _aligned_values(grid, protected_mask)
+        protected = values(protected_mask)
         if np.any(np.isfinite(protected) & (protected != 0) & (protected != 1)):
             raise PreprocessingError(f"{protected_mask}: protected mask must contain 0 or 1.")
         cover[~np.isfinite(protected)] = np.nan
