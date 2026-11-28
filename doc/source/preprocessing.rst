@@ -589,3 +589,38 @@ The `toolkit soil script <https://github.com/LabSid-USP/rubem-data-toolkit/blob/
     $ rubem preprocess gee --project my-ee-project --clone grid.tif -o clay --prefix clay soil --asset projects/rubem-workspace-462117/assets/soil/Clay
 
 Each run creates its output directory after every member has downloaded successfully. Choose a new directory for each variable or date range. :file:`provenance.json` records the recipe, source bands, scaling and masks, period, grid, member dates and UTC download time. :file:`manifest.csv` maps the source periods to output paths. A missing collection or month with no valid cells fails the run. To exercise a small live SRTM download with configured credentials, set ``RUBEM_GEE_PROJECT`` to your registered project and run ``pytest -m gee_live``.
+
+Fill gaps in monthly NDVI
+-------------------------
+
+Use ``rubem preprocess fill-ndvi`` to fill missing NDVI cells on the clone grid. The method pairs each month with its land cover and fills each class using observations from that class, as described in section 3.1.5 and illustrated in Figure S6 of the `RUBEM supplementary document <https://doi.org/10.5281/zenodo.6614981>`__.
+
+.. code-block:: console
+
+    rubem preprocess fill-ndvi inputs/ndvi --prefix ndvi --land-cover inputs/cover \
+        --land-cover-prefix lu --clone inputs/dem.map --first-step 1 --last-step 24 \
+        --start-year 2005 --start-month 10 --output-dir outputs/filled-ndvi
+
+Here step 1 is October 2005 and step 4 is January 2006. Each NDVI step in the inclusive range must exist. Each directory holds a RUBEM series in either PCRaster or GeoTIFF format. In the default ``annual`` mode, number the land cover files by calendar year (for example, :file:`lu00002005.tif` or :file:`lu000002.005`). Annual GeoTIFFs can also use the prefix followed directly by a four-digit year, such as :file:`landuse2005.tif`. For a step-numbered model land use series, pass ``--land-cover-mode steps``. A map takes effect at its numbered step and stays in effect until the next map, including when the selected NDVI range starts between two updates.
+
+The command uses the following criteria in order, using only original observations in the selected range:
+
+#. Use the mean of the valid NDVI cells of the class in the same month.
+#. Use the arithmetic mean of the class means in both immediately adjacent months. At either end of the series, use the sole adjacent month if available. Adjacent months may straddle New Year.
+#. Use the arithmetic mean of the available monthly means of the class in the target calendar year. Each observed month has equal weight, even if the number of valid cells differs. A class with gaps and no observations in that year causes the command to fail.
+
+Band scale and offset are retained. When they differ between months, class means are combined in physical NDVI units. Valid zeroes contribute to the means and stay unchanged. A raster no-data value or a non-finite value is a gap. Where land cover is missing there is no class to use, so existing NDVI values stay valid and gaps stay missing. Each input must match the clone geometry.
+
+The command reads the inputs in two passes, first to collect observed means and then to write the result. Keep the input files fixed during the run. Choose a new output directory. It receives the completed series with its original names, geometry and projection, :file:`manifest.csv` mapping each monthly NDVI and land cover source to its output, and :file:`summary.csv` with columns ``step,class,criterion,cells`` and a row for each class filled. The command also logs the number of cells filled by each criterion for every step.
+
+Python callers can run the same operation directly. It returns the paths of the filled maps in step order.
+
+.. code-block:: python
+
+    from rubem.preprocessing.fill_ndvi import fill_ndvi
+
+    maps = fill_ndvi(
+        "inputs/ndvi", "ndvi", "inputs/cover", "lu", "inputs/dem.map",
+        "outputs/filled-ndvi", first_step=1, last_step=24,
+        start_year=2005, start_month=10,
+    )

@@ -78,6 +78,8 @@ class RasterData:
     geotransform: tuple[float, float, float, float, float, float]
     projection: str
     source: str = ""
+    scale: float = 1.0
+    offset: float = 0.0
 
     @property
     def rows(self) -> int:
@@ -138,7 +140,8 @@ def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False
 
     With ``physical_values``, require a single-band raster, apply its scale and
     offset, and represent no-data cells and the cells GDAL's mask band marks
-    invalid as NaN.
+    invalid as NaN. Otherwise keep the stored values and record the band scale
+    and offset on the result.
 
     :raises FileNotFoundError: If the file does not exist.
     :raises PreprocessingError: If the raster cannot be opened or has no such band,
@@ -165,6 +168,7 @@ def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False
         raster_band = dataset.GetRasterBand(band)
         array = raster_band.ReadAsArray()
         nodata = raster_band.GetNoDataValue()
+        scale, offset = raster_band.GetScale(), raster_band.GetOffset()
         if physical_values:
             if np.iscomplexobj(array):
                 raise PreprocessingError(f"{file}: expected real-valued raster data.")
@@ -177,7 +181,6 @@ def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False
             # readings within its tolerance of the no-data value.
             if raster_band.GetMaskFlags() != gdal.GMF_ALL_VALID:
                 values[raster_band.GetMaskBand().ReadAsArray() == 0] = np.nan
-            scale, offset = raster_band.GetScale(), raster_band.GetOffset()
             # A zero or non-finite scale, or a non-finite offset, would turn every
             # reading into one constant or NaN, hiding even an infinite raw value.
             if (scale is not None and (scale == 0 or not np.isfinite(scale))) or (
@@ -192,7 +195,8 @@ def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False
                 values *= scale
             if offset is not None:
                 values += offset
-            array, nodata = values, None
+            # The values are now decoded; no scale or offset remains to record.
+            array, nodata, scale, offset = values, None, None, None
 
         return RasterData(
             array=array,
@@ -200,6 +204,8 @@ def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False
             geotransform=tuple(dataset.GetGeoTransform()),
             projection=dataset.GetProjection() or "",
             source=str(file),
+            scale=scale if scale is not None else 1.0,
+            offset=offset if offset is not None else 0.0,
         )
     except RuntimeError as e:
         raise PreprocessingError(f"{file}: could not read raster band {band}: {e}") from e
@@ -339,6 +345,9 @@ def write_geotiff(
     projection: str = "",
     nodata: float | None = None,
     gdal_type: str | None = None,
+    *,
+    scale: float = 1.0,
+    offset: float = 0.0,
 ) -> Path:
     """Write a single-band LZW GeoTIFF atomically and return its path.
 
@@ -376,6 +385,10 @@ def write_geotiff(
                 band.SetNoDataValue(
                     int(nodata) if type_code in (gdal.GDT_Int64, gdal.GDT_UInt64) else float(nodata)
                 )
+            if scale != 1:
+                band.SetScale(scale)
+            if offset != 0:
+                band.SetOffset(offset)
             band.WriteArray(array)
             dataset.SetGeoTransform(tuple(float(v) for v in geotransform))
             if projection:

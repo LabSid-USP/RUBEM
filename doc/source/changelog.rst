@@ -17,6 +17,7 @@ Added
 - Added ``rubem preprocess align`` to reproject and resample a raster or directory onto the exact clone grid, with value-scale-aware resampling, ``--band`` selection for multi-band sources, a warning when interpolation mixes neighboring cells, and checks for incomplete coverage (`#384 <https://github.com/LabSid-USP/RUBEM/issues/384>`__).
 - Added ``rubem preprocess rainy-days`` to build the monthly lookup table from daily station records or clone-masked precipitation rasters (`#385 <https://github.com/LabSid-USP/RUBEM/issues/385>`__).
 - Added optional Earth Engine preprocessing commands to download monthly hydrological inputs and static rasters directly on the clone grid, with source provenance (`#377 <https://github.com/LabSid-USP/RUBEM/issues/377>`__).
+- Added ``rubem preprocess fill-ndvi`` to fill monthly NDVI gaps using observed means by land cover class and report which criterion filled each class (`#383 <https://github.com/LabSid-USP/RUBEM/issues/383>`__).
 - Added ``rubem calibrate``: a differential evolution (SciPy) over the free
   calibration parameters, with ``w3`` derived from the other two weights,
   minimizing ``1000 (100 (1 - NSE))^2`` on the station series of one output
