@@ -166,6 +166,31 @@ This script allows you to get a map for variables as Minimum NDVI and Maximum ND
     and maximum are also rejected if a cell with at least one valid value in
     the series already equals the requested no-data value.
 
+Checking rainfall stations before kriging
+`````````````````````````````````````````
+
+Use ``rubem preprocess check-stations`` on monthly rainfall depths from gauges in one climatically homogeneous region. The command writes a diagnostic CSV for reviewing changes of gauge, observer or location before interpolation. Review flags against station records and neighboring gauges. A change shared by most gauges can look like a regional signal. Streamflow rates and evapotranspiration series have not been validated for this diagnostic.
+
+.. code-block:: console
+
+    $ rubem preprocess check-stations stations.csv --start-year 1990 -o report.csv
+    $ rubem preprocess check-stations monthly.csv --stations-format long --delimiter , --start-year 1990 --start-month 7 --year-start-month 10 -o water-years.csv
+
+Step 1 is the specified calendar year and month (January by default). Each step advances one month. For an October water year, the label 1990 covers October 1990 through September 1991. Both kriging layouts are supported: ``x;y;v1;v2;...`` with station IDs numbered from 1, and ``step;id;x;y;value`` with a header. The checker accepts blank rainfall cells and, in the long layout, absent station observations and internal step gaps. Use zero only for an observed dry month.
+
+By default a station-year needs 12 observations. Lowering ``--min-months`` includes the sum of the available months, including at either end of the record. Such a partial total may be low because of missing wet-season observations. The checker never scales up a partial total or fills a missing month.
+
+The regional vector follows the row-column formulation of Hiez (1977): annual rainfall at a station is approximated by a dimensionless year index times a station coefficient in rainfall-depth units. For gapped records, overlapping positive observations establish the starting scale. The fit then alternates the modal observed/index ratios for each station and the modal observed/coefficient ratios for each year. RUBEM uses the approximation from equation 27 of the paper, which adjusts the sample mean by the standard deviation and a function of sample skewness. It checks both vectors for convergence and normalizes the final regional indices to have mode one. The fit requires one connected network with at least four stations, three observed totals per fitted year and three such years per fitted station. Positive rainfall must link the fitted stations across years. These are computational minima; Hiez recommends at least seven gauges. If extremes drive the modal estimate to zero or below, review the station or year identified by the error. An observed zero can still be checked against a positive expectation. A year dry at all reporting fitted gauges (at least three) has index zero.
+
+The comma-delimited report contains one row per station and reporting year:
+
+* ``months`` and ``annual_total`` give the coverage and eligible observed sum.
+* ``regional_index``, ``coefficient`` and ``correlation`` give the year index, the station scale and Pearson correlation over paired years. Correlation is blank for constant series and when the fitted index varies by no more than one part in ten million of its maximum over paired years.
+* ``ratio`` divides the observed total by ``coefficient × regional_index``. The inclusive review band defaults to 0.8–1.2; set it with ``--ratio-min`` and ``--ratio-max``. A flag identifies a station-year for review, and the command exits successfully when it writes the report.
+* Plot ``cumulative_expected`` on the horizontal axis and ``cumulative_observed`` on the vertical axis for each station. Both axes accumulate rainfall depth over the same paired years. A change in slope indicates a change of proportionality. Missing pairs leave gaps on both axes. Empty fields denote unavailable diagnostics, including ratios with a zero denominator.
+
+Reference: `G. Hiez (1977), L’homogénéité des données pluviométriques <https://web.archive.org/web/20230630174337/https://horizon.documentation.ird.fr/exl-doc/pleins_textes/pleins_textes_4/hydrologie/14940.pdf>`__, *Cahiers ORSTOM*, série Hydrologie, XIV(2), 129–172. Sections 3.5–3.6 describe the mode estimator and iteration; section 6 discusses gauge selection.
+
 Kriging Method
 ``````````````
 

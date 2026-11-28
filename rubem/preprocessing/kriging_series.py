@@ -7,6 +7,11 @@ coordinate reference system of the clone raster; the kriging distance metric
 follows that system (geographic for a geographic CRS, euclidean for a
 projected one, geographic when the clone has none, as the legacy script
 assumed).
+
+Both readers accept ``allow_missing`` to opt into missing data: blank value
+cells, absent long-layout observations and internal long-layout step-label
+gaps read as ``NaN``, while malformed tokens, explicitly non-finite values
+and coordinate or duplicate errors are refused either way.
 """
 
 from __future__ import annotations
@@ -37,6 +42,9 @@ from ._io import (
 logger = logging.getLogger(__name__)
 
 MINIMUM_STATIONS = 3
+
+# Limit the extra cells introduced when a sparse long file becomes a dense matrix.
+MAX_MISSING_CELLS = 10_000_000
 
 
 class NegativePolicy(StrEnum):
@@ -88,20 +96,33 @@ class Stations:
         return int(self.values.shape[0])
 
 
-def read_stations_matrix(path: PathInput, delimiter: str = ";") -> Stations:
-    """Read the legacy layout: one row per station, ``x;y;v1;v2;...``."""
+def read_stations_matrix(
+    path: PathInput, delimiter: str = ";", *, allow_missing: bool = False
+) -> Stations:
+    """Read the legacy layout: one row per station, ``x;y;v1;v2;...``.
+
+    With ``allow_missing`` a blank value cell reads as ``NaN``; malformed and
+    explicitly non-finite cells, blank coordinates, ragged rows and
+    non-finite coordinates are still refused.
+    """
     file = as_path(path)
     rows = _read_rows(file, delimiter)
     parsed = []
     for number, row in rows:
         if len(row) < 3:
             raise PreprocessingError(f"{file}: line {number} needs x, y and at least one value.")
-        try:
-            values_row = [float(cell) for cell in row]
-        except ValueError as e:
-            raise PreprocessingError(f"{file}: line {number} has a non-numeric cell.") from e
-        if not all(math.isfinite(v) for v in values_row):
-            raise PreprocessingError(f"{file}: line {number} has a non-finite value.")
+        values_row = []
+        for column, cell in enumerate(row):
+            if allow_missing and column >= 2 and not cell.strip():
+                values_row.append(math.nan)
+                continue
+            try:
+                value = float(cell)
+            except ValueError as e:
+                raise PreprocessingError(f"{file}: line {number} has a non-numeric cell.") from e
+            if not math.isfinite(value):
+                raise PreprocessingError(f"{file}: line {number} has a non-finite value.")
+            values_row.append(value)
         parsed.append(values_row)
     widths = {len(row) for row in parsed}
     if len(widths) != 1:
@@ -117,10 +138,17 @@ def read_stations_matrix(path: PathInput, delimiter: str = ";") -> Stations:
     )
 
 
-def read_stations_long(path: PathInput, delimiter: str = ";") -> Stations:
+def read_stations_long(
+    path: PathInput, delimiter: str = ";", *, allow_missing: bool = False
+) -> Stations:
     """Read the long layout: ``step;id;x;y;value`` with a header line.
 
     Every station must appear once for every step, with the same coordinates.
+    With ``allow_missing`` a station may be absent from a step, its value
+    cell may be blank, and the step labels may have internal gaps; each of
+    those reads as ``NaN``, and the labels must still start at 1. Malformed
+    tokens, explicitly non-finite values and coordinate or duplicate errors
+    are still refused, and missing cells are bounded by :data:`MAX_MISSING_CELLS`.
     """
     file = as_path(path)
     rows = _read_rows(file, delimiter)
@@ -137,13 +165,15 @@ def read_stations_long(path: PathInput, delimiter: str = ";") -> Stations:
     for number, row in rows[1:]:
         if len(row) != 5:
             raise PreprocessingError(f"{file}: line {number} needs 5 columns.")
+        blank_value = allow_missing and not row[4].strip()
         try:
             step = int(row[0])
             station = row[1].strip()
-            x, y, value = float(row[2]), float(row[3]), float(row[4])
+            x, y = float(row[2]), float(row[3])
+            value = math.nan if blank_value else float(row[4])
         except ValueError as e:
             raise PreprocessingError(f"{file}: line {number} has a non-numeric cell.") from e
-        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(value)):
+        if not (math.isfinite(x) and math.isfinite(y) and (blank_value or math.isfinite(value))):
             raise PreprocessingError(f"{file}: line {number} has a non-finite value.")
         if step < 1:
             raise PreprocessingError(f"{file}: line {number}: steps start at 1.")
@@ -156,15 +186,28 @@ def read_stations_long(path: PathInput, delimiter: str = ";") -> Stations:
             raise PreprocessingError(f"{file}: station {station} appears twice for step {step}.")
         values[step][station] = value
     steps = sorted(values)
-    if steps != list(range(1, len(steps) + 1)):
+    if allow_missing:
+        if not steps or steps[0] != 1:
+            raise PreprocessingError(f"{file}: steps must start at 1, got {steps}.")
+        if steps[-1] * len(coordinates) - (len(rows) - 1) > MAX_MISSING_CELLS:
+            raise PreprocessingError(
+                f"{file}: expanding the sparse station file would add more than {MAX_MISSING_CELLS} missing cells."
+            )
+    elif steps != list(range(1, len(steps) + 1)):
         raise PreprocessingError(f"{file}: steps must run from 1 without gaps, got {steps}.")
     ids = tuple(sorted(coordinates, key=lambda s: (len(s), s)))
-    matrix = np.empty((len(steps), len(ids)), dtype=float)
+    count = steps[-1] if allow_missing else len(steps)
+    matrix = (
+        np.full((count, len(ids)), math.nan)
+        if allow_missing
+        else np.empty((count, len(ids)), dtype=float)
+    )
     for step in steps:
-        missing = [station for station in ids if station not in values[step]]
-        if missing:
+        observed = values[step]
+        if not allow_missing and len(observed) != len(ids):
+            missing = [station for station in ids if station not in observed]
             raise PreprocessingError(f"{file}: step {step} lacks the station(s) {missing}.")
-        matrix[step - 1] = [values[step][station] for station in ids]
+        matrix[step - 1] = [observed.get(station, math.nan) for station in ids]
     return Stations(
         x=np.array([coordinates[s][0] for s in ids]),
         y=np.array([coordinates[s][1] for s in ids]),
@@ -379,11 +422,13 @@ def krige_series(
     return written
 
 
-def read_stations(path: PathInput, layout: StationsFormat, delimiter: str = ";") -> Stations:
+def read_stations(
+    path: PathInput, layout: StationsFormat, delimiter: str = ";", *, allow_missing: bool = False
+) -> Stations:
     return (
-        read_stations_long(path, delimiter)
+        read_stations_long(path, delimiter, allow_missing=allow_missing)
         if layout is StationsFormat.LONG
-        else read_stations_matrix(path, delimiter)
+        else read_stations_matrix(path, delimiter, allow_missing=allow_missing)
     )
 
 

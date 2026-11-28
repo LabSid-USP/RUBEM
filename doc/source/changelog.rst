@@ -13,6 +13,7 @@ The format follows `Keep a Changelog <https://keepachangelog.com/en/1.1.0/>`__.
 Added
 `````
 
+- Added ``rubem preprocess check-stations`` to report annual rainfall departures from a regional vector, with paired double mass totals and configurable review flags (`#386 <https://github.com/LabSid-USP/RUBEM/issues/386>`__).
 - Added ``rubem calibrate``: a differential evolution (SciPy) over the free
   calibration parameters, with ``w3`` derived from the other two weights,
   minimizing ``1000 (100 (1 - NSE))^2`` on the station series of one output

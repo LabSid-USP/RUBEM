@@ -205,6 +205,54 @@ def minmax_command(
         print(path)
 
 
+@app.command("check-stations")
+def check_stations_command(
+    stations: Annotated[
+        Path, typer.Argument(exists=True, dir_okay=False, help="Monthly rainfall station CSV.")
+    ],
+    output: Annotated[
+        Path, typer.Option("-o", "--output", dir_okay=False, help="Diagnostic CSV to write.")
+    ],
+    start_year: Annotated[int, typer.Option(min=1, max=9999, help="Calendar year of step 1.")],
+    start_month: Annotated[int, typer.Option(min=1, max=12, help="Calendar month of step 1.")] = 1,
+    year_start_month: Annotated[
+        int, typer.Option(min=1, max=12, help="First month of each reporting year.")
+    ] = 1,
+    min_months: Annotated[
+        int, typer.Option(min=1, max=12, help="Minimum observed months for a station-year total.")
+    ] = 12,
+    stations_format: Annotated[
+        str, typer.Option(help="Station layout: matrix or long.")
+    ] = "matrix",
+    delimiter: Annotated[str, typer.Option(help="Station file column delimiter.")] = ";",
+    ratio_min: Annotated[
+        float, typer.Option(min=0, help="Lower bound of the accepted observed/expected ratio.")
+    ] = 0.8,
+    ratio_max: Annotated[
+        float, typer.Option(min=0, help="Upper bound of the accepted observed/expected ratio.")
+    ] = 1.2,
+) -> None:
+    """Check monthly rainfall against a regional vector before kriging."""
+    from .station_consistency import check_stations
+
+    print(
+        _run(
+            lambda: check_stations(
+                stations,
+                output,
+                start_year=start_year,
+                start_month=start_month,
+                year_start_month=year_start_month,
+                min_months=min_months,
+                stations_format=stations_format,
+                delimiter=delimiter,
+                ratio_min=ratio_min,
+                ratio_max=ratio_max,
+            )
+        )
+    )
+
+
 @app.command("krige")
 def krige_command(
     stations: Annotated[
