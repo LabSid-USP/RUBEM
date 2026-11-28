@@ -368,6 +368,122 @@ def kp_command(
         print(path)
 
 
+@app.command("project-land-cover")
+def project_land_cover_command(
+    clone: Annotated[
+        Path, typer.Option(exists=True, dir_okay=False, help="Scenario grid and valid footprint.")
+    ],
+    projected_erosivity: Annotated[
+        Path, typer.Option(exists=True, dir_okay=False, help="Scenario rainfall erosivity (R).")
+    ],
+    erodibility: Annotated[
+        Path, typer.Option(exists=True, dir_okay=False, help="Soil erodibility (K).")
+    ],
+    ls: Annotated[
+        Path,
+        typer.Option(exists=True, dir_okay=False, help="Slope length and steepness factor (LS)."),
+    ],
+    base_cover: Annotated[
+        Path, typer.Option(exists=True, dir_okay=False, help="Base-year land cover class IDs.")
+    ],
+    lookup_table: Annotated[
+        list[Path],
+        typer.Option(
+            exists=True,
+            dir_okay=False,
+            help="Land use lookup table to check. Repeat for each table.",
+        ),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option("-o", "--output-dir", file_okay=False, help="Directory for this scenario."),
+    ],
+    base_ndvi: Annotated[
+        Path | None,
+        typer.Option(
+            exists=True,
+            dir_okay=False,
+            help="Base-year NDVI in [-1, 1], required for --percent-change.",
+        ),
+    ] = None,
+    base_erosivity: Annotated[
+        Path | None,
+        typer.Option(
+            exists=True,
+            dir_okay=False,
+            help="Base rainfall erosivity (R), required for --percent-change.",
+        ),
+    ] = None,
+    samples: Annotated[
+        Path | None,
+        typer.Option(exists=True, dir_okay=False, help="CSV of historical class_id,ndvi samples."),
+    ] = None,
+    history_ndvi: Annotated[
+        list[Path] | None,
+        typer.Option(
+            exists=True, dir_okay=False, help="Historical NDVI raster. Repeat in period order."
+        ),
+    ] = None,
+    history_cover: Annotated[
+        list[Path] | None,
+        typer.Option(
+            exists=True,
+            dir_okay=False,
+            help="Land cover raster for the corresponding historical period.",
+        ),
+    ] = None,
+    percent_change: Annotated[
+        float | None,
+        typer.Option(min=-100, help="Percentage change in each cell's base soil loss."),
+    ] = None,
+    absolute_tolerance: Annotated[
+        float | None, typer.Option(min=0, help="Basin-wide soil loss tolerance in tonnes/ha/year.")
+    ] = None,
+    fixed_class: Annotated[
+        list[int] | None,
+        typer.Option(help="Keep this class at its base locations. Repeat for multiple classes."),
+    ] = None,
+    protected_mask: Annotated[
+        Path | None,
+        typer.Option(
+            exists=True, dir_okay=False, help="Keep base land cover where this raster equals 1."
+        ),
+    ] = None,
+) -> None:
+    """Project NDVI and land cover for one soil loss tolerance scenario."""
+    from .._deps import require_runtime_deps
+
+    require_runtime_deps()
+    from .land_cover import project_land_cover
+
+    def operation():
+        historical_ndvi = history_ndvi or []
+        historical_cover = history_cover or []
+        if len(historical_ndvi) != len(historical_cover):
+            raise ValueError(
+                "Supply one --history-cover for each --history-ndvi in the same order."
+            )
+        return project_land_cover(
+            clone=clone,
+            base_ndvi=base_ndvi,
+            base_erosivity=base_erosivity,
+            projected_erosivity=projected_erosivity,
+            erodibility=erodibility,
+            ls=ls,
+            base_cover=base_cover,
+            lookup_tables=lookup_table,
+            output_dir=output_dir,
+            samples=samples,
+            history=list(zip(historical_ndvi, historical_cover)),
+            percent_change=percent_change,
+            absolute_tolerance=absolute_tolerance,
+            fixed_classes=fixed_class or [],
+            protected_mask=protected_mask,
+        )
+
+    print(_run(operation))
+
+
 def _run(operation):
     """Run a tool, turning its input errors into a clean exit."""
     import logging

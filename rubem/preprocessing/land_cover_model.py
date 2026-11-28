@@ -8,7 +8,6 @@ from math import isfinite
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-
 logger = logging.getLogger(__name__)
 
 
