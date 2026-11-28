@@ -68,7 +68,6 @@ class Tif2pcrTss(DynamicModel):
 
         # files
         self.Raster_files = glob.glob(os.path.join(self.Raster_path, "*.tif"))
-        os.chdir(self.Raster_path)
 
     def dynamic(self):
         """Return PCRaster MAP Series files from .tif format files
@@ -85,7 +84,7 @@ class Tif2pcrTss(DynamicModel):
 
         pcr_file = numpy2pcr(Scalar, file_array, -999)
 
-        self.report(pcr_file, self.file_name)
+        self.report(pcr_file, os.path.join(self.Raster_path, self.file_name))
 
 
 if __name__ == "__main__":

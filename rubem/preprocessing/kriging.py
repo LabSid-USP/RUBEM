@@ -33,7 +33,6 @@ warnings.warn(
 )
 
 import os
-import time
 
 import numpy as np
 import pykrige.kriging_tools as kt
@@ -63,7 +62,7 @@ class Krige_Interpolation(DynamicModel):
         DynamicModel.__init__(self)
         setclone(demMap)
         self.src_ds = demMap
-        self.rain_file = CSV
+        self.rain_file = os.path.join(path, CSV)
         self.Files_path = path
 
     def initial(self):
@@ -75,7 +74,6 @@ class Krige_Interpolation(DynamicModel):
         lry = uly + (ds.RasterYSize * yres)
         self.gridx = np.arange(ulx + (xres / 2), lrx, xres)
         self.gridy = np.arange(lry + (-yres / 2), uly, -yres)
-        os.chdir(self.Files_path)
 
         # User must define Number of lags (depends on the number of stations)
         self.n_lags = 25
@@ -86,8 +84,7 @@ class Krige_Interpolation(DynamicModel):
         :returns: tss files interpolated
         :rtype:PCRaster MAP Series"""
 
-        t = scalar(self.currentStep)
-        x = int(np.unique(pcr2numpy(t + 1, -999)))
+        x = self.currentTimeStep() + 1
         rain_data = np.genfromtxt(self.rain_file, delimiter=";")
         values = rain_data[:, x]
         result = np.all(values == values[0])
@@ -122,20 +119,26 @@ class Krige_Interpolation(DynamicModel):
         self.rain = numpy2pcr(Scalar, self.z1, -999)
 
         # Second argument correspond to files prefix (e.g. 'prec','etp','kp')
-        self.report(self.rain, "prec")
+        self.report(self.rain, os.path.join(self.Files_path, "prec"))
+
+
+def main(output_dir, dem, stations, timesteps):
+    """Run the example and display elapsed time."""
+    from time import perf_counter
+
+    start = perf_counter()
+    model = Krige_Interpolation(output_dir, dem, stations)
+    DynamicFramework(model, timesteps).run()
+    print(f"Elapsed time: {perf_counter() - start} seconds")
 
 
 if __name__ == "__main__":
     # Example invocation; edit the paths before running the module directly.
-    t1 = time.time()
     # Number of timesteps must to be <= csv columns data
     nrOfTimeSteps = 20
-    myModel = Krige_Interpolation(
+    main(
         "/path/for/output/files/",
         "/path/and/filename/dem.map",
         "/path/and/filename/CSV/file/data.csv",
+        nrOfTimeSteps,
     )
-    dynamicModel = DynamicFramework(myModel, nrOfTimeSteps)
-    dynamicModel.run()
-
-    print("Elapsed time: {} seconds".format(time.time() - t1))
