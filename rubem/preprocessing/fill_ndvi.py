@@ -149,33 +149,33 @@ def _write_member(target: Path, ndvi: RasterData, values: np.ndarray) -> None:
 
     gdal = _gdal()
     # GDAL stores a PCRaster CRS in an adjacent .aux.xml, published with the series.
-    dataset = gdal.GetDriverByName("PCRaster").Create(
-        str(target),
-        ndvi.cols,
-        ndvi.rows,
-        1,
-        gdal.GDT_Float32,
-        options=["PCRASTER_VALUESCALE=VS_SCALAR"],
-    )
     try:
-        dataset.SetGeoTransform(ndvi.geotransform)
-        if ndvi.projection:
-            dataset.SetProjection(ndvi.projection)
-        band = dataset.GetRasterBand(1)
-        if ndvi.scale != 1:
-            band.SetScale(ndvi.scale)
-        if ndvi.offset != 0:
-            band.SetOffset(ndvi.offset)
-        missing = band.GetNoDataValue()
-        if np.any(values == missing):
-            raise PreprocessingError(f"{target.name}: a value equals the PCRaster no-data value.")
-        values[~np.isfinite(values)] = missing
-        band.WriteArray(values)
-        dataset.FlushCache()
+        with gdal.GetDriverByName("PCRaster").Create(
+            str(target),
+            ndvi.cols,
+            ndvi.rows,
+            1,
+            gdal.GDT_Float32,
+            options=["PCRASTER_VALUESCALE=VS_SCALAR"],
+        ) as dataset:
+            dataset.SetGeoTransform(ndvi.geotransform)
+            if ndvi.projection:
+                dataset.SetProjection(ndvi.projection)
+            band = dataset.GetRasterBand(1)
+            if ndvi.scale != 1:
+                band.SetScale(ndvi.scale)
+            if ndvi.offset != 0:
+                band.SetOffset(ndvi.offset)
+            missing = band.GetNoDataValue()
+            if np.any(values == missing):
+                raise PreprocessingError(
+                    f"{target.name}: a value equals the PCRaster no-data value."
+                )
+            values[~np.isfinite(values)] = missing
+            band.WriteArray(values)
+            dataset.FlushCache()
     except RuntimeError as exc:
         raise PreprocessingError(f"Cannot write PCRaster member {target.name}: {exc}") from exc
-    finally:
-        dataset = None
 
 
 def fill_ndvi(

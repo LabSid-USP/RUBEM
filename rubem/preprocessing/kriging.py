@@ -75,7 +75,7 @@ class Krige_Interpolation(DynamicModel):
         lry = uly + (ds.RasterYSize * yres)
         self.gridx = np.arange(ulx + (xres / 2), lrx, xres)
         self.gridy = np.arange(lry + (-yres / 2), uly, -yres)
-        os.chdir(self.Files_path)
+        self._output_dir = os.path.abspath(self.Files_path)
 
         # User must define Number of lags (depends on the number of stations)
         self.n_lags = 25
@@ -86,9 +86,9 @@ class Krige_Interpolation(DynamicModel):
         :returns: tss files interpolated
         :rtype:PCRaster MAP Series"""
 
-        t = scalar(self.currentStep)
-        x = int(np.unique(pcr2numpy(t + 1, -999)))
-        rain_data = np.genfromtxt(self.rain_file, delimiter=";")
+        # The first two CSV columns hold the station coordinates.
+        x = self.currentTimeStep() + 1
+        rain_data = np.genfromtxt(os.path.join(self._output_dir, self.rain_file), delimiter=";")
         values = rain_data[:, x]
         result = np.all(values == values[0])
         if result:
@@ -122,7 +122,7 @@ class Krige_Interpolation(DynamicModel):
         self.rain = numpy2pcr(Scalar, self.z1, -999)
 
         # Second argument correspond to files prefix (e.g. 'prec','etp','kp')
-        self.report(self.rain, "prec")
+        self.report(self.rain, os.path.join(self._output_dir, "prec"))
 
 
 if __name__ == "__main__":

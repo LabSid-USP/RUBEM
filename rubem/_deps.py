@@ -6,6 +6,10 @@ _CONDA_ONLY_DEPENDENCIES = ("pcraster", "osgeo")
 _ENVIRONMENT_YML_URL = "https://github.com/LabSid-USP/RUBEM/blob/main/environment.yml"
 
 
+class MissingDependencyError(ImportError):
+    """An operation needs an optional or native dependency that is unavailable."""
+
+
 def missing_runtime_deps() -> list[str]:
     """Return the conda-only runtime dependencies that are not importable.
 
@@ -46,11 +50,11 @@ def runtime_deps_message(missing: list[str]) -> str:
 def require_runtime_deps() -> None:
     """Fail fast with guidance when pcraster or GDAL are not importable.
 
-    :raises SystemExit: If any conda-only dependency is missing.
+    :raises MissingDependencyError: If any conda-only dependency is missing.
     """
     missing = missing_runtime_deps()
     if missing:
-        raise SystemExit(runtime_deps_message(missing))
+        raise MissingDependencyError(runtime_deps_message(missing))
 
 
 _PREPROCESSING_DEPENDENCIES = ("pykrige", "skgstat")
@@ -59,13 +63,13 @@ _PREPROCESSING_DEPENDENCIES = ("pykrige", "skgstat")
 def require_preprocessing_deps() -> None:
     """Fail fast with guidance when the optional kriging dependencies are missing.
 
-    :raises SystemExit: If pykrige or scikit-gstat is not importable.
+    :raises MissingDependencyError: If pykrige or scikit-gstat is not importable.
     """
     missing = [
         name for name in _PREPROCESSING_DEPENDENCIES if importlib.util.find_spec(name) is None
     ]
     if missing:
-        raise SystemExit(
+        raise MissingDependencyError(
             "This preprocessing tool needs the optional dependencies "
             f"{', '.join(missing)}. Install them with 'pip install \"rubem[preprocessing]\"'."
         )
@@ -114,8 +118,8 @@ def calibration_deps_message(missing: list[str] | None = None) -> str:
 def require_calibration_deps() -> None:
     """Fail fast with guidance when SciPy is not importable.
 
-    :raises SystemExit: If any optional calibration dependency is missing.
+    :raises MissingDependencyError: If any optional calibration dependency is missing.
     """
     missing = missing_calibration_deps()
     if missing:
-        raise SystemExit(calibration_deps_message(missing))
+        raise MissingDependencyError(calibration_deps_message(missing))

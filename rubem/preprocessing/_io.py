@@ -107,6 +107,13 @@ class RasterData:
             valid &= self.array != self.nodata
         return valid
 
+    def statistics(self) -> tuple[int, tuple[float, float] | None]:
+        """Return the number and range of valid samples. An empty band has no range."""
+        values = self.array[self.mask()]
+        if not values.size:
+            return 0, None
+        return values.size, (values.min(), values.max())
+
     def all_nodata(self) -> bool:
         return not self.mask().any()
 

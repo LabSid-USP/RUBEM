@@ -1,11 +1,10 @@
-"""Exercise the fill-ndvi command on model-named GeoTIFF and PCRaster series."""
+"""Exercise the NDVI gap-filling operation on model-named GeoTIFF and PCRaster series."""
 
 import csv
 
 import numpy as np
 import pytest
 
-from rubem.cli import main
 from rubem.file._naming import output_raster_filename, raster_series_filename
 from rubem.preprocessing._io import PreprocessingError, read_raster, write_geotiff
 from rubem.preprocessing.fill_ndvi import fill_ndvi
@@ -26,39 +25,23 @@ def tiff(directory, prefix, step, values, *, transform=TRANSFORM, projection=PRO
 
 
 def run_fill(directory, clone, first, last, mode="annual"):
-    main(
-        [
-            "preprocess",
-            "fill-ndvi",
-            str(directory),
-            "--prefix",
-            "ndvi",
-            "--land-cover",
-            str(directory),
-            "--land-cover-prefix",
-            "lu",
-            "--clone",
-            str(clone),
-            "--output-dir",
-            str(directory / "filled"),
-            "--first-step",
-            str(first),
-            "--last-step",
-            str(last),
-            "--start-year",
-            "2020",
-            "--start-month",
-            "12",
-            "--land-cover-mode",
-            mode,
-        ]
+    return fill_ndvi(
+        directory,
+        "ndvi",
+        directory,
+        "lu",
+        clone,
+        directory / "filled",
+        first_step=first,
+        last_step=last,
+        start_year=2020,
+        start_month=12,
+        land_cover_mode=mode,
     )
 
 
 @pytest.mark.parametrize(("mode", "cover_numbers"), [("annual", (2020, 2021)), ("steps", (1, 6))])
-def test_uses_effective_cover_at_a_year_boundary(
-    tmp_path, capsys, restore_logging, mode, cover_numbers
-):
+def test_uses_effective_cover_at_a_year_boundary(tmp_path, mode, cover_numbers):
     first = tiff(tmp_path, "lu", cover_numbers[0], [1, 1, 2, -99, -99])
     second = tiff(tmp_path, "lu", cover_numbers[1], [1, 1, 1, -99, -99])
     december = tiff(tmp_path, "ndvi", 5, [np.inf, 0, 0.75, -99, 0.5])
@@ -90,11 +73,10 @@ def test_uses_effective_cover_at_a_year_boundary(
             [str(january), str(out / january.name)],
             [str(second), str(out / january.name)],
         ]
-    assert "Step 5 filled cells: criterion 1=1, 2=0, 3=0" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("failure", ["missing", "geometry", "unobserved"])
-def test_failure_on_a_later_member_publishes_nothing(tmp_path, capsys, restore_logging, failure):
+def test_failure_on_a_later_member_publishes_nothing(tmp_path, failure):
     clone = tiff(tmp_path, "lu", 2020, [1, 1])
     tiff(tmp_path, "lu", 2021, [1, 2])
     tiff(tmp_path, "ndvi", 1, [0, -99])
@@ -107,16 +89,12 @@ def test_failure_on_a_later_member_publishes_nothing(tmp_path, capsys, restore_l
         tiff(tmp_path, "ndvi", 2, [0, -99])
         expected = "class 2 has no valid NDVI observations in 2021"
 
-    with pytest.raises(SystemExit) as error:
+    with pytest.raises(PreprocessingError, match=expected):
         run_fill(tmp_path, clone, 1, 2)
-    assert error.value.code == 1
-    assert expected in capsys.readouterr().err
     assert not (tmp_path / "filled").exists()
 
 
-def test_native_pcraster_round_trip_includes_projection_and_valid_sentinel(
-    tmp_path, restore_logging
-):
+def test_native_pcraster_round_trip_includes_projection_and_valid_sentinel(tmp_path):
     import pcraster as pcr
     from osgeo import gdal
 
@@ -227,15 +205,13 @@ def test_a_fill_equal_to_source_nodata_remains_valid(tmp_path):
     assert np.isfinite(data.nodata)
 
 
-def test_refuses_geometry_that_pcraster_cannot_store(tmp_path, capsys, restore_logging):
+def test_refuses_geometry_that_pcraster_cannot_store(tmp_path):
     rotated = (0, 500, 5, 1500, 0, -500)
     clone = tiff(tmp_path, "lu", 2020, [1, 1], transform=rotated)
     # GDAL can read a rotated GeoTIFF under a PCRaster series name.
     write_geotiff(
         tmp_path / raster_series_filename("ndvi", 1), np.array([[0.1, 0.2]], np.float32), rotated
     )
-    with pytest.raises(SystemExit) as error:
+    with pytest.raises(PreprocessingError, match="Cannot write PCRaster member"):
         run_fill(tmp_path, clone, 1, 1)
-    assert error.value.code == 1
-    assert "Cannot write PCRaster member" in capsys.readouterr().err
     assert not (tmp_path / "filled").exists()

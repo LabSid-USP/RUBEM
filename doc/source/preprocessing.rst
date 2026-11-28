@@ -321,3 +321,15 @@ The command uses the following criteria in order, using only original observatio
 Band scale and offset are retained. When they differ between months, class means are combined in physical NDVI units. Valid zeroes contribute to the means and stay unchanged. A raster no-data value or a non-finite value is a gap. Where land cover is missing there is no class to use, so existing NDVI values stay valid and gaps stay missing. Each input must match the clone geometry.
 
 The command reads the inputs in two passes, first to collect observed means and then to write the result. Keep the input files fixed during the run. Choose a new output directory. It receives the completed series with its original names, geometry and projection, :file:`manifest.csv` mapping each monthly NDVI and land cover source to its output, and :file:`summary.csv` with columns ``step,class,criterion,cells`` and a row for each class filled. The command also logs the number of cells filled by each criterion for every step.
+
+Python callers can run the same operation directly. It returns the paths of the filled maps in step order.
+
+.. code-block:: python
+
+    from rubem.preprocessing.fill_ndvi import fill_ndvi
+
+    maps = fill_ndvi(
+        "inputs/ndvi", "ndvi", "inputs/cover", "lu", "inputs/dem.map",
+        "outputs/filled-ndvi", first_step=1, last_step=24,
+        start_year=2005, start_month=10,
+    )

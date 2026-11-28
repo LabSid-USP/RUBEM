@@ -212,6 +212,12 @@ class TestContracts:
             check_same_geometry(reference, other_crs, "series")
 
     @pytest.mark.unit
+    def test_statistics_use_only_valid_cells(self):
+        array = np.array([[np.nan, -99.0], [-2.5, 0.0]])
+        assert RasterData(array, -99, TRANSFORM, "").statistics() == (2, (-2.5, 0.0))
+        assert RasterData(array[:1], -99, TRANSFORM, "").statistics() == (0, None)
+
+    @pytest.mark.unit
     def test_all_nodata_policy(self, caplog):
         empty = RasterData(np.full((2, 2), -9999.0), -9999.0, TRANSFORM, "", "empty.tif")
         full = RasterData(np.ones((2, 2)), -9999.0, TRANSFORM, "", "full.tif")

@@ -23,20 +23,13 @@ import typer
 from pydantic import ValidationError
 
 from . import __release__
-from ._deps import require_calibration_deps, require_runtime_deps
+from ._deps import MissingDependencyError, require_calibration_deps, require_runtime_deps
 from .configuration._problems import ConfigurationError
 from .configuration.app_settings import AppSettings
 from .preprocessing.cli import app as preprocess_app
 from .validation.cli_validators import file_path_cli_arg_validator
 
 logger = logging.getLogger(__name__)
-
-# Serilog Like {Level:u3}
-logging.addLevelName(logging.DEBUG, "DBG")
-logging.addLevelName(logging.INFO, "INF")
-logging.addLevelName(logging.WARNING, "WRN")
-logging.addLevelName(logging.ERROR, "ERR")
-logging.addLevelName(logging.FATAL, "FTL")
 
 EPILOG = (
     f"RUBEM {__release__} Copyright (C) 2020-2024 - LabSid/PHA/EPUSP - "
@@ -594,6 +587,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         # a failed run) comes back as its exit code; a command that returns
         # normally yields ``None``.
         code = app(args=arguments, prog_name="rubem", standalone_mode=False)
+    except MissingDependencyError as e:
+        raise SystemExit(str(e)) from e
     except typer.Abort as e:
         logger.critical("RUBEM was interrupted by the user.")
         raise SystemExit(2) from e
@@ -609,6 +604,13 @@ def main(argv: Sequence[str] | None = None) -> None:
 
 
 def setup_logging(custom_logging_config: dict | None = None):
+    # Serilog Like {Level:u3}
+    logging.addLevelName(logging.DEBUG, "DBG")
+    logging.addLevelName(logging.INFO, "INF")
+    logging.addLevelName(logging.WARNING, "WRN")
+    logging.addLevelName(logging.ERROR, "ERR")
+    logging.addLevelName(logging.FATAL, "FTL")
+
     log_format = "%(asctime)s.%(msecs)03d [%(levelname)s] %(name)s: %(message)s"
     console_handler_config = {
         "class": "logging.StreamHandler",

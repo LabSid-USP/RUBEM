@@ -52,6 +52,10 @@ pip install -e '.[dev]'
 - Update the documentation when behavior changes; `sphinx-build -W` must stay
   clean (`pip install -e '.[docs]'`, then build `doc/source`).
 
+## CLI and Python library
+
+Implement each operation in its feature module so Python callers can pass ordinary arguments, receive results and handle exceptions. Keep argument parsing, terminal formatting, logging configuration and process exit codes in the CLI adapters. The CLI calls the same implementation as Python callers. Test the operation directly and cover argument translation, output and exit behavior at the command boundary.
+
 ## Commit and pull request style
 
 - Imperative, capitalized commit subjects without a trailing period

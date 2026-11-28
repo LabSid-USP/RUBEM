@@ -116,12 +116,26 @@ select = [
   "E4", "E7", "E9",  # pycodestyle errors
   "F",               # pyflakes
   "I",               # isort
+  "TID251",          # CLI dependencies stay in command adapters
   "PTH",             # pathlib instead of os.path
   "UP",              # pyupgrade (Python 3.12 idioms)
   "W",               # pycodestyle warnings
 ]
 
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typer".msg = "Keep Typer in command adapters."
+"argparse".msg = "Keep argument parsing in command adapters."
+"click".msg = "Keep Click in command adapters."
+"rubem.cli".msg = "Import the underlying library operation."
+"rubem.preprocessing.cli".msg = "Import the underlying preprocessing operation."
+"rubem.validation.cli_validators".msg = "Keep command-line validators in command adapters."
+
 [tool.ruff.lint.per-file-ignores]
+"!rubem/**" = ["TID251"]
+"rubem/__main__.py" = ["TID251"]
+"rubem/cli.py" = ["TID251"]
+"rubem/preprocessing/cli.py" = ["TID251"]
+"rubem/validation/cli_validators.py" = ["TID251"]
 # Legacy re-export and preprocessing modules keep their star imports until the
 # preprocessing overhaul rewrites them; the tests move to pathlib with the
 # coverage hardening pass.

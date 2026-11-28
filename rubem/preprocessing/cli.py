@@ -29,17 +29,16 @@ def info(
 
     def operation():
         data = read_raster(raster)
-        valid = data.mask()
+        valid_count, value_range = data.statistics()
         print(f"File: {data.source}")
         print(f"Size: {data.cols} columns x {data.rows} rows")
         print(f"Cell: {data.cell_size} (west {data.west}, north {data.north})")
         print(f"Rotated: {'yes' if data.is_rotated else 'no'}")
         print(f"Type: {data.array.dtype}")
         print(f"No-data value: {data.nodata}")
-        print(f"Valid cells: {int(valid.sum())} of {valid.size}")
-        if valid.any():
-            values = data.array[valid]
-            print(f"Range: {values.min()} to {values.max()}")
+        print(f"Valid cells: {valid_count} of {data.rows * data.cols}")
+        if value_range is not None:
+            print(f"Range: {value_range[0]} to {value_range[1]}")
         print(f"Projection: {data.projection or 'none'}")
 
     _run(operation)
