@@ -64,7 +64,7 @@ def test_only_inputs_used_in_each_mode_propagate_missing_values(tolerance):
 
 def test_absolute_projection_without_base_rasters():
     assert projected_ndvi(None, None, 20, 0.5, 4, absolute=12) == pytest.approx(0.4)
-    with pytest.raises(ValueError, match="requires --base-ndvi"):
+    with pytest.raises(ValueError, match="requires base NDVI"):
         projected_ndvi(None, None, 20, 0.5, 4, percent=20)
 
 

@@ -107,7 +107,7 @@ def projected_ndvi(
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         if percent is not None:
             if base_ndvi is None or r_base is None:
-                raise ValueError("--percent-change requires --base-ndvi and --base-erosivity.")
+                raise ValueError("A percentage change requires base NDVI and base erosivity.")
             base = np.asarray(base_ndvi, dtype=np.float64)
             base_r = np.asarray(r_base, dtype=np.float64)
             valid = valid & (base >= -1) & (base <= 1) & np.isfinite(base_r) & (base_r >= 0)

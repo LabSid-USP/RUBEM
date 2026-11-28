@@ -61,6 +61,15 @@ class AllNoDataPolicy(StrEnum):
 
 
 @dataclass(frozen=True)
+class RasterStatistics:
+    """Cell count and extremes within the valid footprint of a raster."""
+
+    count: int
+    minimum: float | int | complex | None
+    maximum: float | int | complex | None
+
+
+@dataclass(frozen=True)
 class RasterData:
     """The content and geometry of one single-band raster."""
 
@@ -104,6 +113,13 @@ class RasterData:
         if self.nodata is not None:
             valid &= self.array != self.nodata
         return valid
+
+    def statistics(self) -> RasterStatistics:
+        """Summarize the valid cells, leaving both extremes absent for an empty footprint."""
+        values = self.array[self.mask()]
+        if not values.size:
+            return RasterStatistics(0, None, None)
+        return RasterStatistics(values.size, values.min().item(), values.max().item())
 
     def all_nodata(self) -> bool:
         return not self.mask().any()

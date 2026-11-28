@@ -13,6 +13,7 @@ from rubem.configuration.model_configuration import ModelConfiguration
 from rubem.configuration.model_configuration_file import ModelConfigurationFile
 from rubem.configuration.model_configuration_file_v1 import ModelConfigurationFileV1
 from rubem.configuration.output_format import OutputFileFormat, TimeSeriesFileFormat
+from rubem.configuration.schema import SchemaFormat, configuration_schema
 from rubem.core import DynamicFrameworkWrapper
 from tests.helpers.compare import compare_csv, compare_rasters
 from tests.helpers.synthetic import series_name, write_synthetic_dataset
@@ -407,17 +408,13 @@ class TestMigrateCommand:
         assert "Invalid configuration" in capsys.readouterr().err
 
 
-class TestSchemaCommand:
+class TestConfigurationSchema:
     @pytest.mark.unit
-    def test_1_0_is_the_default_schema(self, capsys, restore_logging):
-        main(["config", "schema"])
-
-        schema = json.loads(capsys.readouterr().out)
+    def test_1_0_is_the_default_schema(self):
+        schema = configuration_schema()
         assert schema["title"] == "ModelConfigurationFileV1"
         assert "raster_series" in schema["properties"]
 
     @pytest.mark.unit
-    def test_the_legacy_schema_is_still_available(self, capsys, restore_logging):
-        main(["config", "schema", "--format", "legacy"])
-
-        assert json.loads(capsys.readouterr().out)["title"] == "ModelConfigurationFile"
+    def test_the_legacy_schema_is_still_available(self):
+        assert configuration_schema(SchemaFormat.legacy)["title"] == "ModelConfigurationFile"

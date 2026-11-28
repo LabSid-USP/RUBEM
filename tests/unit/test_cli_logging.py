@@ -1,8 +1,19 @@
 import logging
+import subprocess
+import sys
 
 import pytest
 
 from rubem.cli import setup_logging
+
+
+@pytest.mark.unit
+def test_importing_cli_does_not_change_host_logging():
+    code = (
+        "import logging; before = logging.getLevelNamesMapping(); "
+        "import rubem.cli; assert logging.getLevelNamesMapping() == before"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
 
 
 class TestSetupLogging:

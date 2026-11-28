@@ -13,9 +13,10 @@ USES = re.compile(r"^\s*-?\s*uses:\s*(?P<ref>\S+)")
 PINNED = re.compile(r"^[^@]+@[0-9a-f]{40}$")
 
 
-def main() -> int:
+def unpinned_actions(directory: Path) -> list[str]:
+    """Return the locations of external actions lacking a full commit SHA."""
     failures = []
-    for workflow in sorted(Path(".github/workflows").glob("*.y*ml")):
+    for workflow in sorted(directory.glob("*.y*ml")):
         for number, line in enumerate(workflow.read_text(encoding="utf-8").splitlines(), start=1):
             match = USES.match(line)
             if not match:
@@ -25,6 +26,11 @@ def main() -> int:
                 continue
             if not PINNED.match(ref):
                 failures.append(f"{workflow}:{number}: {ref}")
+    return failures
+
+
+def main() -> int:
+    failures = unpinned_actions(Path(".github/workflows"))
     for failure in failures:
         print(f"unpinned action: {failure}", file=sys.stderr)
     return 1 if failures else 0
