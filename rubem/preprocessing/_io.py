@@ -117,6 +117,31 @@ def _gdal():
     return gdal
 
 
+def _check_source_files(dataset, source: Path, outputs: frozenset[Path]) -> None:
+    """Protect backing rasters on reruns, including sources behind nested GDAL VRTs."""
+    gdal = _gdal()
+    seen = {source.resolve()}
+
+    def check(current):
+        virtual = current.GetDriver().ShortName == "VRT"
+        for name in current.GetFileList() or ():
+            path = Path(name).resolve()
+            if path in outputs:
+                raise PreprocessingError(
+                    f"Input {source} depends on {name}, which would be overwritten."
+                )
+            if path in seen:
+                continue
+            seen.add(path)
+            # A VRT lists its immediate sources. Open child datasets to discover
+            # their own backing files. Ancillary files need only the path check.
+            if virtual and gdal.IdentifyDriverEx(name, gdal.OF_RASTER) is not None:
+                child = gdal.OpenEx(name, gdal.OF_RASTER)
+                check(child)
+
+    check(dataset)
+
+
 def read_raster(
     path: PathInput, band: int = 1, *, output_paths: frozenset[Path] = frozenset()
 ) -> RasterData:
@@ -136,11 +161,7 @@ def read_raster(
         raise PreprocessingError(f"{file} cannot be opened as a raster: {e}") from e
     try:
         if output_paths:
-            for dependency in dataset.GetFileList() or ():
-                if Path(dependency).resolve() in output_paths:
-                    raise PreprocessingError(
-                        f"Input {file} depends on {dependency}, which would be overwritten."
-                    )
+            _check_source_files(dataset, file, output_paths)
         if band < 1 or band > dataset.RasterCount:
             raise PreprocessingError(
                 f"{file} has {dataset.RasterCount} band(s); band {band} does not exist."

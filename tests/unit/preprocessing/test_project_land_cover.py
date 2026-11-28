@@ -191,7 +191,8 @@ def test_history_pair_count_mismatch_is_reported(scenario, capsys):
     assert "one --history-cover for each --history-ndvi" in capsys.readouterr().err
 
 
-def test_vrt_source_is_preserved_on_rerun(scenario, tmp_path, capsys):
+@pytest.mark.parametrize("nested", [False, True])
+def test_vrt_source_is_preserved_on_rerun(scenario, tmp_path, capsys, nested):
     from osgeo import gdal
 
     run(scenario)
@@ -200,6 +201,12 @@ def test_vrt_source_is_preserved_on_rerun(scenario, tmp_path, capsys):
     original = previous_ndvi.read_bytes()
     vrt = tmp_path / "previous.vrt"
     gdal.Translate(str(vrt), str(previous_ndvi), format="VRT").Close()
+    if nested:
+        outer = tmp_path / "outer.vrt"
+        # Construct the indirection explicitly: Translate may flatten VRTs.
+        outer.write_text(vrt.read_text().replace("future/ndvi_cp.map", "previous.vrt"))
+        assert "previous.vrt" in outer.read_text()
+        vrt = outer
     scenario["base-ndvi"] = vrt
     with pytest.raises(SystemExit) as error:
         run(scenario)

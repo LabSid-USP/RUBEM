@@ -93,7 +93,9 @@ def project_land_cover(
         raise PreprocessingError("Supply at least one land use lookup table.")
     fixed = set(fixed_classes)
 
-    read_input = partial(read_raster, output_paths=frozenset(targets))
+    read_input = partial(
+        read_raster, output_paths=frozenset(path for path in targets if path.exists())
+    )
     grid = read_input(clone)
 
     def values(path: Path) -> np.ndarray:
