@@ -1,0 +1,241 @@
+"""Exercise the fill-ndvi command on model-named GeoTIFF and PCRaster series."""
+
+import csv
+
+import numpy as np
+import pytest
+
+from rubem.cli import main
+from rubem.file._naming import output_raster_filename, raster_series_filename
+from rubem.preprocessing._io import PreprocessingError, read_raster, write_geotiff
+from rubem.preprocessing.fill_ndvi import fill_ndvi
+
+pytestmark = pytest.mark.unit
+TRANSFORM = (0, 500, 0, 1500, 0, -500)
+PROJECTION = 'LOCAL_CS["Engineering grid",UNIT["metre",1]]'
+
+
+def tiff(directory, prefix, step, values, *, transform=TRANSFORM, projection=PROJECTION):
+    return write_geotiff(
+        directory / output_raster_filename(prefix, step, "tif"),
+        np.array([values], dtype=np.float32),
+        transform,
+        projection,
+        nodata=-99,
+    )
+
+
+def run_fill(directory, clone, first, last, mode="annual"):
+    main(
+        [
+            "preprocess",
+            "fill-ndvi",
+            str(directory),
+            "--prefix",
+            "ndvi",
+            "--land-cover",
+            str(directory),
+            "--land-cover-prefix",
+            "lu",
+            "--clone",
+            str(clone),
+            "--output-dir",
+            str(directory / "filled"),
+            "--first-step",
+            str(first),
+            "--last-step",
+            str(last),
+            "--start-year",
+            "2020",
+            "--start-month",
+            "12",
+            "--land-cover-mode",
+            mode,
+        ]
+    )
+
+
+@pytest.mark.parametrize(("mode", "cover_numbers"), [("annual", (2020, 2021)), ("steps", (1, 6))])
+def test_uses_effective_cover_at_a_year_boundary(
+    tmp_path, capsys, restore_logging, mode, cover_numbers
+):
+    first = tiff(tmp_path, "lu", cover_numbers[0], [1, 1, 2, -99, -99])
+    second = tiff(tmp_path, "lu", cover_numbers[1], [1, 1, 1, -99, -99])
+    december = tiff(tmp_path, "ndvi", 5, [np.inf, 0, 0.75, -99, 0.5])
+    january = tiff(tmp_path, "ndvi", 6, [-99, 0, 0.75, -99, 0.5])
+    (tmp_path / "ndvi0000.000").touch()  # Step zero is outside the model series.
+    original = december.read_bytes()
+
+    run_fill(tmp_path, first, 5, 6, mode)
+
+    out = tmp_path / "filled"
+    for path, mean in [(december, 0), (january, 0.375)]:
+        data = read_raster(out / path.name)
+        np.testing.assert_array_equal(data.array, [[mean, 0, 0.75, -99, 0.5]])
+        assert data.nodata == -99
+        assert data.projection == read_raster(path).projection
+        assert data.geotransform == TRANSFORM
+    assert december.read_bytes() == original
+    with (out / "summary.csv").open(newline="") as stream:
+        assert list(csv.reader(stream)) == [
+            ["step", "class", "criterion", "cells"],
+            ["5", "1", "1", "1"],
+            ["6", "1", "1", "1"],
+        ]
+    with (out / "manifest.csv").open(newline="") as stream:
+        assert list(csv.reader(stream)) == [
+            ["source", "target"],
+            [str(december), str(out / december.name)],
+            [str(first), str(out / december.name)],
+            [str(january), str(out / january.name)],
+            [str(second), str(out / january.name)],
+        ]
+    assert "Step 5 filled cells: criterion 1=1, 2=0, 3=0" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("failure", ["missing", "geometry", "unobserved"])
+def test_failure_on_a_later_member_publishes_nothing(tmp_path, capsys, restore_logging, failure):
+    clone = tiff(tmp_path, "lu", 2020, [1, 1])
+    tiff(tmp_path, "lu", 2021, [1, 2])
+    tiff(tmp_path, "ndvi", 1, [0, -99])
+    if failure == "missing":
+        expected = "Missing NDVI raster for step 2"
+    elif failure == "geometry":
+        tiff(tmp_path, "ndvi", 2, [0, 0.5], transform=(10, 500, 0, 1500, 0, -500))
+        expected = "geometry"
+    else:
+        tiff(tmp_path, "ndvi", 2, [0, -99])
+        expected = "class 2 has no valid NDVI observations in 2021"
+
+    with pytest.raises(SystemExit) as error:
+        run_fill(tmp_path, clone, 1, 2)
+    assert error.value.code == 1
+    assert expected in capsys.readouterr().err
+    assert not (tmp_path / "filled").exists()
+
+
+def test_native_pcraster_round_trip_includes_projection_and_valid_sentinel(
+    tmp_path, restore_logging
+):
+    import pcraster as pcr
+    from osgeo import gdal
+
+    pcr.setclone(1, 4, 500, 0, 1500)
+    clone = tiff(tmp_path, "lu", 2020, [1, 1, 2, -99])
+    source = tmp_path / raster_series_filename("ndvi", 1)
+    pcr.report(
+        pcr.numpy2pcr(pcr.Scalar, np.array([[-9999, -99, 0, -99]], np.float32), -99), str(source)
+    )
+    ds = gdal.Open(str(source), gdal.GA_Update)
+    ds.SetProjection(PROJECTION)
+    ds = None
+
+    run_fill(tmp_path, clone, 1, 1)
+
+    target = tmp_path / "filled" / source.name
+    data = read_raster(target)
+    assert data.projection == read_raster(source).projection
+    assert data.geotransform == TRANSFORM
+    np.testing.assert_array_equal(
+        pcr.pcr2numpy(pcr.readmap(str(target)), -99), [[-9999, -9999, 0, -99]]
+    )
+
+
+def test_fill_converts_neighbor_means_between_band_encodings(tmp_path):
+    transform = (0, 1, 0, 3, 0, -1)
+    clone = write_geotiff(tmp_path / "lu00002020.tif", np.ones((1, 2), np.uint8), transform)
+    for step, samples, scale, offset in (
+        (1, [0, -9], 0.01, 0.25),
+        (2, [-9, -9], 0.02, -0.25),
+        (3, [10, 30], 0.01, 0.25),
+    ):
+        write_geotiff(
+            tmp_path / f"ndvi{step:06d}.tif",
+            np.array([samples], np.int16),
+            transform,
+            nodata=-9,
+            scale=scale,
+            offset=offset,
+        )
+    paths = fill_ndvi(
+        tmp_path,
+        "ndvi",
+        tmp_path,
+        "lu",
+        clone,
+        tmp_path / "filled",
+        start_year=2020,
+        start_month=1,
+        first_step=1,
+        last_step=3,
+    )
+    start, middle, end = map(read_raster, paths)
+    np.testing.assert_array_equal(start.array, [[0, 0]])
+    np.testing.assert_allclose(middle.array, [[30, 30]])
+    np.testing.assert_array_equal(end.array, [[10, 30]])
+    assert (middle.scale, middle.offset) == (0.02, -0.25)
+
+
+def test_fill_refuses_to_round_observed_large_integers(tmp_path):
+    from osgeo import gdal
+
+    transform = (0, 1, 0, 3, 0, -1)
+    clone = write_geotiff(tmp_path / "lu00002020.tif", np.ones((1, 2), np.uint8), transform)
+    write_geotiff(tmp_path / "ndvi000001.tif", np.array([[2**53 + 1, -1]], np.int64), transform)
+
+    with gdal.Open(str(tmp_path / "ndvi000001.tif"), gdal.GA_Update) as ds:
+        ds.GetRasterBand(1).SetNoDataValue(-1)
+    with pytest.raises(PreprocessingError, match="preserve all observed values"):
+        fill_ndvi(
+            tmp_path,
+            "ndvi",
+            tmp_path,
+            "lu",
+            clone,
+            tmp_path / "filled",
+            start_year=2020,
+            start_month=1,
+            first_step=1,
+            last_step=1,
+        )
+    assert not (tmp_path / "filled").exists()
+
+
+def test_a_fill_equal_to_source_nodata_remains_valid(tmp_path):
+    # A cloudy product uses zero as its own marker, but the observed class mean is zero.
+    clone = write_geotiff(
+        tmp_path / "land_cover2020.tif", np.array([[1, 1, 1, -1]], np.int16), TRANSFORM, nodata=-1
+    )
+    write_geotiff(
+        tmp_path / "vegetatio1.tif", np.array([[-0.5, 0.5, 0, 0]], np.float32), TRANSFORM, nodata=0
+    )
+    [path] = fill_ndvi(
+        tmp_path,
+        "vegetatio",
+        tmp_path,
+        "land_cover",
+        clone,
+        tmp_path / "filled",
+        first_step=1,
+        last_step=1,
+        start_year=2020,
+        start_month=1,
+    )
+    data = read_raster(path)
+    assert data.mask().tolist() == [[True, True, True, False]]
+    assert data.array[0, 2] == 0
+    assert np.isfinite(data.nodata)
+
+
+def test_refuses_geometry_that_pcraster_cannot_store(tmp_path, capsys, restore_logging):
+    rotated = (0, 500, 5, 1500, 0, -500)
+    clone = tiff(tmp_path, "lu", 2020, [1, 1], transform=rotated)
+    # GDAL can read a rotated GeoTIFF under a PCRaster series name.
+    write_geotiff(
+        tmp_path / raster_series_filename("ndvi", 1), np.array([[0.1, 0.2]], np.float32), rotated
+    )
+    with pytest.raises(SystemExit) as error:
+        run_fill(tmp_path, clone, 1, 1)
+    assert error.value.code == 1
+    assert "Cannot write PCRaster member" in capsys.readouterr().err
+    assert not (tmp_path / "filled").exists()

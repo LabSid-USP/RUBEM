@@ -205,6 +205,66 @@ def minmax_command(
         print(path)
 
 
+@app.command("fill-ndvi")
+def fill_ndvi_command(
+    input_dir: Annotated[
+        Path, typer.Argument(exists=True, file_okay=False, help="Monthly NDVI series directory.")
+    ],
+    prefix: Annotated[str, typer.Option(help="NDVI series prefix.")],
+    land_cover: Annotated[
+        Path, typer.Option(exists=True, file_okay=False, help="Land cover series directory.")
+    ],
+    land_cover_prefix: Annotated[str, typer.Option(help="Land cover series prefix.")],
+    clone: Annotated[
+        Path, typer.Option(exists=True, dir_okay=False, help="Reference raster geometry.")
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "-o", "--output-dir", help="New directory for the filled series and audit tables."
+        ),
+    ],
+    last_step: Annotated[int, typer.Option(min=1, help="Last monthly NDVI step (inclusive).")],
+    start_year: Annotated[
+        int, typer.Option(min=1, max=9999, help="Calendar year of the first selected step.")
+    ],
+    start_month: Annotated[
+        int, typer.Option(min=1, max=12, help="Calendar month of the first selected step.")
+    ],
+    first_step: Annotated[
+        int, typer.Option(min=1, help="First monthly NDVI step (inclusive).")
+    ] = 1,
+    land_cover_mode: Annotated[
+        str,
+        typer.Option(
+            help="annual (member numbered by calendar year) or steps (carry forward the latest land cover)."
+        ),
+    ] = "annual",
+) -> None:
+    """Fill monthly NDVI gaps using observed means by land cover class."""
+    from .._deps import require_runtime_deps
+
+    require_runtime_deps()
+    from .fill_ndvi import fill_ndvi
+
+    for path in _run(
+        lambda: fill_ndvi(
+            input_dir,
+            prefix,
+            land_cover,
+            land_cover_prefix,
+            clone,
+            output_dir,
+            first_step=first_step,
+            last_step=last_step,
+            start_year=start_year,
+            start_month=start_month,
+            land_cover_mode=land_cover_mode,
+        )
+    ):
+        print(path)
+
+
 @app.command("krige")
 def krige_command(
     stations: Annotated[

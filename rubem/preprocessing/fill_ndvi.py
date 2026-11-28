@@ -1,0 +1,259 @@
+"""Fill monthly NDVI gaps with observed land-cover class means (supplement §3.1.5)."""
+
+import csv
+import logging
+import re
+from bisect import bisect_right
+from dataclasses import dataclass, replace
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+
+from .._paths import PathInput, as_path
+from ..configuration.raster_series_resolver import step_to_date
+from ..file._naming import (
+    OUTPUT_RASTER_NAME_LENGTH,
+    RASTER_SERIES_BASENAME_LENGTH,
+    geotiff_series_pattern,
+    raster_series_pattern,
+)
+from ..file._readers import is_geotiff
+from ._io import (
+    PreprocessingError,
+    RasterData,
+    _gdal,
+    check_same_geometry,
+    read_raster,
+    write_geotiff,
+    write_manifest,
+)
+from ._ndvi_statistics import fill_plan, month_statistics
+
+progress = logging.getLogger("rubem.progress")
+
+
+@dataclass(frozen=True)
+class _Month:
+    step: int
+    year: int
+    ndvi: Path
+    cover: Path
+
+
+def _members(directory: Path, prefix: str, *, annual: bool = False) -> dict[int, Path]:
+    """Index the model series once, retaining the actual spelling of each name."""
+    maps = raster_series_pattern(prefix) if len(prefix) < RASTER_SERIES_BASENAME_LENGTH else None
+    tiffs = (
+        geotiff_series_pattern(prefix)
+        if not annual or len(prefix) < OUTPUT_RASTER_NAME_LENGTH
+        else None
+    )
+    annual_tiff = (
+        re.compile(rf"{re.escape(prefix)}[0-9]{{4}}\.tiff?", re.IGNORECASE) if annual else None
+    )
+    members = {}
+    formats = set()
+    for path in directory.iterdir():
+        if not path.is_file():
+            continue
+        if maps and maps.fullmatch(path.name):
+            digits = path.name[len(prefix) :].replace(".", "")
+            raster_format = "PCRaster"
+        elif (tiffs and tiffs.fullmatch(path.name)) or (
+            annual_tiff and annual_tiff.fullmatch(path.name)
+        ):
+            digits = path.stem[len(prefix) :]
+            raster_format = "GeoTIFF"
+        else:
+            continue
+        key = int(digits)
+        if key == 0:
+            continue
+        if key in members:
+            raise PreprocessingError(f"Duplicate series member {key}: {members[key]} and {path}.")
+        formats.add(raster_format)
+        members[key] = path
+    if len(formats) > 1:
+        raise PreprocessingError(f"The {prefix} series in {directory} mixes PCRaster and GeoTIFF.")
+    return members
+
+
+def _read_months(months: list[_Month], clone: RasterData):
+    # Annual and sparse land cover series usually reuse a map for many months.
+    reference = clone
+    previous = None
+    for month in months:
+        if month.cover != previous:
+            cover = read_raster(month.cover)
+            check_same_geometry(reference, cover, "Land cover")
+            if not reference.projection and cover.projection:
+                reference = replace(clone, projection=cover.projection)
+            previous = month.cover
+        ndvi = read_raster(month.ndvi)
+        check_same_geometry(reference, ndvi, "NDVI")
+        if not reference.projection and ndvi.projection:
+            reference = replace(clone, projection=ndvi.projection)
+        yield ndvi, cover
+
+
+def _fill_values(
+    ndvi: RasterData, cover: RasterData, plan: dict[int, tuple[int, float]], path: Path
+) -> np.ndarray:
+    valid = ndvi.mask()
+    # PCRaster scalar maps store Float32. Promote integer TIFFs so means can be fractional.
+    dtype = np.result_type(ndvi.array.dtype, np.float32) if is_geotiff(path) else np.float32
+    values = ndvi.array.astype(dtype)
+    if values.dtype != ndvi.array.dtype:
+        with np.errstate(invalid="ignore", over="ignore"):
+            restored = values[valid].astype(ndvi.array.dtype)
+        if not np.array_equal(restored, ndvi.array[valid]):
+            raise PreprocessingError(
+                f"{path}: the output cannot preserve all observed values exactly."
+            )
+    values[~valid] = np.nan
+    gaps = ~valid & cover.mask()
+    for category, (_, mean) in plan.items():
+        encoded = (mean - ndvi.offset) / ndvi.scale
+        if not np.isfinite(encoded) or abs(encoded) > np.finfo(dtype).max:
+            raise PreprocessingError(
+                f"{path}: the fill value for class {category} is out of range."
+            )
+        values[gaps & (cover.array == category)] = encoded
+    return values
+
+
+def _write_member(target: Path, ndvi: RasterData, values: np.ndarray) -> None:
+    if is_geotiff(target):
+        # RUBEM validators compare no-data by equality, so prefer a finite marker.
+        missing = ndvi.nodata
+        if missing is None or not np.isfinite(missing) or np.any(values == missing):
+            missing = None
+            if np.isnan(values).any():
+                missing = np.finfo(values.dtype).min
+                while np.any(values == missing):
+                    missing = np.nextafter(missing, values.dtype.type(0))
+        if missing is not None:
+            values[np.isnan(values)] = missing
+        write_geotiff(
+            target,
+            values,
+            ndvi.geotransform,
+            ndvi.projection,
+            nodata=missing,
+            scale=ndvi.scale,
+            offset=ndvi.offset,
+        )
+        return
+
+    gdal = _gdal()
+    # GDAL stores a PCRaster CRS in an adjacent .aux.xml, published with the series.
+    dataset = gdal.GetDriverByName("PCRaster").Create(
+        str(target),
+        ndvi.cols,
+        ndvi.rows,
+        1,
+        gdal.GDT_Float32,
+        options=["PCRASTER_VALUESCALE=VS_SCALAR"],
+    )
+    try:
+        dataset.SetGeoTransform(ndvi.geotransform)
+        if ndvi.projection:
+            dataset.SetProjection(ndvi.projection)
+        band = dataset.GetRasterBand(1)
+        if ndvi.scale != 1:
+            band.SetScale(ndvi.scale)
+        if ndvi.offset != 0:
+            band.SetOffset(ndvi.offset)
+        missing = band.GetNoDataValue()
+        if np.any(values == missing):
+            raise PreprocessingError(f"{target.name}: a value equals the PCRaster no-data value.")
+        values[~np.isfinite(values)] = missing
+        band.WriteArray(values)
+        dataset.FlushCache()
+    except RuntimeError as exc:
+        raise PreprocessingError(f"Cannot write PCRaster member {target.name}: {exc}") from exc
+    finally:
+        dataset = None
+
+
+def fill_ndvi(
+    input_dir: PathInput,
+    prefix: str,
+    land_cover: PathInput,
+    land_cover_prefix: str,
+    clone: PathInput,
+    output_dir: PathInput,
+    *,
+    first_step: int,
+    last_step: int,
+    start_year: int,
+    start_month: int,
+    land_cover_mode: str = "annual",
+) -> list[Path]:
+    """Write a new NDVI series, its fill counts and manifest. The start date labels first_step."""
+    if first_step < 1 or first_step > last_step:
+        raise PreprocessingError("Steps must satisfy 1 <= first step <= last step.")
+    if land_cover_mode not in {"annual", "steps"}:
+        raise PreprocessingError("Land cover mode must be annual or steps.")
+    start = date(start_year, start_month, 1)
+    destination = as_path(output_dir)
+    if destination.exists() or destination.is_symlink():
+        raise PreprocessingError(f"Choose a new output directory: {destination} already exists.")
+
+    members = _members(as_path(input_dir), prefix)
+    covers = _members(as_path(land_cover), land_cover_prefix, annual=land_cover_mode == "annual")
+    cover_steps = sorted(covers)
+    months = []
+    for step in range(first_step, last_step + 1):
+        if step not in members:
+            raise PreprocessingError(f"Missing NDVI raster for step {step}.")
+        year = step_to_date(step - first_step + 1, start).year
+        if land_cover_mode == "annual":
+            if year not in covers:
+                raise PreprocessingError(f"Missing land cover for year {year} (step {step}).")
+            cover = covers[year]
+        else:
+            index = bisect_right(cover_steps, step)
+            if index == 0:
+                raise PreprocessingError(f"Missing land cover at or before step {step}.")
+            cover = covers[cover_steps[index - 1]]
+        months.append(_Month(step, year, members[step], cover))
+
+    reference = read_raster(clone)
+    statistics = [month_statistics(ndvi, cover) for ndvi, cover in _read_months(months, reference)]
+    plans = fill_plan(statistics, [month.year for month in months])
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as temporary:
+        # Renaming the complete directory publishes the maps and their GDAL sidecars together.
+        stage = Path(temporary) / "series"
+        stage.mkdir()
+        with (stage / "summary.csv").open("w", newline="", encoding="utf-8") as stream:
+            summary = csv.writer(stream)
+            summary.writerow(("step", "class", "criterion", "cells"))
+            for month, stats, plan, (ndvi, cover) in zip(
+                months, statistics, plans, _read_months(months, reference), strict=True
+            ):
+                values = _fill_values(ndvi, cover, plan, month.ndvi)
+                counts = [0, 0, 0]
+                for category, (criterion, _) in plan.items():
+                    count = stats.gaps[category]
+                    counts[criterion - 1] += count
+                    summary.writerow((month.step, category, criterion, count))
+                _write_member(stage / month.ndvi.name, ndvi, values)
+                progress.info(
+                    "Step %d filled cells: criterion 1=%d, 2=%d, 3=%d", month.step, *counts
+                )
+        paths = [destination / month.ndvi.name for month in months]
+        write_manifest(
+            stage,
+            (
+                (str(source), str(target))
+                for month, target in zip(months, paths, strict=True)
+                for source in (month.ndvi, month.cover)
+            ),
+        )
+        stage.rename(destination)
+    return paths

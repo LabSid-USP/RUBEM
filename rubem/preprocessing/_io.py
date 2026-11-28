@@ -69,6 +69,8 @@ class RasterData:
     geotransform: tuple[float, float, float, float, float, float]
     projection: str
     source: str = ""
+    scale: float = 1.0
+    offset: float = 0.0
 
     @property
     def rows(self) -> int:
@@ -137,12 +139,16 @@ def read_raster(path: PathInput, band: int = 1) -> RasterData:
                 f"{file} has {dataset.RasterCount} band(s); band {band} does not exist."
             )
         raster_band = dataset.GetRasterBand(band)
+        scale = raster_band.GetScale()
+        offset = raster_band.GetOffset()
         return RasterData(
             array=raster_band.ReadAsArray(),
             nodata=raster_band.GetNoDataValue(),
             geotransform=tuple(dataset.GetGeoTransform()),
             projection=dataset.GetProjection() or "",
             source=str(file),
+            scale=scale if scale is not None else 1.0,
+            offset=offset if offset is not None else 0.0,
         )
     finally:
         dataset = None
@@ -280,6 +286,9 @@ def write_geotiff(
     projection: str = "",
     nodata: float | None = None,
     gdal_type: str | None = None,
+    *,
+    scale: float = 1.0,
+    offset: float = 0.0,
 ) -> Path:
     """Write a single-band LZW GeoTIFF atomically and return its path.
 
@@ -306,6 +315,10 @@ def write_geotiff(
             band = dataset.GetRasterBand(1)
             if nodata is not None:
                 band.SetNoDataValue(float(nodata))
+            if scale != 1:
+                band.SetScale(scale)
+            if offset != 0:
+                band.SetOffset(offset)
             band.WriteArray(array)
             dataset.SetGeoTransform(tuple(float(v) for v in geotransform))
             if projection:
