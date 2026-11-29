@@ -30,6 +30,7 @@ import copy
 import dataclasses
 import json
 import logging
+import math
 import os
 import shutil
 import tempfile
@@ -49,7 +50,7 @@ from .objective import (
     ObjectiveSample,
     Series,
     StationMetrics,
-    _measured_sample,
+    evaluate_sensitivity_series,
     evaluate_series,
     objective,
     read_series,
@@ -277,25 +278,41 @@ def evaluate_sensitivity(
         logger.debug("Rejecting an inadmissible candidate without running the model.")
         return _no_sensitivity(_INADMISSIBLE_ERROR)
 
-    output_dir = tempfile.mkdtemp(prefix="sensitivity-", dir=context.temp_dir)
     try:
-        simulated = _simulate(context, parameters, output_dir)
-        nse, metrics, sample = _measured_sample(
+        with tempfile.TemporaryDirectory(prefix="candidate-", dir=context.temp_dir) as output_dir:
+            simulated = _simulate(context, parameters, output_dir)
+        nse, metrics, sample = evaluate_sensitivity_series(
             simulated, context.observed, context.spinup_steps, context.stations
         )
+        if not math.isfinite(nse):
+            raise ValueError("The mean Nash-Sutcliffe efficiency is not finite.")
+        station_metrics = _station_metrics_document(metrics)
+        for statistics in station_metrics.values():
+            for key, value in statistics.items():
+                if value is not None and not math.isfinite(value):
+                    statistics[key] = None
     except Exception as error:
         # One failing simulation must not end the check: the caller reports it
         # and compares the simulations that did run.
         logger.warning("The sensitivity simulation of a candidate failed: %s", error)
         return _no_sensitivity(_describe(error))
-    finally:
-        shutil.rmtree(output_dir, ignore_errors=True)
-    return SensitivityEvaluation(nse, _station_metrics_document(metrics), sample, None)
+    return SensitivityEvaluation(nse, station_metrics, sample, None)
 
 
 def _no_sensitivity(error: str) -> SensitivityEvaluation:
     """Return a sensitivity simulation that was not evaluated."""
     return SensitivityEvaluation(None, {}, None, error)
+
+
+def write_reference_ldd(clone: str, dem: str, projection: str, destination: str) -> None:
+    """Prepare one network for the entire screen in a fresh native process."""
+    import pcraster as pcr
+
+    from .._dynamic_model import drainage_from_dem
+    from ..file._readers import FieldScale, read_field, set_clone
+
+    set_clone(clone, projection)
+    pcr.report(drainage_from_dem(read_field(dem, FieldScale.SCALAR)), destination)
 
 
 def simulate_best(

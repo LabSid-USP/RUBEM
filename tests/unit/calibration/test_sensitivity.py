@@ -17,8 +17,8 @@ from rubem.calibration.objective import (
     ObjectiveSample,
     Series,
     compare_sensitivity,
+    evaluate_sensitivity_series,
     evaluate_series,
-    objective_sample,
 )
 from rubem.calibration.parameters import FREE_PARAMETERS, decision_space
 from tests.unit.calibration.test_worker import (
@@ -52,13 +52,16 @@ def sample(**stations):
 class TestObjectiveSample:
     @pytest.mark.unit
     def test_the_sample_is_the_simulated_values_of_the_valid_pairs(self):
-        # Step 1 is inside the spin-up. Step 4 is a gap in the simulation.
-        # The compared pairs are steps 2 and 3, and the values are the
-        # simulated ones, [0, 3], not the observations.
+        # Step 1 is inside the spin-up. Step 4 is a gap in the simulation of A.
+        # The compared pairs of A are steps 2 and 3, and the values are the
+        # simulated ones, [0, 3], not the observations. B's observations do not
+        # vary after the spin-up, so it has no efficiency and stays out.
         simulated = series([1, 2, 3, 4], A=[10.0, 0.0, 3.0, -1.0], B=[1.0, 2.0, 3.0, 4.0])
-        observed = series([1, 2, 3, 4], A=[1.0, 0.0, 4.0, 8.0], B=[1.0, 2.0, 3.0, 4.0])
+        observed = series([1, 2, 3, 4], A=[1.0, 0.0, 4.0, 8.0], B=[1.0, 2.0, 2.0, 2.0])
 
-        taken = objective_sample(simulated, observed, spinup_steps=1, stations=("A", "B"))
+        _, _, taken = evaluate_sensitivity_series(
+            simulated, observed, spinup_steps=1, stations=("A", "B")
+        )
 
         assert list(taken.stations) == ["A"]
         assert taken.steps["A"].tolist() == [2, 3]
@@ -73,7 +76,7 @@ class TestObjectiveSample:
         simulated = series([1, 2, 3], A=[1.0, 2.0, 3.0], B=[4.0, 5.0, 6.0])
         observed = series([1, 2, 3], A=[1.0, 2.0, 4.0], B=[4.0, 5.0, 7.0])
 
-        taken = objective_sample(simulated, observed, stations=("A",))
+        _, _, taken = evaluate_sensitivity_series(simulated, observed, stations=("A",))
 
         assert list(taken.stations) == ["A"]
 
@@ -82,7 +85,7 @@ class TestObjectiveSample:
         simulated = series([1, 2, 5], A=[9.0, 1.0, 2.0])
         observed = series([2, 5, 9], A=[1.0, 3.0, 9.0])
 
-        taken = objective_sample(simulated, observed)
+        _, _, taken = evaluate_sensitivity_series(simulated, observed)
 
         assert taken.steps["A"].tolist() == [2, 5]
         assert taken.stations["A"].tolist() == [1.0, 2.0]
@@ -93,7 +96,7 @@ class TestObjectiveSample:
         observed = series([1, 2, 3], A=[5.0, 5.0, 5.0])
 
         with pytest.raises(ValueError, match="without variance"):
-            objective_sample(simulated, observed)
+            evaluate_sensitivity_series(simulated, observed)
 
 
 class TestCompareSensitivity:
@@ -158,8 +161,12 @@ class TestCompareSensitivity:
     @pytest.mark.unit
     def test_a_gap_in_one_simulation_is_a_different_coverage(self):
         observed = series([1, 2, 3], A=[1.0, 2.0, 4.0])
-        reference = objective_sample(series([1, 2, 3], A=[1.0, 2.0, 3.0]), observed)
-        moved = objective_sample(series([1, 2, 3], A=[1.0, -9999.0, 3.0]), observed)
+        _, _, reference = evaluate_sensitivity_series(
+            series([1, 2, 3], A=[1.0, 2.0, 3.0]), observed
+        )
+        _, _, moved = evaluate_sensitivity_series(
+            series([1, 2, 3], A=[1.0, -9999.0, 3.0]), observed
+        )
 
         with pytest.raises(ValueError, match="station A"):
             compare_sensitivity(reference, moved)
@@ -306,3 +313,13 @@ class TestEvaluateSensitivity:
         assert restored.nse == 1.0
         assert restored.series.stations["A"].tolist() == [1.0, 2.0]
         assert restored.error is None
+
+
+@pytest.mark.unit
+def test_unrepresentable_nse_is_a_run_error(tmp_path):
+    dataset = Dataset(tmp_path)
+    observed = tmp_path / "tiny.csv"
+    observed.write_text("0;1\n1;1e-155\n2;2e-155\n3;3e-155\n", encoding="utf-8")
+    result = evaluate_sensitivity(dataset.vector, dataset.context(observed, variable="rnf"))
+    assert result.nse is None
+    assert "not finite" in result.error

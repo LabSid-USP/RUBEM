@@ -53,9 +53,9 @@ import os
 import shutil
 import sys
 import tempfile
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -71,7 +71,15 @@ from ..configuration.model_configuration_file_v1 import (
 )
 from ..validation.lookup_tables import LookupTableError
 from ._sensitivity import SensitivityResult, measure_sensitivity
-from ._worker import _INADMISSIBLE_ERROR, EvaluationContext, evaluate, simulate_best
+from ._worker import (
+    _INADMISSIBLE_ERROR,
+    EvaluationContext,
+    SensitivityEvaluation,
+    evaluate,
+    evaluate_sensitivity,
+    simulate_best,
+    write_reference_ldd,
+)
 from .modflow_parameters import MODFLOW_PREFIX, ModflowCatalog, catalog
 from .objective import Series, align_series, read_series, valid_mask
 from .parameters import (
@@ -463,7 +471,6 @@ def _prepare_run(
         if settings.temp_dir is not None
         else Path(tempfile.gettempdir())
     )
-    temp_dir.mkdir(parents=True, exist_ok=True)
 
     workers = (
         settings.workers if settings.workers is not None else max(1, (os.cpu_count() or 2) - 1)
@@ -481,11 +488,13 @@ def _prepare_run(
         stations=settings.stations,
         modflow=modflow,
     )
-    if modflow is not None:
-        # The extension launches mf2005 from PATH, and the spawned workers
-        # inherit the environment of this process.
-        _deps.ensure_mf2005_on_path()
     return _PreparedRun(configuration, file_v1, context, x0, workers)
+
+
+def _prepare_worker_environment(context: EvaluationContext) -> None:
+    Path(context.temp_dir).mkdir(parents=True, exist_ok=True)
+    if context.modflow is not None:
+        _deps.ensure_mf2005_on_path()
 
 
 def calibrate(
@@ -593,6 +602,7 @@ def calibrate(
     # out instead of being passed as ``None``.
     constraint = space.weights_constraint()
     callback = _Progress(evaluations_dir)
+    _prepare_worker_environment(context)
     executor = _pool(workers)
     arguments: dict[str, Any] = {
         "strategy": settings.strategy,
@@ -723,6 +733,16 @@ def calibrate(
     )
 
 
+def _isolated_sensitivity(
+    vector: np.ndarray, *, context: EvaluationContext
+) -> SensitivityEvaluation:
+    # A native crash breaks a ProcessPoolExecutor and invalidates every pending
+    # future in it. Give each candidate its own child, with concurrency bounded
+    # by the dispatching threads in the parent.
+    with _pool(1) as executor:
+        return executor.submit(evaluate_sensitivity, vector, context).result()
+
+
 def sensitivity_check(
     config_path: PathInput,
     observed_path: PathInput,
@@ -748,8 +768,35 @@ def sensitivity_check(
             "The sensitivity reference is inadmissible. Check the starting weights and bounds."
         )
     directory.mkdir(parents=True, exist_ok=True)
-    with _pool(min(prepared.workers, space.dimension + 1)) as pool:
-        result = measure_sensitivity(pool, prepared.context, prepared.starting_point)
+    # The parent owns the scratch tree so it can also remove the output of a
+    # worker killed before its own cleanup runs.
+    _prepare_worker_environment(prepared.context)
+    with tempfile.TemporaryDirectory(
+        prefix="sensitivity-", dir=prepared.context.temp_dir
+    ) as scratch:
+        context = replace(prepared.context, temp_dir=scratch)
+        samples = prepared.file_v1.model_simulation_output.time_series_samples
+        rasters = prepared.configuration.raster_files
+        if not rasters.ldd and (
+            settings.variable == "arn" or samples.aggregation is Aggregation.SUBCATCHMENT
+        ):
+            ldd = str(Path(scratch) / "ldd.map")
+            with _pool(1) as pool:
+                pool.submit(
+                    write_reference_ldd,
+                    rasters.clone,
+                    rasters.dem,
+                    prepared.configuration.reference_crs,
+                    ldd,
+                ).result()
+            context.document["rasters"]["ldd"] = ldd
+
+        pool = ThreadPoolExecutor(max_workers=min(prepared.workers, space.dimension + 1))
+        try:
+            evaluate_one = functools.partial(_isolated_sensitivity, context=context)
+            result = measure_sensitivity(pool, evaluate_one, space, prepared.starting_point)
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
     # Stage beside the destination so a failed or interrupted run leaves the
     # previous complete report readable, including when a caller retries.
     with tempfile.TemporaryDirectory(prefix=".sensitivity-", dir=directory) as staging:
