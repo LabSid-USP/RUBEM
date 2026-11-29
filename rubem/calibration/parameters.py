@@ -219,6 +219,38 @@ class DecisionSpace:
         minimum, maximum = variable_range(DERIVED_PARAMETER)
         return minimum <= parameters[DERIVED_PARAMETER] <= maximum
 
+    def sensitivity_move(self, reference: np.ndarray, index: int) -> np.ndarray | None:
+        """Move one coordinate by a quarter of its range, or return None if it cannot move.
+
+        Choose the side with more admissible room, clipping the step to that
+        room. For a weight the other weight stays fixed and the derived weight
+        must remain in its own range.
+        """
+        name = self.free_names[index]
+        lower, upper = self.bounds[index]
+        quarter = (upper - lower) / 4
+        if name in ("w_1", "w_2"):
+            other = self.to_parameters(reference)["w_2" if name == "w_1" else "w_1"]
+            minimum, maximum = variable_range(DERIVED_PARAMETER)
+            lower = max(lower, (1.0 - maximum) - other)
+            upper = min(upper, (1.0 - minimum) - other)
+
+        value = float(reference[index])
+        for limit in sorted((upper, lower), key=lambda end: abs(end - value), reverse=True):
+            if limit == value:
+                continue
+            step = min(quarter, abs(limit - value))
+            target = value + math.copysign(step, limit - value)
+            if target == value:
+                target = math.nextafter(value, limit)
+            candidate = reference.copy()
+            candidate[index] = min(max(target, lower), upper)
+            if not self.is_admissible(candidate):
+                candidate[index] = math.nextafter(candidate[index], value)
+            if candidate[index] != value and self.is_admissible(candidate):
+                return candidate
+        return None
+
     def weights_constraint(self) -> "LinearConstraint | None":
         """Return the linear constraint ``w_1 + w_2 <= 1`` on the decision vector.
 

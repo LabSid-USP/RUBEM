@@ -55,9 +55,9 @@ import sys
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -70,6 +70,7 @@ from ..configuration.model_configuration_file_v1 import (
     ModelConfigurationFileV1,
 )
 from ..validation.lookup_tables import LookupTableError
+from ._sensitivity import SensitivityResult, measure_sensitivity
 from ._worker import _INADMISSIBLE_ERROR, EvaluationContext, evaluate, simulate_best
 from .modflow_parameters import MODFLOW_PREFIX, ModflowCatalog, catalog
 from .objective import Series, align_series, read_series, valid_mask
@@ -79,6 +80,9 @@ from .parameters import (
     DecisionSpace,
     decision_space,
 )
+
+if TYPE_CHECKING:
+    from ..configuration.model_configuration import ModelConfiguration
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +100,7 @@ EVALUATIONS_DIRNAME = "evaluations"
 
 EVALUATIONS_CSV = "evaluations.csv"
 RESULT_JSON = "result.json"
+SENSITIVITY_JSON = "sensitivity.json"
 OBSERVED_CSV = "observed.csv"
 STATIONS_CSV = "stations.csv"
 
@@ -381,6 +386,108 @@ class _Progress:
         return False
 
 
+@dataclass(frozen=True)
+class _PreparedRun:
+    configuration: "ModelConfiguration"
+    file_v1: ModelConfigurationFileV1
+    context: EvaluationContext
+    starting_point: np.ndarray
+    workers: int
+
+
+def _prepare_run(
+    config_path: Path,
+    observed_path: PathInput,
+    run_directory: Path,
+    settings: CalibrationSettings,
+) -> _PreparedRun:
+    """Validate the shared inputs and construct the exact decision space used by either operation."""
+    from ..api import Model
+
+    if settings.variable not in VARIABLE_IDS:
+        raise CalibrationError(
+            f"'{settings.variable}' is not an output variable of the model; "
+            f"calibrate against one of {', '.join(VARIABLE_IDS)}."
+        )
+    if settings.spinup_steps < 0:
+        raise CalibrationError(
+            f"The number of spin-up steps must not be negative, got {settings.spinup_steps}."
+        )
+    if settings.workers is not None and settings.workers < 1:
+        raise CalibrationError(
+            f"The calibration needs at least one worker process, got {settings.workers}."
+        )
+    _check_stations(settings.stations)
+
+    # The only validation of a whole calibration: the workers never revalidate,
+    # so this is where a blocking problem stops the search, and where
+    # ``allow_blocking_problems`` lets it start anyway.
+    configuration = Model.from_file(
+        config_path,
+        validate_input=True,
+        allow_blocking_problems=settings.allow_blocking_problems,
+    ).configuration
+    file_v1 = _as_v1(configuration)
+    modflow = _modflow_catalog(configuration)
+    # The MODFLOW names can only be resolved once the configuration says which
+    # parameters its MODFLOW section offers.
+    space = decision_space(fixed=settings.fixed, bounds=settings.bounds, modflow=modflow)
+    _check_sample_locations(configuration, file_v1)
+
+    observed = read_series(observed_path)
+    aggregation = file_v1.model_simulation_output.time_series_samples.aggregation
+    sampled_ids = (
+        None
+        if aggregation is Aggregation.ZONES
+        else _station_ids(configuration.raster_files.sample_locations)
+    )
+    _check_observed_series(
+        observed,
+        first_step=configuration.simulation_period.first_step,
+        last_step=configuration.simulation_period.last_step,
+        spinup_steps=settings.spinup_steps,
+        aggregation=aggregation,
+        station_ids=sampled_ids,
+    )
+    _check_station_selection(settings.stations, observed, sampled_ids)
+    x0 = _starting_point(
+        space,
+        {
+            **configuration.calibration_parameters.model_dump(),
+            **(modflow.values if modflow is not None else {}),
+        },
+    )
+
+    temp_dir = (
+        as_path(settings.temp_dir).absolute()
+        if settings.temp_dir is not None
+        else Path(tempfile.gettempdir())
+    )
+    temp_dir.mkdir(parents=True, exist_ok=True)
+
+    workers = (
+        settings.workers if settings.workers is not None else max(1, (os.cpu_count() or 2) - 1)
+    )
+    context = EvaluationContext(
+        document=file_v1.to_dict(),
+        base_dir=configuration.base_dir,
+        variable=settings.variable,
+        observed=observed,
+        spinup_steps=settings.spinup_steps,
+        temp_dir=str(temp_dir),
+        evaluations_dir=str(run_directory / EVALUATIONS_DIRNAME),
+        validate_input=False,
+        space=space,
+        stations=settings.stations,
+        modflow=modflow,
+    )
+    if modflow is not None:
+        # The extension launches mf2005 from PATH, and the spawned workers
+        # inherit the environment of this process.
+        _deps.ensure_mf2005_on_path()
+    return _PreparedRun(configuration, file_v1, context, x0, workers)
+
+
 def calibrate(
     config_path: PathInput,
     observed_path: PathInput,
@@ -427,37 +534,18 @@ def calibrate(
     """
     differential_evolution = _require_scipy()
 
-    from ..api import Model
-
-    if settings.variable not in VARIABLE_IDS:
-        raise CalibrationError(
-            f"'{settings.variable}' is not an output variable of the model; "
-            f"calibrate against one of {', '.join(VARIABLE_IDS)}."
-        )
-    if settings.spinup_steps < 0:
-        raise CalibrationError(
-            f"The number of spin-up steps must not be negative, got {settings.spinup_steps}."
-        )
-    if settings.workers is not None and settings.workers < 1:
-        raise CalibrationError(
-            f"The calibration needs at least one worker process, got {settings.workers}."
-        )
-    _check_stations(settings.stations)
-
+    run_directory = as_path(run_dir).absolute()
     config_file = as_path(config_path).absolute()
-    # The only validation of a whole calibration: the workers never revalidate,
-    # so this is where a blocking problem stops the search, and where
-    # ``allow_blocking_problems`` lets it start anyway.
-    configuration = Model.from_file(
-        config_file,
-        validate_input=True,
-        allow_blocking_problems=settings.allow_blocking_problems,
-    ).configuration
-    file_v1 = _as_v1(configuration)
-    modflow = _modflow_catalog(configuration)
-    # The MODFLOW names can only be resolved once the configuration says which
-    # parameters its MODFLOW section offers.
-    space = decision_space(fixed=settings.fixed, bounds=settings.bounds, modflow=modflow)
+    prepared = _prepare_run(config_file, observed_path, run_directory, settings)
+    configuration = prepared.configuration
+    file_v1 = prepared.file_v1
+    context = prepared.context
+    space = context.space
+    x0 = prepared.starting_point
+    observed = context.observed
+    modflow = context.modflow
+    workers = prepared.workers
+    temp_dir = Path(context.temp_dir)
     if not isinstance(settings.init, str):
         shape = np.shape(settings.init)
         if len(shape) != 2 or shape[1] != space.dimension:
@@ -467,38 +555,7 @@ def calibrate(
                 f"be a two-dimensional array of {shape[0] if shape else 0} member(s) with one "
                 "column per free parameter."
             )
-    _check_sample_locations(configuration, file_v1)
 
-    observed = read_series(observed_path)
-    aggregation = file_v1.model_simulation_output.time_series_samples.aggregation
-    sampled_ids = (
-        None
-        if aggregation is Aggregation.ZONES
-        else _station_ids(configuration.raster_files.sample_locations)
-    )
-    compared_steps = _compared_steps(
-        first_step=configuration.simulation_period.first_step,
-        last_step=configuration.simulation_period.last_step,
-        spinup_steps=settings.spinup_steps,
-    )
-    _check_observed_series(
-        observed,
-        first_step=configuration.simulation_period.first_step,
-        last_step=configuration.simulation_period.last_step,
-        spinup_steps=settings.spinup_steps,
-        aggregation=aggregation,
-        station_ids=sampled_ids,
-    )
-    _check_station_selection(settings.stations, observed, sampled_ids)
-    x0 = _starting_point(
-        space,
-        {
-            **configuration.calibration_parameters.model_dump(),
-            **(modflow.values if modflow is not None else {}),
-        },
-    )
-
-    run_directory = as_path(run_dir).absolute()
     evaluations_dir = run_directory / EVALUATIONS_DIRNAME
     evaluations_dir.mkdir(parents=True, exist_ok=True)
     previous = _record_paths(evaluations_dir)
@@ -508,32 +565,14 @@ def calibrate(
             "record(s) of an earlier calibration; consolidating both runs into one table "
             "would mix them. Choose an empty run directory."
         )
+    compared_steps = _compared_steps(
+        first_step=configuration.simulation_period.first_step,
+        last_step=configuration.simulation_period.last_step,
+        spinup_steps=settings.spinup_steps,
+    )
     observed_csv = run_directory / OBSERVED_CSV
     _write_observed_csv(observed_csv, observed, compared_steps, settings.stations)
     _report_observed_coverage(observed, compared_steps, settings.stations)
-    temp_dir = (
-        as_path(settings.temp_dir).absolute()
-        if settings.temp_dir is not None
-        else Path(tempfile.gettempdir())
-    )
-    temp_dir.mkdir(parents=True, exist_ok=True)
-
-    workers = (
-        settings.workers if settings.workers is not None else max(1, (os.cpu_count() or 2) - 1)
-    )
-    context = EvaluationContext(
-        document=file_v1.to_dict(),
-        base_dir=configuration.base_dir,
-        variable=settings.variable,
-        observed=observed,
-        spinup_steps=settings.spinup_steps,
-        temp_dir=str(temp_dir),
-        evaluations_dir=str(evaluations_dir),
-        validate_input=False,
-        space=space,
-        stations=settings.stations,
-        modflow=modflow,
-    )
     columns = _evaluation_columns(space)
 
     planned_members = _population_size(settings, space.dimension)
@@ -554,10 +593,6 @@ def calibrate(
     # out instead of being passed as ``None``.
     constraint = space.weights_constraint()
     callback = _Progress(evaluations_dir)
-    if modflow is not None:
-        # The extension launches mf2005 from PATH, and the spawned workers
-        # inherit the environment of this process.
-        _deps.ensure_mf2005_on_path()
     executor = _pool(workers)
     arguments: dict[str, Any] = {
         "strategy": settings.strategy,
@@ -686,6 +721,44 @@ def calibrate(
         best_series=best_series,
         stations_csv=stations_csv,
     )
+
+
+def sensitivity_check(
+    config_path: PathInput,
+    observed_path: PathInput,
+    run_dir: PathInput,
+    settings: CalibrationSettings = CalibrationSettings(),
+) -> SensitivityResult:
+    """Screen each free parameter against the search starting point, writing sensitivity.json.
+
+    Uses the search's validation, objective window and isolated workers.
+    Individual simulation failures appear in the returned report. An invalid
+    setup, including an inadmissible starting point, raises before simulation.
+    """
+    directory = as_path(run_dir).absolute()
+    path = directory / SENSITIVITY_JSON
+    configuration = as_path(config_path).absolute()
+    observed = as_path(observed_path).absolute()
+    if path.resolve() in (configuration.resolve(), observed.resolve()):
+        raise CalibrationError(f"The sensitivity report would overwrite an input file: {path}")
+    prepared = _prepare_run(configuration, observed, directory, settings)
+    space = prepared.context.space
+    if not space.is_admissible(prepared.starting_point):
+        raise CalibrationError(
+            "The sensitivity reference is inadmissible. Check the starting weights and bounds."
+        )
+    directory.mkdir(parents=True, exist_ok=True)
+    with _pool(min(prepared.workers, space.dimension + 1)) as pool:
+        result = measure_sensitivity(pool, prepared.context, prepared.starting_point)
+    # Stage beside the destination so a failed or interrupted run leaves the
+    # previous complete report readable, including when a caller retries.
+    with tempfile.TemporaryDirectory(prefix=".sensitivity-", dir=directory) as staging:
+        temporary = Path(staging) / path.name
+        temporary.write_text(
+            json.dumps(asdict(result), indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
+        temporary.replace(path)
+    return result
 
 
 def _require_scipy():

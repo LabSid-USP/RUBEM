@@ -3,7 +3,8 @@
 The module reads the observed and the simulated time series, masks the values
 that stand for a missing observation, computes the goodness of fit of each
 station and turns the mean Nash-Sutcliffe efficiency (NSE) into the objective
-the optimizer minimizes.
+the optimizer minimizes. That same sample is what a sensitivity check compares
+between two simulations.
 
 Nothing here imports SciPy: the efficiency, the remaining statistics and the
 objective are evaluated with NumPy alone.
@@ -560,6 +561,48 @@ def align_series(simulated: Series, observed: Series, spinup_steps: int = 0) -> 
     )
 
 
+def _comparison(
+    simulated: Series,
+    observed: Series,
+    spinup_steps: int,
+    stations: Sequence[str] | None,
+) -> tuple[Alignment, dict[str, StationMetrics], list[str], float]:
+    """Align two series, measure every shared station and average the selection.
+
+    This is the body of :func:`evaluate_series`. The sensitivity sample is built
+    from the same alignment, the same selection and the same efficiencies, so
+    the two cannot describe different windows.
+    """
+    alignment = align_series(simulated, observed, spinup_steps)
+    metrics = {
+        station: station_metrics(
+            simulated.stations[station][alignment.simulated_index],
+            observed.stations[station][alignment.observed_index],
+        )
+        for station in alignment.stations
+    }
+
+    if stations is None:
+        selected = list(alignment.stations)
+    else:
+        selected = [station for station in alignment.stations if station in set(stations)]
+        if not selected:
+            raise ValueError(
+                f"The station(s) {', '.join(stations) or 'none'} of the objective are "
+                "none of the stations the two series share "
+                f"({', '.join(alignment.stations)})."
+            )
+
+    values = [metrics[station].nse for station in selected if metrics[station].nse is not None]
+    if not values:
+        raise ValueError(
+            "No station has a Nash-Sutcliffe efficiency: every station of the objective "
+            f"({', '.join(selected)}) has fewer than two valid pairs or observations "
+            "without variance."
+        )
+    return alignment, metrics, selected, float(np.mean(values))
+
+
 def evaluate_series(
     simulated: Series,
     observed: Series,
@@ -597,31 +640,160 @@ def evaluate_series(
         step, if the selection names no shared station, or if no selected
         station has an efficiency.
     """
-    alignment = align_series(simulated, observed, spinup_steps)
-    metrics = {
-        station: station_metrics(
-            simulated.stations[station][alignment.simulated_index],
-            observed.stations[station][alignment.observed_index],
-        )
-        for station in alignment.stations
-    }
+    _, metrics, _, mean = _comparison(simulated, observed, spinup_steps, stations)
+    return mean, metrics
 
-    if stations is None:
-        selected = list(alignment.stations)
-    else:
-        selected = [station for station in alignment.stations if station in set(stations)]
-        if not selected:
-            raise ValueError(
-                f"The station(s) {', '.join(stations) or 'none'} of the objective are "
-                "none of the stations the two series share "
-                f"({', '.join(alignment.stations)})."
-            )
 
-    values = [metrics[station].nse for station in selected if metrics[station].nse is not None]
-    if not values:
+@dataclass(frozen=True)
+class ObjectiveSample:
+    """The simulated values on the pairs the objective averaged.
+
+    A station is here only when the objective averaged it: it was selected and
+    it has a defined Nash-Sutcliffe efficiency. Its values are the simulated
+    member of each valid pair, in step order, and its steps are the time steps
+    of those pairs. A pair is valid when both the simulation and the observation
+    pass :func:`valid_mask`, which is the sample :func:`nash_sutcliffe` uses.
+
+    :param stations: Station id to the simulated values of the valid pairs.
+    :type stations: dict[str, numpy.ndarray]
+
+    :param steps: Station id to the time steps of those values, one array per
+        station, aligned with the values of :attr:`stations`.
+    :type steps: dict[str, numpy.ndarray]
+    """
+
+    stations: dict[str, np.ndarray]
+    steps: dict[str, np.ndarray]
+
+
+def _measured_sample(
+    simulated: Series,
+    observed: Series,
+    spinup_steps: int,
+    stations: Sequence[str] | None,
+) -> tuple[float, dict[str, StationMetrics], "ObjectiveSample"]:
+    """Return the mean efficiency, the station statistics and the objective sample.
+
+    One call aligns the series once. The search does not use it: building the
+    sample would keep values an ordinary evaluation only measures.
+    """
+    alignment, metrics, selected, mean = _comparison(simulated, observed, spinup_steps, stations)
+    values: dict[str, np.ndarray] = {}
+    steps: dict[str, np.ndarray] = {}
+    for station in selected:
+        if metrics[station].nse is None:
+            continue
+        simulated_values = simulated.stations[station][alignment.simulated_index]
+        observed_values = observed.stations[station][alignment.observed_index]
+        mask = valid_mask(simulated_values) & valid_mask(observed_values)
+        values[station] = simulated_values[mask]
+        steps[station] = alignment.steps[mask]
+    return mean, metrics, ObjectiveSample(stations=values, steps=steps)
+
+
+def objective_sample(
+    simulated: Series,
+    observed: Series,
+    spinup_steps: int = 0,
+    stations: Sequence[str] | None = None,
+) -> ObjectiveSample:
+    """Return the simulated values on the pairs :func:`evaluate_series` averaged.
+
+    The alignment, the station selection and the efficiencies are those of
+    :func:`evaluate_series`, so the sample is the window the mean efficiency
+    describes and nothing outside it: steps during the spin-up, stations the
+    selection leaves out, stations with no efficiency and pairs the mask drops
+    are absent.
+
+    :param simulated: The series the run wrote.
+    :type simulated: Series
+
+    :param observed: The observed series.
+    :type observed: Series
+
+    :param spinup_steps: Number of initial steps to exclude, defaults to ``0``.
+    :type spinup_steps: int, optional
+
+    :param stations: Ids of the stations the objective averages. ``None``, the
+        default, averages every shared station.
+    :type stations: collections.abc.Sequence[str], optional
+
+    :return: The objective sample of the simulation.
+    :rtype: ObjectiveSample
+
+    :raises ValueError: If the two series share no station id, share no time
+        step, if the selection names no shared station, or if no selected
+        station has an efficiency. These are the refusals of
+        :func:`evaluate_series`.
+    """
+    _, _, sample = _measured_sample(simulated, observed, spinup_steps, stations)
+    return sample
+
+
+def compare_sensitivity(
+    reference_series: ObjectiveSample,
+    moved_series: ObjectiveSample,
+) -> tuple[float, float | None]:
+    """Return how far a moved sample is from the reference sample.
+
+    The two samples are the windows :func:`objective_sample` took, so the
+    comparison is over the valid station-step pairs of the objective and over
+    nothing else. The maximum absolute difference is the largest
+    ``|moved - reference|`` on those pairs. The relative difference is that
+    maximum divided by the largest absolute value of the reference sample.
+
+    The pairs themselves have to be the same ones. A station or a time step
+    present on one side only is not dropped and not filled in: the samples then
+    cover different observations, and the difference would describe a different
+    comparison for each parameter.
+
+    :param reference_series: The objective sample of the reference simulation.
+    :type reference_series: ObjectiveSample
+
+    :param moved_series: The objective sample of the simulation with one
+        parameter moved.
+    :type moved_series: ObjectiveSample
+
+    :return: The maximum absolute difference and the relative difference. Both
+        are ``0.0`` when the samples are identical, including when both are zero
+        everywhere. The relative difference is ``None`` when the reference
+        sample is zero everywhere and the moved sample is not, and when the
+        ratio does not fit in a finite float: the absolute change is kept.
+    :rtype: tuple[float, float | None]
+
+    :raises ValueError: If the samples do not cover the same stations or the
+        same time steps.
+    """
+    reference_stations = set(reference_series.stations)
+    moved_stations = set(moved_series.stations)
+    if reference_stations != moved_stations:
         raise ValueError(
-            "No station has a Nash-Sutcliffe efficiency: every station of the objective "
-            f"({', '.join(selected)}) has fewer than two valid pairs or observations "
-            "without variance."
+            "The two samples do not cover the same stations: the reference has "
+            f"{', '.join(sorted(reference_stations)) or 'none'} and the moved sample has "
+            f"{', '.join(sorted(moved_stations)) or 'none'}."
         )
-    return float(np.mean(values)), metrics
+
+    max_abs = 0.0
+    scale = 0.0
+    for station in sorted(reference_stations):
+        reference_steps = reference_series.steps[station]
+        moved_steps = moved_series.steps[station]
+        if not np.array_equal(reference_steps, moved_steps):
+            raise ValueError(
+                f"The two samples do not cover the same time steps at station {station}: "
+                f"the reference has {reference_steps.tolist()} and the moved sample has "
+                f"{moved_steps.tolist()}."
+            )
+        reference_values = reference_series.stations[station]
+        moved_values = moved_series.stations[station]
+        max_abs = max(max_abs, float(np.max(np.abs(moved_values - reference_values))))
+        scale = max(scale, float(np.max(np.abs(reference_values))))
+
+    if max_abs == 0.0:
+        return 0.0, 0.0
+    if scale == 0.0:
+        return max_abs, None
+    relative = max_abs / scale
+    if not np.isfinite(relative):
+        return max_abs, None
+    return max_abs, relative

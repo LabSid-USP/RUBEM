@@ -429,6 +429,21 @@ the search continues. Successful runs integrate river exchange over every
 substep before returning monthly baseflow to RUBEM. See
 :ref:`groundwater:Time discretization` and :ref:`groundwater:Solver`.
 
+Sensitivity check
+-----------------
+
+Before spending a population of simulations, check which free parameters change the series used by the objective::
+
+   rubem calibrate -c project-config.json --observed observed.csv -o screening --variable rnf --sensitivity-check
+
+The check uses the starting point of the search, including fixed values and narrowed bounds. It runs that reference and one simulation per free parameter in the calibration worker pool. Each move changes one coordinate by a quarter of its bound width toward the side with more room. The move is clipped to the admissible interval, with :math:`w_3` derived as usual. Bounded MODFLOW parameters participate in a coupled run. A coordinate that cannot move on its own is recorded as a failure.
+
+The only report is :file:`screening/sensitivity.json`. The reference includes the parameters, mean NSE and station metrics. Each parameter entry gives its reference and moved values, the moved NSE, the maximum absolute change across the objective sample and that change relative to the maximum absolute reference value. Both runs must have the same valid station-step pairs after spin-up. A simulation or comparison error appears in the entry and the parameter is listed under ``failed``. A failed reference prevents every comparison. A finished check exits successfully even when the report contains failures.
+
+An exactly identical series puts the parameter under ``without_effect``. This finding applies to the tested move, stations, period and variable. For example, ``x`` affects routed runoff (``arn``) and leaves cell runoff (``rnf``) unchanged. Use a fixed drainage network when comparing routed series so that routing is reproducible. To start the search, run the calibration command again with the suggested ``--fix NAME=VALUE`` options and a separate run directory.
+
+Python callers can pass the same paths and ``CalibrationSettings`` to ``rubem.calibration.runner.sensitivity_check()``. The returned result exposes the reference, parameter entries and both lists.
+
 The search
 ----------
 
