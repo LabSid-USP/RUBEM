@@ -32,6 +32,11 @@ Added
   on ``arn`` needs and the process model; a ``dataset`` pytest marker with the
   ``RUBEM_DATASET_DIR`` convention carries a smoke test on the Ipojuca basin
   (`#343 <https://github.com/LabSid-USP/RUBEM/issues/343>`__).
+- Calibrations now draw and log a 32-bit seed when none is supplied.
+  The new :file:`provenance.json` records the seed, resolved settings, inputs
+  and software environment before the search starts, including for interrupted
+  runs. Completed runs link to it from :file:`result.json`
+  (`#358 <https://github.com/LabSid-USP/RUBEM/issues/358>`__).
 - Added ``rubem run --allow-blocking-problems``, which runs the model even when the input
   validation finds blocking problems: the same checks run, every problem is still reported
   (the non-blocking ones as warnings, the blocking ones as errors, followed by one error line

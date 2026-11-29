@@ -8,7 +8,8 @@ would accumulate the state of every run it made; ``spawn`` with
 ``max_tasks_per_child=1`` gives every evaluation a fresh interpreter.
 
 The run directory receives, before the search, ``observed.csv``, the coverage
-and the summary statistics of the observations over the compared steps, and
+and the summary statistics of the observations over the compared steps,
+plus ``provenance.json``, the environment and resolved search settings, and
 after it ``evaluations.csv``, one row per evaluation, ``stations.csv``, the
 goodness of fit of the best candidate at every station, ``best_<variable>.csv``,
 the observed and the simulated series of that candidate side by side,
@@ -50,12 +51,14 @@ import logging
 import math
 import multiprocessing
 import os
+import secrets
 import shutil
 import sys
 import tempfile
+from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +71,7 @@ from ..configuration.model_configuration_file_v1 import (
     Aggregation,
     ModelConfigurationFileV1,
 )
+from ._provenance import write_provenance
 from ._worker import _INADMISSIBLE_ERROR, EvaluationContext, evaluate, simulate_best
 from .objective import Series, align_series, read_series, valid_mask
 from .parameters import (
@@ -92,6 +96,7 @@ EVALUATIONS_DIRNAME = "evaluations"
 """Name of the directory under the run directory that collects the JSON records."""
 
 EVALUATIONS_CSV = "evaluations.csv"
+PROVENANCE_JSON = "provenance.json"
 RESULT_JSON = "result.json"
 OBSERVED_CSV = "observed.csv"
 STATIONS_CSV = "stations.csv"
@@ -167,7 +172,7 @@ class CalibrationSettings:
     :type popsize: int
 
     :param seed: Seed of the random generator of the search, for a reproducible
-        calibration. ``None`` leaves the generator unseeded.
+        calibration. ``None`` draws a 32-bit seed at the start of each run.
     :type seed: int | None
 
     :param workers: Number of worker processes. ``None``, the default, resolves
@@ -381,6 +386,8 @@ def calibrate(
     observed_path: PathInput,
     run_dir: PathInput,
     settings: CalibrationSettings = CalibrationSettings(),
+    *,
+    argv: Sequence[str] = (),
 ) -> CalibrationResult:
     """Calibrate a configuration against an observed series and write the artifacts.
 
@@ -397,6 +404,9 @@ def calibrate(
 
     :param settings: How the search is run, defaults to :class:`CalibrationSettings`.
     :type settings: CalibrationSettings, optional
+
+    :param argv: Original invocation recorded in the provenance, including the
+        program name. A library call leaves this empty.
 
     :return: The best candidate and the artifacts of the run.
     :rtype: CalibrationResult
@@ -460,7 +470,8 @@ def calibrate(
     file_v1 = _as_v1(configuration)
     _check_sample_locations(configuration, file_v1)
 
-    observed = read_series(observed_path)
+    observed_file = as_path(observed_path).absolute()
+    observed = read_series(observed_file)
     aggregation = file_v1.model_simulation_output.time_series_samples.aggregation
     sampled_ids = (
         None
@@ -493,9 +504,6 @@ def calibrate(
             "record(s) of an earlier calibration; consolidating both runs into one table "
             "would mix them. Choose an empty run directory."
         )
-    observed_csv = run_directory / OBSERVED_CSV
-    _write_observed_csv(observed_csv, observed, compared_steps, settings.stations)
-    _report_observed_coverage(observed, compared_steps, settings.stations)
     temp_dir = (
         as_path(settings.temp_dir).absolute()
         if settings.temp_dir is not None
@@ -503,9 +511,31 @@ def calibrate(
     )
     temp_dir.mkdir(parents=True, exist_ok=True)
 
-    workers = (
-        settings.workers if settings.workers is not None else max(1, (os.cpu_count() or 2) - 1)
-    )
+    cpu_count = os.cpu_count()
+    workers = settings.workers if settings.workers is not None else max(1, (cpu_count or 2) - 1)
+    if settings.seed is None:
+        settings = replace(settings, seed=secrets.randbits(32))
+        progress.info("Seed: %d (drawn, none was given)", settings.seed)
+
+    resolved_settings = _settings_document(settings, space, workers, temp_dir)
+    provenance_json = run_directory / PROVENANCE_JSON
+    try:
+        write_provenance(
+            provenance_json,
+            configuration=config_file,
+            observed=observed_file,
+            cpu_count=cpu_count,
+            settings=resolved_settings,
+            argv=argv,
+        )
+    except FileExistsError as error:
+        raise CalibrationError(
+            f"Cannot create {provenance_json}: the file already exists. Choose an empty run directory."
+        ) from error
+
+    observed_csv = run_directory / OBSERVED_CSV
+    _write_observed_csv(observed_csv, observed, compared_steps, settings.stations)
+    _report_observed_coverage(observed, compared_steps, settings.stations)
     context = EvaluationContext(
         document=file_v1.to_dict(),
         base_dir=configuration.base_dir,
@@ -627,14 +657,12 @@ def calibrate(
         best_nse=best["nse"],
         best_objective=best_objective,
         optimum=optimum,
-        settings=settings,
-        space=space,
-        workers=workers,
-        temp_dir=temp_dir,
+        settings=resolved_settings,
         population_size=population_size,
         artifacts={
             "evaluations_csv": str(evaluations_csv),
             "observed_csv": str(observed_csv),
+            "provenance_json": str(provenance_json),
             "stations_csv": str(stations_csv),
             "best_series": str(best_series),
             "calibrated_config": str(calibrated_config),
@@ -1299,10 +1327,7 @@ def _write_result_json(
     best_nse: float | None,
     best_objective: float,
     optimum,
-    settings: CalibrationSettings,
-    space: DecisionSpace,
-    workers: int,
-    temp_dir: Path,
+    settings: dict[str, Any],
     population_size: int,
     artifacts: dict[str, str],
 ) -> None:
@@ -1320,7 +1345,7 @@ def _write_result_json(
         "success": bool(optimum.success),
         "message": str(optimum.message),
         "population_size": population_size,
-        "settings": _settings_document(settings, space, workers, temp_dir),
+        "settings": settings,
         "artifacts": artifacts,
     }
     path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")

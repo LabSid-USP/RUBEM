@@ -1,0 +1,48 @@
+import shutil
+import subprocess
+
+import pytest
+
+from rubem.calibration._provenance import _source
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(shutil.which("git") is None, reason="requires a Git checkout")
+def test_source_describes_only_the_imported_package(tmp_path, monkeypatch):
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+
+    package = tmp_path / "rubem"
+    package.mkdir()
+    git("init", "-b", "main")
+    (package / "__init__.py").touch()
+    git("add", "rubem")
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.org",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        "Initial package",
+    )
+    (tmp_path / "outside.txt").touch()
+
+    head = git("rev-parse", "HEAD")
+    assert _source(package) == {"commit": head, "branch": "main", "dirty": False}
+    (package / "untracked.py").touch()
+    assert _source(package)["dirty"] is True
+    git("checkout", "--detach", "HEAD")
+    assert _source(package) == {"commit": head, "branch": None, "dirty": True}
+
+    installed = tmp_path / "venv" / "site-packages" / "rubem"
+    installed.mkdir(parents=True)
+    (installed / "__init__.py").touch()
+    # Hooks pass repository-local variables to child processes. Even when the
+    # inherited work tree has a tracked __init__.py, this install has none.
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(package))
+    assert _source(installed) is None
+    assert _source(package)["commit"] == head
