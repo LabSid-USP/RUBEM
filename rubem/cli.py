@@ -446,6 +446,12 @@ def calibrate(
         bool,
         typer.Option("--polish/--no-polish", help="Refine the best candidate with a local search."),
     ] = False,
+    sensitivity_check: Annotated[
+        bool,
+        typer.Option(
+            "--sensitivity-check", help="Check each free parameter and stop before the search."
+        ),
+    ] = False,
     allow_blocking_problems: Annotated[
         bool,
         typer.Option(
@@ -465,10 +471,12 @@ def calibrate(
     selected_stations = _parse_stations(stations)
 
     require_runtime_deps()
-    require_calibration_deps()
+    if not sensitivity_check:
+        require_calibration_deps()
 
-    from .calibration.runner import CalibrationError, CalibrationSettings
+    from .calibration.runner import SENSITIVITY_JSON, CalibrationError, CalibrationSettings
     from .calibration.runner import calibrate as run_calibration
+    from .calibration.runner import sensitivity_check as run_sensitivity_check
 
     settings_arguments: dict = {
         "efficiency": efficiency.value,
@@ -504,14 +512,21 @@ def calibrate(
         # expected to show is written here, so that an embedded calibration
         # stays silent unless its host configures logging.
         print("Loading configuration and validating inputs...", flush=True)
+        settings = CalibrationSettings(**settings_arguments)
+        if sensitivity_check:
+            screening = run_sensitivity_check(configfile, observed, run_dir, settings)
+            if screening.without_effect:
+                fixes = " ".join(
+                    f"--fix {name}={screening.reference.parameters[name]}"
+                    for name in screening.without_effect
+                )
+                logger.warning(
+                    "Parameters without effect at the reference point. To fix them, use %s", fixes
+                )
+            print(f"Sensitivity report: {run_dir / SENSITIVITY_JSON}", flush=True)
+            return
         print("Calibration started...", flush=True)
-        result = run_calibration(
-            configfile,
-            observed,
-            run_dir,
-            CalibrationSettings(**settings_arguments),
-            argv=ctx.obj or (),
-        )
+        result = run_calibration(configfile, observed, run_dir, settings, argv=ctx.obj or ())
     except (ConfigurationError, ValidationError, ValueError) as e:
         # A configuration the user can fix: no traceback, the message says what.
         logger.critical("Invalid configuration: %s", e)

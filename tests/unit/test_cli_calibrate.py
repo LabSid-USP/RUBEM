@@ -73,6 +73,30 @@ def fake_calibration_fixture(tmp_path, monkeypatch):
     return fake
 
 
+@pytest.mark.unit
+def test_a_sensitivity_check_cannot_resume_a_search(
+    config_path, observed_path, tmp_path, capsys, restore_logging
+):
+    run_dir = tmp_path / "screening"
+    with pytest.raises(SystemExit) as error:
+        main(
+            [
+                "calibrate",
+                "-c",
+                str(config_path),
+                "--observed",
+                str(observed_path),
+                "-o",
+                str(run_dir),
+                "--sensitivity-check",
+                "--resume",
+            ]
+        )
+    assert error.value.code == 1
+    assert "cannot resume" in capsys.readouterr().err
+    assert not run_dir.exists()
+
+
 class TestCliCalibrateArgumentsReachTheRunner:
     @pytest.mark.unit
     def test_the_paths_and_the_documented_defaults(

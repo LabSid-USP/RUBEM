@@ -69,7 +69,7 @@ from concurrent.futures.process import BrokenProcessPool
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -86,6 +86,7 @@ from ..validation.lookup_tables import LookupTableError
 from . import Efficiency, InitMethod
 from ._checkpoint import PopulationCheckpoint, file_digest
 from ._provenance import PROVENANCE_LOCK, lock_provenance, write_provenance
+from ._sensitivity import SensitivityResult, measure_sensitivity
 from ._worker import _INADMISSIBLE_ERROR, EvaluationContext, evaluate, simulate_best
 from .modflow_parameters import MODFLOW_PREFIX, ModflowCatalog, catalog
 from .objective import (
@@ -103,6 +104,9 @@ from .parameters import (
     DecisionSpace,
     decision_space,
 )
+
+if TYPE_CHECKING:
+    from ..configuration.model_configuration import ModelConfiguration
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +126,7 @@ EVALUATIONS_CSV = "evaluations.csv"
 PROVENANCE_JSON = "provenance.json"
 RESULT_JSON = "result.json"
 POPULATION_JSON = "population.json"
+SENSITIVITY_JSON = "sensitivity.json"
 OBSERVED_CSV = "observed.csv"
 STATIONS_CSV = "stations.csv"
 
@@ -655,101 +660,27 @@ def _calibrate(
         raise TypeError("Pass argv as a sequence of arguments, not a command string.")
     differential_evolution = _require_scipy()
 
-    from ..api import Model
-
-    if settings.efficiency not in Efficiency:
-        raise CalibrationError(
-            f"Unknown efficiency {settings.efficiency!r}. Choose nse, kge or kge-prime."
-        )
-    if settings.variable not in VARIABLE_IDS:
-        raise CalibrationError(
-            f"'{settings.variable}' is not an output variable of the model; "
-            f"calibrate against one of {', '.join(VARIABLE_IDS)}."
-        )
-    if settings.spinup_steps < 0:
-        raise CalibrationError(
-            f"The number of spin-up steps must not be negative, got {settings.spinup_steps}."
-        )
-    if settings.workers is not None and settings.workers < 1:
-        raise CalibrationError(
-            f"The calibration needs at least one worker process, got {settings.workers}."
-        )
-    if operator.index(settings.stall_generations) < 0:
-        raise CalibrationError("stall_generations must be non-negative.")
-    if settings.stall_generations == 0:
-        settings = replace(settings, stall_min_delta_nse=CalibrationSettings.stall_min_delta_nse)
-    for name in ("tol", "atol", "stall_min_delta_nse"):
-        value = getattr(settings, name)
-        if not math.isfinite(value) or value < 0:
-            raise CalibrationError(f"{name} must be finite and non-negative, got {value}.")
-    _check_stations(settings.stations)
-    # The MODFLOW names can only be resolved once the configuration says which
-    # parameters its MODFLOW section offers; a search that names none is checked
-    # before the configuration is loaded.
-    names_modflow = any(
-        name.startswith(MODFLOW_PREFIX)
-        for name in (*(settings.fixed or {}), *(settings.bounds or {}))
-    )
-    space = None if names_modflow else _search_space(settings, modflow=None)
-
-    config_file = as_path(config_path).absolute()
-    # A resume recognizes the inputs by these digests. Each file is hashed before
-    # and after it is parsed, so a digest describes the bytes the search uses.
-    digests_before_parsing = {"configuration": _input_digest(config_file)}
-    # The only validation of a whole calibration: the workers never revalidate,
-    # so this is where a blocking problem stops the search, and where
-    # ``allow_blocking_problems`` lets it start anyway.
-    configuration = Model.from_file(
-        config_file,
-        validate_input=True,
-        allow_blocking_problems=settings.allow_blocking_problems,
-    ).configuration
-    file_v1 = _as_v1(configuration)
-    modflow = _modflow_catalog(configuration)
-    if space is None:
-        space = _search_space(settings, modflow)
+    prepared = _prepare_run(config_path, observed_path, settings, search=True)
+    settings = prepared.settings
+    configuration = prepared.configuration
+    file_v1 = prepared.file_v1
+    modflow = prepared.modflow
+    space = prepared.space
+    config_file = prepared.config_file
+    observed_file = prepared.observed_file
+    observed = prepared.observed
+    input_digests = prepared.input_digests
+    compared_steps = prepared.compared_steps
+    ignored = prepared.ignored
+    warning = prepared.warning
+    temp_dir = prepared.temp_dir
+    cpu_count = prepared.cpu_count
+    workers = prepared.workers
     # A search with at most one free weight has no constraint to hand over: the
     # sum of the weights is then a bound of the decision space, and SciPy takes
     # a different code path for a constrained search, so the argument is left
     # out instead of being passed as ``None``.
     constraint = space.weights_constraint()
-    _check_sample_locations(configuration, file_v1)
-
-    observed_file = as_path(observed_path).absolute()
-    digests_before_parsing["observed"] = _input_digest(observed_file)
-    observed = read_series(observed_file)
-    input_digests = {}
-    for name, path in (("configuration", config_file), ("observed", observed_file)):
-        digest = _input_digest(path)
-        if digest is None or digest != digests_before_parsing[name]:
-            raise CalibrationError(
-                f"The input file {path} changed while the calibration was reading it. "
-                "Run the command again."
-            )
-        input_digests[name] = digest
-    aggregation = file_v1.model_simulation_output.time_series_samples.aggregation
-    if aggregation is Aggregation.ZONES:
-        from .._dynamic_model import MISSING_VALUE_DEFAULT
-
-        # The time-series columns enumerate non-background zones from one.
-        zone_ids = _station_ids(configuration.raster_files.zones) - {str(MISSING_VALUE_DEFAULT)}
-        sampled_ids = {str(column) for column in range(1, len(zone_ids) + 1)}
-    else:
-        sampled_ids = _station_ids(configuration.raster_files.sample_locations)
-    compared_steps = _compared_steps(
-        first_step=configuration.simulation_period.first_step,
-        last_step=configuration.simulation_period.last_step,
-        spinup_steps=settings.spinup_steps,
-    )
-    _check_observed_series(
-        observed,
-        first_step=configuration.simulation_period.first_step,
-        last_step=configuration.simulation_period.last_step,
-        spinup_steps=settings.spinup_steps,
-        station_ids=sampled_ids,
-    )
-    selected = _check_station_selection(settings.stations, observed, sampled_ids)
-    ignored, warning = _check_station_observations(observed, compared_steps, selected, settings)
 
     run_directory = as_path(run_dir).absolute()
     evaluations_dir = run_directory / EVALUATIONS_DIRNAME
@@ -760,14 +691,6 @@ def _calibrate(
             "record(s) of an earlier calibration; consolidating both runs into one table "
             "would mix them. Choose an empty run directory."
         )
-    temp_dir = (
-        as_path(settings.temp_dir).absolute()
-        if settings.temp_dir is not None
-        else Path(tempfile.gettempdir())
-    )
-
-    cpu_count = os.cpu_count()
-    workers = settings.workers if settings.workers is not None else max(1, (cpu_count or 2) - 1)
     population_json = run_directory / POPULATION_JSON
     if settings.resume and not population_json.is_file():
         raise CalibrationError(
@@ -932,21 +855,7 @@ def _calibrate(
         progress.info("Seed: %d (drawn, none was given)", seed)
     _write_observed_csv(observed_csv, observed, compared_steps, settings.stations)
     _report_observed_coverage(observed, compared_steps, settings.stations)
-    context = EvaluationContext(
-        document=file_v1.to_dict(),
-        base_dir=configuration.base_dir,
-        variable=settings.variable,
-        observed=observed,
-        spinup_steps=settings.spinup_steps,
-        temp_dir=str(scratch),
-        evaluations_dir=str(evaluations_dir),
-        validate_input=False,
-        space=space,
-        stations=tuple(sorted(selected - ignored)) if ignored else settings.stations,
-        efficiency=settings.efficiency,
-        attempt=attempt,
-        modflow=modflow,
-    )
+    context = prepared.context(temp_dir=scratch, evaluations_dir=evaluations_dir, attempt=attempt)
 
     planned_members = (
         len(checkpoint.members) if checkpoint else _population_size(settings, space.dimension)
@@ -1019,13 +928,7 @@ def _calibrate(
         "callback": callback,
     }
     if checkpoint is None:
-        arguments["x0"] = _starting_point(
-            space,
-            {
-                **configuration.calibration_parameters.model_dump(),
-                **(modflow.values if modflow is not None else {}),
-            },
-        )
+        arguments["x0"] = prepared.starting_point()
     if constraint is not None:
         arguments["constraints"] = constraint
 
@@ -1259,6 +1162,257 @@ def _calibrate(
         best_series=best_series,
         stations_csv=stations_csv,
     )
+
+
+@dataclass(frozen=True)
+class _PreparedRun:
+    """The validated inputs a search and a sensitivity check share."""
+
+    settings: CalibrationSettings
+    configuration: "ModelConfiguration"
+    file_v1: ModelConfigurationFileV1
+    modflow: ModflowCatalog | None
+    space: DecisionSpace
+    config_file: Path
+    observed_file: Path
+    observed: Series
+    input_digests: dict[str, str]
+    compared_steps: list[int]
+    selected: set[str]
+    ignored: set[str]
+    warning: str
+    temp_dir: Path
+    cpu_count: int | None
+    workers: int
+
+    def starting_point(self) -> np.ndarray:
+        """Return the ``x0`` of the search, the point a sensitivity check screens."""
+        return _starting_point(
+            self.space,
+            {
+                **self.configuration.calibration_parameters.model_dump(),
+                **(self.modflow.values if self.modflow is not None else {}),
+            },
+        )
+
+    def context(
+        self, *, temp_dir: Path, evaluations_dir: Path, attempt: str | None = None
+    ) -> EvaluationContext:
+        """Return what each simulation of the run is evaluated against."""
+        return EvaluationContext(
+            document=self.file_v1.to_dict(),
+            base_dir=self.configuration.base_dir,
+            variable=self.settings.variable,
+            observed=self.observed,
+            spinup_steps=self.settings.spinup_steps,
+            temp_dir=str(temp_dir),
+            evaluations_dir=str(evaluations_dir),
+            validate_input=False,
+            space=self.space,
+            stations=(
+                tuple(sorted(self.selected - self.ignored))
+                if self.ignored
+                else self.settings.stations
+            ),
+            efficiency=self.settings.efficiency,
+            attempt=attempt,
+            modflow=self.modflow,
+        )
+
+
+def _prepare_run(
+    config_path: PathInput,
+    observed_path: PathInput,
+    settings: CalibrationSettings,
+    *,
+    search: bool,
+) -> _PreparedRun:
+    """Validate and read the inputs a search and a sensitivity check share.
+
+    ``search`` adds the checks of the solver settings, which only the search
+    uses: a sensitivity check runs no differential evolution.
+    """
+    from ..api import Model
+
+    if settings.efficiency not in Efficiency:
+        raise CalibrationError(
+            f"Unknown efficiency {settings.efficiency!r}. Choose nse, kge or kge-prime."
+        )
+    if settings.variable not in VARIABLE_IDS:
+        raise CalibrationError(
+            f"'{settings.variable}' is not an output variable of the model; "
+            f"calibrate against one of {', '.join(VARIABLE_IDS)}."
+        )
+    if settings.spinup_steps < 0:
+        raise CalibrationError(
+            f"The number of spin-up steps must not be negative, got {settings.spinup_steps}."
+        )
+    if settings.workers is not None and settings.workers < 1:
+        raise CalibrationError(
+            f"The calibration needs at least one worker process, got {settings.workers}."
+        )
+    if search:
+        if operator.index(settings.stall_generations) < 0:
+            raise CalibrationError("stall_generations must be non-negative.")
+        if settings.stall_generations == 0:
+            settings = replace(
+                settings, stall_min_delta_nse=CalibrationSettings.stall_min_delta_nse
+            )
+        for name in ("tol", "atol", "stall_min_delta_nse"):
+            value = getattr(settings, name)
+            if not math.isfinite(value) or value < 0:
+                raise CalibrationError(f"{name} must be finite and non-negative, got {value}.")
+    _check_stations(settings.stations)
+    # The MODFLOW names can only be resolved once the configuration says which
+    # parameters its MODFLOW section offers; a search that names none is checked
+    # before the configuration is loaded.
+    names_modflow = any(
+        name.startswith(MODFLOW_PREFIX)
+        for name in (*(settings.fixed or {}), *(settings.bounds or {}))
+    )
+    space_of = _search_space if search else _screened_space
+    space = None if names_modflow else space_of(settings, modflow=None)
+
+    config_file = as_path(config_path).absolute()
+    # A resume recognizes the inputs by these digests. Each file is hashed before
+    # and after it is parsed, so a digest describes the bytes the search uses.
+    digests_before_parsing = {"configuration": _input_digest(config_file)}
+    # The only validation of a whole calibration: the workers never revalidate,
+    # so this is where a blocking problem stops the search, and where
+    # ``allow_blocking_problems`` lets it start anyway.
+    configuration = Model.from_file(
+        config_file,
+        validate_input=True,
+        allow_blocking_problems=settings.allow_blocking_problems,
+    ).configuration
+    file_v1 = _as_v1(configuration)
+    modflow = _modflow_catalog(configuration)
+    if space is None:
+        space = space_of(settings, modflow)
+    _check_sample_locations(configuration, file_v1)
+
+    observed_file = as_path(observed_path).absolute()
+    digests_before_parsing["observed"] = _input_digest(observed_file)
+    observed = read_series(observed_file)
+    input_digests = {}
+    for name, path in (("configuration", config_file), ("observed", observed_file)):
+        digest = _input_digest(path)
+        if digest is None or digest != digests_before_parsing[name]:
+            raise CalibrationError(
+                f"The input file {path} changed while the calibration was reading it. "
+                "Run the command again."
+            )
+        input_digests[name] = digest
+    aggregation = file_v1.model_simulation_output.time_series_samples.aggregation
+    if aggregation is Aggregation.ZONES:
+        from .._dynamic_model import MISSING_VALUE_DEFAULT
+
+        # The time-series columns enumerate non-background zones from one.
+        zone_ids = _station_ids(configuration.raster_files.zones) - {str(MISSING_VALUE_DEFAULT)}
+        sampled_ids = {str(column) for column in range(1, len(zone_ids) + 1)}
+    else:
+        sampled_ids = _station_ids(configuration.raster_files.sample_locations)
+    compared_steps = _compared_steps(
+        first_step=configuration.simulation_period.first_step,
+        last_step=configuration.simulation_period.last_step,
+        spinup_steps=settings.spinup_steps,
+    )
+    _check_observed_series(
+        observed,
+        first_step=configuration.simulation_period.first_step,
+        last_step=configuration.simulation_period.last_step,
+        spinup_steps=settings.spinup_steps,
+        station_ids=sampled_ids,
+    )
+    selected = _check_station_selection(settings.stations, observed, sampled_ids)
+    ignored, warning = _check_station_observations(observed, compared_steps, selected, settings)
+
+    temp_dir = (
+        as_path(settings.temp_dir).absolute()
+        if settings.temp_dir is not None
+        else Path(tempfile.gettempdir())
+    )
+
+    cpu_count = os.cpu_count()
+    workers = settings.workers if settings.workers is not None else max(1, (cpu_count or 2) - 1)
+    return _PreparedRun(
+        settings=settings,
+        configuration=configuration,
+        file_v1=file_v1,
+        modflow=modflow,
+        space=space,
+        config_file=config_file,
+        observed_file=observed_file,
+        observed=observed,
+        input_digests=input_digests,
+        compared_steps=compared_steps,
+        selected=selected,
+        ignored=ignored,
+        warning=warning,
+        temp_dir=temp_dir,
+        cpu_count=cpu_count,
+        workers=workers,
+    )
+
+
+def _screened_space(settings: CalibrationSettings, modflow: ModflowCatalog | None) -> DecisionSpace:
+    """Return the decision space of the settings without the checks of the solver."""
+    return decision_space(fixed=settings.fixed, bounds=settings.bounds, modflow=modflow)
+
+
+def sensitivity_check(
+    config_path: PathInput,
+    observed_path: PathInput,
+    run_dir: PathInput,
+    settings: CalibrationSettings = CalibrationSettings(),
+) -> SensitivityResult:
+    """Screen each free parameter against the search starting point, writing sensitivity.json.
+
+    Uses the search's validation, objective window and isolated workers.
+    Individual simulation failures appear in the returned report. An invalid
+    setup, including an inadmissible starting point or a request to resume,
+    raises before simulation.
+    """
+    if settings.resume:
+        raise CalibrationError(
+            "A sensitivity check screens the starting point of a new search and cannot "
+            "resume one; run it without resume."
+        )
+    directory = as_path(run_dir).absolute()
+    path = directory / SENSITIVITY_JSON
+    configuration = as_path(config_path).absolute()
+    observed = as_path(observed_path).absolute()
+    if path.resolve() in (configuration.resolve(), observed.resolve()):
+        raise CalibrationError(f"The sensitivity report would overwrite an input file: {path}")
+    prepared = _prepare_run(configuration, observed, settings, search=False)
+    space = prepared.space
+    starting_point = prepared.starting_point()
+    if not space.is_admissible(starting_point):
+        raise CalibrationError(
+            "The sensitivity reference is inadmissible. Check the starting weights and bounds."
+        )
+    if prepared.warning:
+        logger.warning(prepared.warning)
+    context = prepared.context(
+        temp_dir=prepared.temp_dir, evaluations_dir=directory / EVALUATIONS_DIRNAME
+    )
+    directory.mkdir(parents=True, exist_ok=True)
+    prepared.temp_dir.mkdir(parents=True, exist_ok=True)
+    if prepared.modflow is not None:
+        # The extension launches mf2005 from PATH, and the spawned workers
+        # inherit the environment of this process.
+        _deps.ensure_mf2005_on_path()
+    with _pool(min(prepared.workers, space.dimension + 1)) as pool:
+        result = measure_sensitivity(pool, context, starting_point)
+    # Stage beside the destination so a failed or interrupted run leaves the
+    # previous complete report readable, including when a caller retries.
+    with tempfile.TemporaryDirectory(prefix=".sensitivity-", dir=directory) as staging:
+        temporary = Path(staging) / path.name
+        temporary.write_text(
+            json.dumps(asdict(result), indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
+        temporary.replace(path)
+    return result
 
 
 def _require_scipy():

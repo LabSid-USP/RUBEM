@@ -611,3 +611,29 @@ class TestModflowParameters:
     def test_a_modflow_name_both_fixed_and_bounded_is_refused(self, catalog):
         with pytest.raises(ValueError, match="nowhere to apply"):
             decision_space(fixed={KH: 0.2}, bounds={KH: (0.1, 0.3)}, modflow=catalog)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("weights", "bounds", "expected"),
+    [
+        ((0.1, 0.8), {}, 0.0),
+        ((0.1, 0.85), {"w_1": (0.1, 0.8)}, 0.15),
+        ((0.25, 0.75), {"w_1": (0.25, 0.5)}, None),
+    ],
+)
+def test_sensitivity_moves_only_one_coordinate_and_respects_the_derived_weight(
+    weights, bounds, expected
+):
+    space = decision_space(bounds=bounds)
+    reference = np.array([lo for lo, _ in space.bounds])
+    i = space.free_names.index("w_1")
+    reference[i] = weights[0]
+    reference[space.free_names.index("w_2")] = weights[1]
+    move = space.sensitivity_move(reference, i)
+    if expected is None:
+        assert move is None
+    else:
+        assert move[i] == pytest.approx(expected)
+        assert space.is_admissible(move)
+        assert np.count_nonzero(reference != move) == 1
