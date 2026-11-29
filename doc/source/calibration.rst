@@ -728,7 +728,7 @@ An interrupted run
 When the search ends early, the runner consolidates any recorded evaluations
 into :file:`evaluations.csv`. If at least one evaluation produced a usable
 objective, it writes :file:`result.json`, :file:`stations.csv` and
-:file:`<config>-calibrated.json` from the best record. The exit message names
+:file:`<config>-calibrated.json` from the best record. The recovery log names
 the saved table and summary. Recovery uses the recorded parameters and station
 metrics, so it skips the model re-run and omits ``best_series`` from the summary.
 
