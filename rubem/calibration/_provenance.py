@@ -4,7 +4,8 @@ import json
 import os
 import platform
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -86,3 +87,23 @@ def write_provenance(
     except BaseException:
         path.unlink(missing_ok=True)
         raise
+
+
+@contextmanager
+def lock_provenance(path: Path) -> Generator[None, None, None]:
+    """Keep a single search in the directory; the OS releases the lock on process exit."""
+    with path.open("rb") as stream:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                # Lock one byte beyond the immutable document so readers can still open it.
+                stream.seek(0, os.SEEK_END)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBRLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise ValueError(f"Cannot lock {path} for this calibration: {error}") from error
+        yield

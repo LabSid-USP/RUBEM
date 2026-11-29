@@ -1232,12 +1232,15 @@ Use ``-h`` or ``--help`` to get a brief description of each command and its argu
                                      or PCRaster TSS).  [required]
      -o, --run-dir <path>            Directory for the calibration artifacts.
                                      [required]
+     --resume                        Resume from the last completed generation
+                                     in the run directory.
      --variable <str>                Output variable compared with the observed
                                      series.  [default: arn]
      --spinup-steps <int range>      Leading time steps excluded from the NSE.
                                      [default: 0; x>=0]
-     --maxiter <int range>           Maximum number of generations.  [default:
-                                     100; x>=1]
+     --maxiter <int range>           Total generation target. Defaults to 100
+                                     for a new search or the saved target on
+                                     resume.  [x>=1]
      --tol <float range>             Relative tolerance of population energies.
                                      [default: 0.01; x>=0]
      --atol <float range>            Absolute tolerance of population energies.
@@ -1250,8 +1253,8 @@ Use ``-h`` or ``--help`` to get a brief description of each command and its argu
                                      [default: 0.001; x>=0]
      --popsize <int range>           Population multiplier of the search.
                                      [default: 15; x>=1]
-     --seed <int>                    Search seed. Omit to draw and record a
-                                     32-bit seed.
+     --seed <int>                    Search seed. Omit to draw a new seed or
+                                     reuse the saved seed on resume.
      --workers <int range>           Parallel evaluations (default: all cores but
                                      one).  [x>=1]
      --temp-dir <path>               Parent of the per-evaluation output
@@ -1279,11 +1282,15 @@ Use ``-h`` or ``--help`` to get a brief description of each command and its argu
 "rubem[calibration]"``. It writes ``observed.csv`` (what the observations offer
 at each station, before the search), ``provenance.json`` (the environment and
 the command line that produced the run, also before the search),
-``evaluations.csv`` (one row per evaluation), ``stations.csv`` (the goodness of
+``evaluations.csv`` (one row per evaluation), ``population.json`` (the
+population of the last completed generation, what ``--resume`` continues from),
+``stations.csv`` (the goodness of
 fit of the best candidate at each station), ``best_<variable>.csv`` (its series
 beside the observed one), ``result.json``, ``<config>-calibrated.json`` and the
 ``evaluations/`` directory of per-evaluation records into the ``--run-dir``,
-which must be free of earlier provenance and evaluation records.
+which must be free of earlier provenance and evaluation records — unless
+``--resume`` continues the interrupted search that wrote them, in which case
+the records of both parts are consolidated and the summary counts them both.
 ``--bound`` and ``--fix`` are repeatable, one parameter each; ``--stations`` names
 the gauges the objective averages, and the others are still measured and
 reported. ``--allow-blocking-problems`` is the counterpart of the option of

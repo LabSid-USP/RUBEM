@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from rubem.calibration._provenance import _source, write_provenance
+from rubem.calibration._provenance import _source, lock_provenance, write_provenance
 
 
 @pytest.mark.unit
@@ -62,3 +62,14 @@ def test_unserializable_metadata_leaves_the_destination_available(tmp_path):
             argv=(),
         )
     assert not path.exists()
+
+
+@pytest.mark.unit
+def test_one_calibration_owns_the_directory_until_its_provenance_is_unlocked(tmp_path):
+    path = tmp_path / "provenance.json"
+    path.write_text("{}", encoding="utf-8")
+    with lock_provenance(path):
+        with pytest.raises(ValueError, match="Cannot lock"), lock_provenance(path):
+            pytest.fail("Overlapping calibrations acquired the same directory")
+    with lock_provenance(path):
+        assert path.read_text(encoding="utf-8") == "{}"

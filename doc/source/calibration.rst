@@ -672,6 +672,15 @@ with; :file:`evaluations.csv` is comma-separated.
    happened to finish — and ``started_at`` is what puts them back in the order
    they were made in, which is the order a convergence curve is drawn in.
 
+:file:`population.json`
+   At the end of each generation, RUBEM atomically replaces this checkpoint.
+   Each row of ``members`` contains the values of ``free_parameters`` in order.
+   The corresponding entry in ``energies`` is the objective, or ``null`` for
+   an infeasible member. The checkpoint also stores the cumulative generation
+   number, resolved settings (including bounds and fixed values), stall
+   history, fingerprints of the inputs and original provenance, and a digest
+   for each evaluation record so resume can detect missing or altered history.
+
 :file:`stations.csv`
    The goodness of fit of the best candidate, one row per station the two
    series share, with the columns ``station``, ``in_selection``, ``pairs``,
@@ -697,7 +706,8 @@ with; :file:`evaluations.csv` is comma-separated.
 :file:`result.json`
    The summary: ``best_parameters`` (the nine parameters, the derived ``w_3``
    included), ``best_nse``, ``best_objective``, ``termination``, ``success``,
-   ``message``, ``nfev``, ``nit``, ``population_size``, an ``artifacts``
+   ``message``, ``nfev``, ``nit``, ``population_size``, ``resumed_from``
+   (present only on a resumed search: the checkpoint generation used for this attempt), an ``artifacts``
    object naming every file that was written, :file:`provenance.json`
    included, and a ``settings`` object with ``variable``,
    ``spinup_steps``, ``maxiter``, ``popsize``, ``tol``, ``atol``,
@@ -715,9 +725,10 @@ with; :file:`evaluations.csv` is comma-separated.
    unsuccessful return before the limit records ``error``. If SciPy returns
    an infeasible solution, the saved candidate comes from the best usable
    evaluation record. For a stall, ``settings`` gives
-   the window and threshold that fired. The fields ``success``, ``message``,
-   ``nfev`` and ``nit`` keep SciPy's values, including its false success flag
-   and generic callback message for a stall.
+   the window and threshold that fired. The fields ``success`` and ``message``
+   describe the latest SciPy invocation, including its false success flag and
+   generic callback message for a stall. The counts ``nfev`` and ``nit``
+   cover the whole search.
 
    An exception sets ``termination`` to ``interrupted`` for Ctrl+C,
    ``worker_died`` for a broken worker pool, or ``error`` for another failure.
@@ -741,11 +752,10 @@ behaving differently from the others, for a candidate that is not the best one.
 
 .. warning::
 
-   Use a fresh run directory for each calibration. Output files must have
-   different paths from the input configuration and observations. RUBEM refuses
-   a directory that already contains :file:`provenance.json` or evaluation
-   records. This preserves the original settings even if the search stopped
-   before its first evaluation.
+   Choose an empty directory for a new search. RUBEM refuses an existing
+   checkpoint, provenance file or evaluation records. To continue the same
+   search in its original directory, see `An interrupted run`_. Output files
+   must have different paths from the input configuration and observations.
 
 An interrupted run
 ``````````````````
@@ -777,8 +787,35 @@ metrics, so it skips the model re-run and omits ``best_series`` from the summary
 If every recorded evaluation failed, the table contains the errors and there
 is no best candidate to summarize. If no evaluation was recorded,
 :file:`evaluations.csv` contains only its header.
-For another attempt, use a new run directory. When a calibrated configuration
-was recovered, pass it with ``-c`` to start from those parameters.
+
+To resume, repeat the original command with ``--resume`` and the same run
+directory. For example, after interrupting the first command, run the second:
+
+.. code-block:: console
+
+   $ rubem calibrate -c config.json --observed flow.csv -o calibration --maxiter 50
+   $ rubem calibrate -c config.json --observed flow.csv -o calibration --resume
+
+The Python equivalent is ``CalibrationSettings(resume=True)``. Resume requires
+a completed generation, its :file:`population.json`, the original provenance
+and the evaluation records. Reuse the original configuration, observations and
+model inputs. RUBEM checks the paths and contents of the configuration and
+observations. Keep referenced rasters and other model data unchanged.
+
+Repeat the original search options. You can change ``--workers`` and the total
+generation target, ``--maxiter``. Omitting the target or seed reuses the saved
+value. For example, resuming generation 12 with a total target of 50 allows
+38 more generations. A target below the saved generation is refused.
+
+SciPy re-evaluates the feasible checkpoint members before evolving the
+population. Budget for that extra population of model runs. The random
+generator restarts from its seed, so subsequent candidates can differ from
+those of an uninterrupted search. The stall window carries over.
+
+:file:`evaluations.csv` and the counts in :file:`result.json` cover all
+attempts, including repeated evaluations and records written after the last
+checkpoint. ``resumed_from`` identifies the generation used to start this
+attempt. :file:`provenance.json` describes the original invocation.
 
 Process model of the calibration
 --------------------------------
@@ -949,14 +986,18 @@ Continue from a calibrated configuration
    it back to ``rubem calibrate`` as ``-c`` starts a second search from the
    parameters the first one found, since the starting point of a search is the
    parameter set of the configuration it is given — useful to refine a result
-   with a different seed, a longer period or a larger population.
+   with a different seed, a longer period or a larger population. An
+   interrupted search, by contrast, is continued with ``--resume``, from the
+   population it stood on (`An interrupted run`_).
 
 Keep the run directory
    :file:`evaluations.csv`, :file:`observed.csv`, :file:`provenance.json`,
-   :file:`stations.csv`, :file:`best_<variable>.csv` and :file:`result.json` are
+   :file:`population.json`, :file:`stations.csv`,
+   :file:`best_<variable>.csv` and :file:`result.json` are
    the record of how a parameter set was obtained: the settings, the seed, the
    number of evaluations, what the observations offered, the whole response
-   surface the search sampled, and — in :file:`provenance.json` — the version
+   surface the search sampled, where its population stood when it stopped,
+   and — in :file:`provenance.json` — the version
    of the model and its dependencies, the platform and the command line
    that produced them. They are small, and they are what makes a published
    calibration reproducible.
