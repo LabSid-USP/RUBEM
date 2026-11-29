@@ -28,7 +28,7 @@ from rubem.api import Model
 from rubem.calibration import runner
 from rubem.calibration._provenance import lock_provenance
 from rubem.calibration._worker import _write_record
-from rubem.calibration.objective import INADMISSIBLE_OBJECTIVE, Series, objective
+from rubem.calibration.objective import INADMISSIBLE_OBJECTIVE, Series, evaluate_series, objective
 from rubem.calibration.parameters import (
     CALIBRATION_PARAMETERS,
     FREE_PARAMETERS,
@@ -189,6 +189,68 @@ def calibrated(tmp_path_factory):
 
 
 class TestCalibration:
+    @pytest.mark.integration
+    @pytest.mark.parametrize("efficiency", ["kge", "kge-prime"])
+    def test_selected_efficiency_drives_the_search_and_its_artifacts(self, dataset, efficiency):
+        # A scaled observation makes NSE and the two KGE formulations distinguishable.
+        lines = dataset.observed.read_text().splitlines()
+        with dataset.observed.open("w") as observed:
+            print(lines[0], file=observed)
+            for line in lines[1:]:
+                step, *values = line.split(";")
+                print(step, *(2 * float(value) for value in values), sep=";", file=observed)
+
+        result = dataset.calibrate(efficiency=efficiency, stations=("1",))
+        rows = read_evaluations(result.evaluations_csv)
+        assert efficiency in rows[0] and "nse" not in rows[0]
+        for row in rows:
+            assert float(row["objective"]) == pytest.approx(objective(float(row[efficiency])))
+        stations = read_station_table(result.stations_csv)
+        selected, held_out = stations
+        assert selected["in_selection"] == "true" and held_out["in_selection"] == "false"
+        field = efficiency.replace("-", "_")
+        assert held_out[field] != ""
+        assert result.best_efficiency == pytest.approx(float(selected[field]))
+        assert result.best_nse == pytest.approx(float(selected["nse"]))
+        assert result.best_efficiency != pytest.approx(result.best_nse)
+        assert result.best_efficiency == max(float(row[efficiency]) for row in rows)
+        summary = json.loads(result.result_json.read_text())
+        assert summary["best_efficiency"] == result.best_efficiency
+        for artifact in ("result.json", "provenance.json", "population.json"):
+            assert (
+                json.loads((result.run_dir / artifact).read_text())["settings"]["efficiency"]
+                == efficiency
+            )
+        with pytest.raises(CalibrationError, match="efficiency differs"):
+            dataset.calibrate(resume=True, stations=("1",))
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("efficiency", ["kge", "kge-prime"])
+    def test_a_failure_ranks_behind_a_finite_score_on_resume_and_fresh_searches(
+        self, dataset, efficiency, monkeypatch
+    ):
+        # The observations vary so little that even a finite KGE cost exceeds the NSE penalty.
+        steps = np.arange(1, 4)
+        observed = Series(steps, {"1": np.array([1, 1 + 1e-13, 1 + 2e-13])})
+
+        def run_and_evaluate(context, parameters, _directory):
+            values = [1, 2, 3] if parameters["alpha"] >= 3 else [1, 1, 1]
+            return evaluate_series(
+                Series(steps, {"1": np.array(values)}), observed, efficiency=context.efficiency
+            )
+
+        monkeypatch.setattr("rubem.calibration._worker._run_and_evaluate", run_and_evaluate)
+        monkeypatch.setattr(runner, "_pool", lambda _: ThreadPoolExecutor(max_workers=1))
+        for resume in (False, True):
+            result = dataset.calibrate(efficiency=efficiency, resume=resume)
+            assert result.best_objective > INADMISSIBLE_OBJECTIVE
+            rows = read_evaluations(result.evaluations_csv)
+            failed = [row for row in rows if row["error"]]
+            assert failed and all(row["objective"] == "" for row in failed)
+            assert result.best_objective == min(
+                float(row["objective"]) for row in rows if not row["error"]
+            )
+
     @pytest.mark.unit
     def test_the_configuration_that_produced_the_observations_is_the_optimum(self, calibrated):
         data, result = calibrated
@@ -397,6 +459,8 @@ class TestCalibration:
             assert row["in_selection"] == "true"
             assert int(row["pairs"]) == TIMESTEPS
             assert float(row["nse"]) == pytest.approx(1.0, abs=1e-12)
+            for metric in ("kge", "kge_prime", "alpha", "beta", "gamma"):
+                assert float(row[metric]) == pytest.approx(1.0)
             assert float(row["rmse"]) == pytest.approx(0.0, abs=1e-9)
             assert float(row["r"]) == pytest.approx(1.0, abs=1e-9)
             assert float(row["mean_observed"]) == pytest.approx(float(row["mean_simulated"]))
@@ -1241,6 +1305,13 @@ class TestFailures:
 
         assert source.read_bytes() == original
         assert list(dataset.run_dir.iterdir()) == [source]
+
+    @pytest.mark.unit
+    def test_unknown_efficiency_is_refused_before_search(self, dataset, no_pool):
+        with pytest.raises(CalibrationError, match="Unknown efficiency"):
+            dataset.calibrate(efficiency="rmse")
+        assert not dataset.run_dir.exists()
+        assert no_pool == []
 
     @pytest.mark.unit
     def test_a_negative_spin_up_is_refused(self, dataset):
@@ -2231,6 +2302,56 @@ def interrupted_run(dataset, monkeypatch):
 
 
 class TestPopulationCheckpoint:
+    @pytest.mark.unit
+    def test_resuming_kge_restores_its_stall_window(self, dataset, monkeypatch, progress_log):
+        _install_cheap_evaluations(monkeypatch)
+        _install_interrupting_search(monkeypatch)
+        settings = _checkpoint_overrides(
+            efficiency="kge", stall_generations=2, stall_min_delta_nse=100
+        )
+        with pytest.raises(KeyboardInterrupt):
+            dataset.calibrate(**settings)
+        saved = json.loads((dataset.run_dir / "population.json").read_text())
+        assert len(saved["kge_history"]) == 2
+
+        result = dataset.calibrate(resume=True, **settings)
+        assert result.generations == 2
+        assert json.loads(result.result_json.read_text())["termination"] == "stalled"
+        assert "Stopping after the best KGE gained" in progress_log.text
+
+    @pytest.mark.unit
+    def test_stations_csv_recovers_kge_for_a_winner_from_a_legacy_checkpoint(self, tmp_path):
+        # #404 stored the sufficient statistics, including sample SD and Pearson r.
+        legacy = {
+            "pairs": 3,
+            "nse": -6.0,
+            "rmse": (14 / 3) ** 0.5,
+            "r": 1.0,
+            "mean_observed": 2.0,
+            "mean_simulated": 4.0,
+            "std_observed": 1.0,
+            "std_simulated": 2.0,
+        }
+        path = tmp_path / "stations.csv"
+        runner._write_stations_csv(path, {"1": legacy}, None)
+        (row,) = read_station_table(path)
+        assert float(row["kge"]) == pytest.approx(1 - 2**0.5)
+        assert float(row["kge_prime"]) == pytest.approx(0.0)
+        assert [float(row[name]) for name in ("alpha", "beta", "gamma")] == [2.0, 2.0, 1.0]
+
+    @pytest.mark.unit
+    def test_legacy_checkpoint_resumes_only_with_nse(self, interrupted_run):
+        dataset, _, _ = interrupted_run
+        path = dataset.run_dir / "population.json"
+        checkpoint = json.loads(path.read_text())
+        del checkpoint["settings"]["efficiency"]
+        path.write_text(json.dumps(checkpoint))
+
+        with pytest.raises(CalibrationError, match="efficiency differs"):
+            dataset.calibrate(**_checkpoint_overrides(resume=True, efficiency="kge"))
+        result = dataset.calibrate(**_checkpoint_overrides(resume=True))
+        assert result.best_efficiency == result.best_nse
+
     @pytest.mark.unit
     def test_each_generation_atomically_replaces_the_checkpoint_with_scipys_members(
         self, dataset, monkeypatch

@@ -1,4 +1,4 @@
-"""The calibration objective: masks, Nash-Sutcliffe efficiency, tables and alignment."""
+"""The calibration objective: masks, efficiencies, tables and alignment."""
 
 import dataclasses
 
@@ -12,6 +12,7 @@ from rubem.calibration.objective import (
     Series,
     StationMetrics,
     evaluate_series,
+    kling_gupta,
     nash_sutcliffe,
     objective,
     read_series,
@@ -554,9 +555,20 @@ class TestStationMetrics:
         assert measured.r == pytest.approx(9.0 / np.sqrt(84.0))
         assert measured.rmse == pytest.approx(np.sqrt(2.0 / 3.0))
         assert measured.nse == pytest.approx(6.0 / 7.0)
+        # alpha = sqrt(3) / sqrt(7), beta = 1, and the equal means make gamma
+        # the same ratio. r = 9 / sqrt(84).
+        correlation = 9.0 / np.sqrt(84.0)
+        alpha = np.sqrt(3.0 / 7.0)
+        kge = 1.0 - np.sqrt((correlation - 1.0) ** 2 + (alpha - 1.0) ** 2)
+        assert measured.r == pytest.approx(correlation)
+        assert measured.alpha == pytest.approx(alpha)
+        assert measured.beta == pytest.approx(1.0)
+        assert measured.gamma == pytest.approx(alpha)
+        assert measured.kge == pytest.approx(kge)
+        assert measured.kge_prime == pytest.approx(kge)
 
     @pytest.mark.unit
-    def test_it_is_a_frozen_record_of_eight_fields(self):
+    def test_it_is_a_frozen_record(self):
         measured = station_metrics(np.array([1.0, 2.0]), np.array([1.0, 2.0]))
 
         assert isinstance(measured, StationMetrics)
@@ -569,6 +581,11 @@ class TestStationMetrics:
             "r",
             "rmse",
             "nse",
+            "kge",
+            "kge_prime",
+            "alpha",
+            "beta",
+            "gamma",
         ]
         with pytest.raises(dataclasses.FrozenInstanceError):
             measured.nse = 0.0
@@ -602,34 +619,53 @@ class TestStationMetrics:
         assert measured.std_simulated is None
         assert measured.r is None
         assert measured.nse is None
+        # One pair still has a ratio of means: 3 / 1.
+        assert measured.beta == 3.0
+        assert measured.alpha is None
+        assert measured.gamma is None
+        assert measured.kge is None
+        assert measured.kge_prime is None
 
     @pytest.mark.unit
     def test_a_station_without_one_valid_pair_has_nothing(self):
         measured = station_metrics(np.array([1.0, -9999.0]), np.array([np.nan, 2.0]))
 
         assert measured.pairs == 0
-        assert dataclasses.astuple(measured) == (0, None, None, None, None, None, None, None)
+        assert dataclasses.astuple(measured) == (0, *([None] * 12))
 
     @pytest.mark.unit
     def test_a_constant_series_has_no_correlation(self):
         # The simulation never moves, so its own spread is zero and the
-        # correlation has no denominator; the efficiency is still defined,
-        # since the observations vary.
+        # correlation has no denominator; the Nash-Sutcliffe efficiency is
+        # still defined, since the observations vary.
         measured = station_metrics(np.array([2.0, 2.0, 2.0]), np.array([1.0, 2.0, 3.0]))
 
         assert measured.std_simulated == 0.0
         assert measured.r is None
         assert measured.nse == 0.0
+        # The correlation has no denominator, so neither KGE form is defined.
+        # alpha is 0 / std_observed and gamma is a zero coefficient of variation.
+        assert measured.alpha == 0.0
+        assert measured.beta == 1.0
+        assert measured.gamma == 0.0
+        assert measured.kge is None
+        assert measured.kge_prime is None
 
     @pytest.mark.unit
     def test_constant_observations_leave_neither_a_correlation_nor_an_efficiency(self):
         measured = station_metrics(np.array([0.1, 0.2, 0.3]), np.array([0.1, 0.1, 0.1]))
 
         # The spread of a constant series is only approximately zero in
-        # floating point, which is why the guards test the values themselves.
+        # floating point, which is why the guards test the values themselves
+        # and do not divide by that spread.
         assert measured.std_observed == pytest.approx(0.0, abs=1e-15)
         assert measured.r is None
         assert measured.nse is None
+        assert measured.alpha is None
+        assert measured.gamma is None
+        assert measured.kge is None
+        assert measured.kge_prime is None
+        assert measured.beta == pytest.approx(2.0)
 
     @pytest.mark.unit
     def test_series_of_different_lengths_are_refused(self):
@@ -693,3 +729,141 @@ class TestStationSelection:
             evaluate_series(simulated, observed, stations=("A",))
 
         assert "(A)" in str(failure.value), "only the selection is named"
+
+
+class TestKlingGupta:
+    @pytest.mark.unit
+    @pytest.mark.parametrize("scale", [1.0, 1e-90])
+    def test_an_exact_simulation_gives_one_for_both_forms(self, scale):
+        observed = scale * np.array([1.0, 2.0, 3.0])
+        assert kling_gupta(observed, observed) == 1.0
+        assert kling_gupta(observed, observed, modified=True) == 1.0
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("simulated", "alpha", "beta", "gamma", "kge", "kge_prime"),
+        [
+            # Additive bias changes the mean while preserving the standard deviation.
+            ([2, 3, 4], 1, 1.5, 2 / 3, 0.5, 1 - np.sqrt(13) / 6),
+            # Doubling deviations about the mean changes only the variability.
+            ([0, 2, 4], 2, 1, 2, 0, 0),
+            # Multiplying every observation by two preserves the coefficient of variation.
+            ([2, 4, 6], 2, 2, 1, 1 - np.sqrt(2), 0),
+        ],
+    )
+    def test_decomposition(self, simulated, alpha, beta, gamma, kge, kge_prime):
+        observed = np.array([1, 2, 3])
+        measured = station_metrics(np.array(simulated), observed)
+        assert (measured.r, measured.alpha, measured.beta, measured.gamma) == pytest.approx(
+            (1, alpha, beta, gamma)
+        )
+        assert kling_gupta(simulated, observed) == pytest.approx(kge)
+        assert kling_gupta(simulated, observed, modified=True) == pytest.approx(kge_prime)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("gap", GAPS)
+    def test_a_gap_is_dropped_before_either_form_is_computed(self, gap):
+        simulated = np.array([1.0, 2.0, 3.0, 99.0])
+        observed = np.array([1.0, 2.0, 3.0, gap])
+
+        assert kling_gupta(simulated, observed) == 1.0
+        assert kling_gupta(simulated, observed, modified=True) == 1.0
+
+    @pytest.mark.unit
+    def test_the_cases_where_nash_sutcliffe_is_undefined_are_undefined_here_too(self):
+        assert kling_gupta(np.array([1.0, 2.0]), np.array([1.0, np.nan])) is None
+        assert kling_gupta(np.array([np.nan, np.nan]), np.array([np.nan, np.nan])) is None
+        assert (
+            kling_gupta(np.array([0.1, 0.2, 0.3]), np.array([0.1, 0.1, 0.1]), modified=True) is None
+        )
+
+    @pytest.mark.unit
+    def test_a_zero_observed_mean_has_no_efficiency(self):
+        # Every valid observation is zero, so beta and the observed coefficient
+        # of variation have nothing to divide by. NSE is undefined here too.
+        simulated = np.array([1.0, 2.0, 3.0])
+        observed = np.array([0.0, 0.0, 0.0])
+
+        assert nash_sutcliffe(simulated, observed) is None
+        assert kling_gupta(simulated, observed) is None
+        assert kling_gupta(simulated, observed, modified=True) is None
+        assert station_metrics(simulated, observed).beta is None
+
+    @pytest.mark.unit
+    def test_a_constant_simulation_has_no_correlation_and_so_no_efficiency(self):
+        # NSE is 0: the simulation is the mean of the observations. KGE requires a defined correlation.
+        simulated = np.array([2.0, 2.0, 2.0])
+        observed = np.array([1.0, 2.0, 3.0])
+
+        assert nash_sutcliffe(simulated, observed) == 0.0
+        assert kling_gupta(simulated, observed) is None
+        assert kling_gupta(simulated, observed, modified=True) is None
+
+    @pytest.mark.unit
+    def test_a_zero_simulated_mean_leaves_gamma_undefined(self):
+        # alpha is 0 and beta is 0. gamma divides by the simulated mean.
+        simulated = np.array([0.0, 0.0, 0.0])
+        observed = np.array([1.0, 2.0, 3.0])
+        measured = station_metrics(simulated, observed)
+
+        assert measured.nse == pytest.approx(-6.0)
+        assert measured.alpha == 0.0
+        assert measured.beta == 0.0
+        assert measured.gamma is None
+        assert measured.kge is None
+        assert measured.kge_prime is None
+        assert kling_gupta(simulated, observed) is None
+        assert kling_gupta(simulated, observed, modified=True) is None
+
+    @pytest.mark.unit
+    def test_an_overflowing_ratio_is_undefined_rather_than_infinite(self):
+        # The observations differ, but their spread underflows to zero and the
+        # ratio of the means overflows. Neither form may come back as infinity.
+        simulated = np.array([1.0, 2.0, 3.0])
+        observed = np.array([1e-320, 2e-320, 3e-320])
+
+        assert not np.all(observed == observed[0])
+        assert kling_gupta(simulated, observed) is None
+        assert kling_gupta(simulated, observed, modified=True) is None
+        # The observed spread underflows to zero, which is the denominator NSE
+        # already treats as undefined when it can see that the series is constant.
+        assert nash_sutcliffe(simulated, observed) is None
+        measured = station_metrics(simulated, observed)
+        assert measured.nse is None
+        assert measured.r == pytest.approx(1.0)
+        assert measured.alpha is None
+        assert measured.beta is None
+        assert measured.gamma is None
+        assert measured.kge is None
+        assert measured.kge_prime is None
+
+    @pytest.mark.unit
+    def test_series_of_different_lengths_are_refused(self):
+        with pytest.raises(ValueError, match="same shape"):
+            kling_gupta(np.array([1.0, 2.0]), np.array([1.0, 2.0, 3.0]), modified=True)
+
+
+class TestSelectedEfficiency:
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("efficiency", "expected"),
+        [("nse", -5 / 3), ("kge", 1 - np.sqrt(2) / 2), ("kge-prime", 0.5)],
+    )
+    def test_only_defined_scores_enter_the_mean(self, efficiency, expected):
+        simulated = series([1, 2, 3], A=[1, 2, 3], B=[2, 4, 6], C=[2, 2, 2])
+        observed = series([1, 2, 3], A=[1, 2, 3], B=[1, 2, 3], C=[1, 2, 3])
+
+        score, metrics = evaluate_series(simulated, observed, efficiency=efficiency)
+        assert score == pytest.approx(expected)
+        assert metrics["C"].nse == 0.0
+        assert metrics["C"].kge is None
+        assert metrics["C"].kge_prime is None
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("efficiency", ["kge", "kge-prime"])
+    def test_selected_constant_simulation_has_no_score(self, efficiency):
+        simulated = series([1, 2, 3], A=[2, 2, 2], B=[4, 5, 6])
+        observed = series([1, 2, 3], A=[1, 2, 3], B=[4, 5, 6])
+
+        with pytest.raises(ValueError, match=f"{efficiency} efficiency among A"):
+            evaluate_series(simulated, observed, stations=("A",), efficiency=efficiency)

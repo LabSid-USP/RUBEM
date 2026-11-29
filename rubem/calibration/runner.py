@@ -67,7 +67,7 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -80,11 +80,18 @@ from ..configuration.model_configuration_file_v1 import (
     Aggregation,
     ModelConfigurationFileV1,
 )
-from . import InitMethod
+from . import Efficiency, InitMethod
 from ._checkpoint import PopulationCheckpoint, file_digest
 from ._provenance import PROVENANCE_LOCK, lock_provenance, write_provenance
 from ._worker import _INADMISSIBLE_ERROR, EvaluationContext, evaluate, simulate_best
-from .objective import INADMISSIBLE_OBJECTIVE, Series, align_series, read_series, valid_mask
+from .objective import (
+    INADMISSIBLE_OBJECTIVE,
+    Series,
+    StationMetrics,
+    align_series,
+    read_series,
+    valid_mask,
+)
 from .parameters import (
     CALIBRATION_PARAMETERS,
     FREE_PARAMETERS,
@@ -148,6 +155,11 @@ STATION_COLUMNS = (
     "r",
     "rmse",
     "nse",
+    "kge",
+    "kge_prime",
+    "alpha",
+    "beta",
+    "gamma",
 )
 """The columns of ``stations.csv``, one row per station the best candidate compared."""
 
@@ -253,11 +265,12 @@ class CalibrationSettings:
         the validation rejected.
     :type allow_blocking_problems: bool
 
+    :param efficiency: Station efficiency to maximize (nse, kge or kge-prime).
     :param resume: Restart from the last completed generation in the run directory.
     :param tol: Relative tolerance of the population energies.
     :param atol: Absolute tolerance of the population energies.
-    :param stall_generations: Window over which to measure NSE gain. Zero disables the test.
-    :param stall_min_delta_nse: Stop when the best NSE gains less than this over the window.
+    :param stall_generations: Window over which to measure efficiency gain. Zero disables the test.
+    :param stall_min_delta_nse: Stop when the best efficiency gains less than this over the window.
     """
 
     variable: str = "arn"
@@ -281,6 +294,7 @@ class CalibrationSettings:
     stall_generations: int = 0
     stall_min_delta_nse: float = 0.001
     resume: bool = False
+    efficiency: str = "nse"
 
     def __post_init__(self) -> None:
         if self.maxiter is None and not self.resume:
@@ -298,6 +312,8 @@ class CalibrationResult:
     :param best_nse: The mean Nash-Sutcliffe efficiency of the best candidate,
         ``None`` when no recorded evaluation reached one.
     :type best_nse: float | None
+
+    :param best_efficiency: Mean selected efficiency of the best candidate.
 
     :param best_objective: The objective value of the best candidate.
     :type best_objective: float
@@ -348,6 +364,7 @@ class CalibrationResult:
     calibrated_config: Path
     best_series: Path
     stations_csv: Path
+    best_efficiency: float | None = None
 
 
 def _prepare_worker() -> None:
@@ -393,9 +410,9 @@ class _FailedPopulation(CalibrationError):
     """Every evaluation dispatched for a population reported a model error."""
 
 
-def _best_nse(value: float) -> float | None:
+def _best_efficiency(value: float, efficiency: str) -> float | None:
     """Invert the calibration objective, excluding failure and infeasibility penalties."""
-    if not math.isfinite(value) or value == INADMISSIBLE_OBJECTIVE:
+    if not math.isfinite(value) or (efficiency == "nse" and value == INADMISSIBLE_OBJECTIVE):
         return None
     return 1.0 - math.sqrt(value / 10_000_000.0)
 
@@ -419,8 +436,9 @@ class _Progress:
     records: dict[Path, dict[str, Any]] = field(default_factory=dict)
     seen: set[Path] = field(default_factory=set)
     record_digests: dict[str, str] = field(default_factory=dict)
-    nse_history: deque[float] = field(default_factory=deque)
+    efficiency_history: deque[float] = field(default_factory=deque)
     late: set[str] = field(default_factory=set)
+    efficiency: str = "nse"
 
     def _collect_records(self) -> set[Path]:
         """Cache readable records and return the paths first seen in this batch."""
@@ -457,25 +475,26 @@ class _Progress:
             raise _FailedPopulation(
                 f"Every evaluation of the calibration failed; the first failure was: {first.rstrip('.')}."
             )
-        best = _best_nse(min(values, default=math.inf))
+        best = _best_efficiency(min(values, default=math.inf), self.efficiency)
         if self.stall_generations and not self.resumed_from and best is not None:
-            self.nse_history.append(best)
+            self.efficiency_history.append(best)
 
     def __call__(self, intermediate_result) -> bool:
         """SciPy passes its best objective under exactly this keyword after each generation."""
         self.generations = self.resumed_from + int(intermediate_result.nit)
         failed, first = self._batch_failures(self.batch_size)
         _checkpoint_evaluations(
-            self.evaluations_csv, sorted(self.records.values(), key=_record_order)
+            self.evaluations_csv, sorted(self.records.values(), key=_record_order), self.efficiency
         )
         value = float(intermediate_result.fun)
-        best = _best_nse(value)
+        best = _best_efficiency(value, self.efficiency)
         now = time.monotonic()
         progress.info(
-            "Generation %d: best objective %.6g, best NSE %s, %d evaluation(s) recorded, "
+            "Generation %d: best objective %.6g, best %s %s, %d evaluation(s) recorded, "
             "%d failed this generation, %.2f s elapsed.",
             self.generations,
             value,
+            self.efficiency.upper(),
             "n/a" if best is None else f"{best:.6f}",
             len(self.records),
             failed,
@@ -484,20 +503,21 @@ class _Progress:
         self.previous_line = now
         # A generation whose every evaluation failed is no evidence of a stall.
         if self.stall_generations and best is not None and first is None:
-            if len(self.nse_history) == self.stall_generations:
-                previous = self.nse_history.popleft()
+            if len(self.efficiency_history) == self.stall_generations:
+                previous = self.efficiency_history.popleft()
                 gain = best - previous
-                # Forming and inverting each objective rounds the distance from NSE 1.
+                # Forming and inverting each objective rounds the distance from a perfect score.
                 # Allow for both round trips at equality, but keep small gains distinct
                 # when the requested threshold itself approaches machine precision.
                 precision = 8 * math.ulp(max(1.0, 1.0 - previous, 1.0 - best))
                 threshold = self.stall_min_delta_nse
                 at_threshold = threshold - gain <= precision and math.isclose(gain, threshold)
                 self.stalled = gain < threshold and not at_threshold
-            self.nse_history.append(best)
+            self.efficiency_history.append(best)
             if self.stalled:
                 progress.info(
-                    "Stopping after the best NSE gained less than %g over %d generation(s).",
+                    "Stopping after the best %s gained less than %g over %d generation(s).",
+                    self.efficiency.upper(),
                     self.stall_min_delta_nse,
                     self.stall_generations,
                 )
@@ -513,7 +533,7 @@ class _Progress:
                 "generation": self.generations,
                 "members": intermediate_result.population.tolist(),
                 "energies": [float(value) if math.isfinite(value) else None for value in energies],
-                "nse_history": list(self.nse_history),
+                f"{self.efficiency}_history": list(self.efficiency_history),
                 "discarded_probes": sorted(
                     {*self.checkpoint_header.get("discarded_probes", ()), *self.late}
                 ),
@@ -600,6 +620,10 @@ def _calibrate(
 
     from ..api import Model
 
+    if settings.efficiency not in Efficiency:
+        raise CalibrationError(
+            f"Unknown efficiency {settings.efficiency!r}. Choose nse, kge or kge-prime."
+        )
     if settings.variable not in VARIABLE_IDS:
         raise CalibrationError(
             f"'{settings.variable}' is not an output variable of the model; "
@@ -828,10 +852,12 @@ def _calibrate(
             raise CalibrationError(occupied) from error
     remaining = target - resumed_from
     if checkpoint is None:
-        _write_evaluations_csv(evaluations_csv, [])
+        _write_evaluations_csv(evaluations_csv, [], settings.efficiency)
     else:
         _checkpoint_evaluations(
-            evaluations_csv, sorted(previous_records.values(), key=_record_order)
+            evaluations_csv,
+            sorted(previous_records.values(), key=_record_order),
+            settings.efficiency,
         )
     if drawn:
         progress.info("Seed: %d (drawn, none was given)", seed)
@@ -848,6 +874,7 @@ def _calibrate(
         validate_input=False,
         space=space,
         stations=settings.stations,
+        efficiency=settings.efficiency,
         attempt=attempt,
     )
 
@@ -888,7 +915,8 @@ def _calibrate(
         seen=previous,
         records=previous_records,
         record_digests=digests,
-        nse_history=deque(checkpoint.nse_history if checkpoint else ()),
+        efficiency=settings.efficiency,
+        efficiency_history=deque(checkpoint.efficiency_history if checkpoint else ()),
     )
     executor = _pool(workers)
 
@@ -942,6 +970,7 @@ def _calibrate(
         summary = {
             "best_parameters": parameters,
             "best_nse": best["nse"],
+            "best_efficiency": best[settings.efficiency],
             "best_objective": objective,
             "termination": termination,
             "nfev": nfev,
@@ -991,7 +1020,9 @@ def _calibrate(
             records = callback.final_records()
             discarded_probes.update(callback.late)
             if records:
-                table_complete = _checkpoint_evaluations(evaluations_csv, records) is None
+                table_complete = (
+                    _checkpoint_evaluations(evaluations_csv, records, settings.efficiency) is None
+                )
                 location = evaluations_csv if table_complete else evaluations_dir
                 saved = f" The evaluations made so far are in {location}."
                 best = _best_record([r for r in records if r.get("id") not in discarded_probes])
@@ -1027,7 +1058,7 @@ def _calibrate(
     before_polish = {path.stem for path in callback.seen}
     records = callback.final_records()
     discarded_probes.update(callback.late)
-    table_error = _checkpoint_evaluations(evaluations_csv, records)
+    table_error = _checkpoint_evaluations(evaluations_csv, records, settings.efficiency)
     _report_failures(records)
     infeasible = getattr(optimum, "maxcv", 0) > 0
     winner = None if infeasible else (space.to_parameters(optimum.x), float(optimum.fun))
@@ -1120,15 +1151,17 @@ def _calibrate(
 
     progress.info(
         "Calibration finished after %d evaluation(s) in %d generation(s): best objective "
-        "%.6g, best NSE %s.",
+        "%.6g, best %s %s.",
         evaluations,
         generations,
         best_objective,
-        "n/a" if best["nse"] is None else f"{float(best['nse']):.6f}",
+        settings.efficiency.upper(),
+        "n/a" if best[settings.efficiency] is None else f"{best[settings.efficiency]:.6f}",
     )
     return CalibrationResult(
         best_parameters=best_parameters,
         best_nse=best["nse"],
+        best_efficiency=best[settings.efficiency],
         best_objective=best_objective,
         evaluations=evaluations,
         generations=generations,
@@ -1600,6 +1633,9 @@ def _write_stations_csv(
         writer.writerow(STATION_COLUMNS)
         for station in sorted(station_metrics):
             measured = station_metrics[station] or {}
+            # A winning record from an NSE-only checkpoint stores the source statistics.
+            if "kge" not in measured and "mean_observed" in measured:
+                measured = asdict(StationMetrics(**measured).with_kge())
             writer.writerow(
                 [
                     station,
@@ -1760,10 +1796,12 @@ def _open_file_hint(error: OSError) -> str:
     return ""
 
 
-def _checkpoint_evaluations(path: Path, records: list[dict[str, Any]]) -> OSError | None:
+def _checkpoint_evaluations(
+    path: Path, records: list[dict[str, Any]], efficiency: str
+) -> OSError | None:
     """Report a checkpoint error without interrupting the search or its recovery."""
     try:
-        _write_evaluations_csv(path, records)
+        _write_evaluations_csv(path, records, efficiency)
     except OSError as error:
         logger.warning(
             "Could not checkpoint %s: %s.%s Worker records are in evaluations/.",
@@ -1775,11 +1813,13 @@ def _checkpoint_evaluations(path: Path, records: list[dict[str, Any]]) -> OSErro
     return None
 
 
-def _write_evaluations_csv(path: Path, records: list[dict[str, Any]]) -> None:
+def _write_evaluations_csv(
+    path: Path, records: list[dict[str, Any]], efficiency: str = "nse"
+) -> None:
     """Write one row per evaluation, in the columns of :data:`EVALUATION_COLUMNS`."""
     with _staged_output(path) as staged, staged.open("w", encoding="utf-8", newline="") as table:
         writer = csv.writer(table)
-        writer.writerow(EVALUATION_COLUMNS)
+        writer.writerow(efficiency if column == "nse" else column for column in EVALUATION_COLUMNS)
         for record in records:
             parameters = record.get("parameters") or {}
             writer.writerow(
@@ -1788,7 +1828,7 @@ def _write_evaluations_csv(path: Path, records: list[dict[str, Any]]) -> None:
                     record.get("pid", ""),
                     record.get("started_at", ""),
                     *(_cell(parameters.get(name)) for name in CALIBRATION_PARAMETERS),
-                    _cell(record.get("nse")),
+                    _cell(record.get(efficiency)),
                     _cell(record.get("objective")),
                     _cell(record.get("elapsed_seconds")),
                     record.get("error") or "",
@@ -1846,18 +1886,25 @@ def _record_number(value: Any) -> bool:
     return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
 
 
-def _valid_resume_record(record: dict[str, Any], identifier: str) -> bool:
+def _valid_resume_record(record: dict[str, Any], identifier: str, efficiency: str) -> bool:
     """Validate the fields consumed by the cumulative table and winner artifacts."""
-    if record.get("id") != identifier or not _record_number(record.get("objective")):
+    failed_kge = efficiency != "nse" and record.get("error") and record.get("objective", 0) is None
+    if record.get("id") != identifier or not (
+        failed_kge or _record_number(record.get("objective"))
+    ):
         return False
     parameters = record.get("parameters")
     if not isinstance(parameters, dict) or not all(map(_record_number, parameters.values())):
         return False
     if not record.get("error") and parameters.keys() != set(CALIBRATION_PARAMETERS):
         return False
-    if "nse" not in record or any(
-        value is not None and not _record_number(value)
-        for value in (record["nse"], record.get("elapsed_seconds"))
+    if (
+        efficiency not in record
+        or "nse" not in record
+        or any(
+            value is not None and not _record_number(value)
+            for value in (record["nse"], record[efficiency], record.get("elapsed_seconds"))
+        )
     ):
         return False
     metrics = record.get("station_metrics", {})
@@ -1884,7 +1931,7 @@ def _verified_records(
             and checkpoint.record_digests[path.stem] != digests[path.stem]
         ):
             raise CalibrationError("Cannot resume: altered evaluation record.")
-        if not _valid_resume_record(record, path.stem):
+        if not _valid_resume_record(record, path.stem, checkpoint.settings["efficiency"]):
             raise CalibrationError("Cannot resume: incomplete evaluation record.")
         records[path] = record
     return records
@@ -1946,6 +1993,7 @@ def _settings_document(
     init = settings.init if isinstance(settings.init, str) else np.asarray(settings.init).tolist()
     return {
         "variable": settings.variable,
+        "efficiency": settings.efficiency,
         "spinup_steps": settings.spinup_steps,
         "maxiter": settings.maxiter,
         "tol": settings.tol,

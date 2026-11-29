@@ -23,7 +23,7 @@ class PopulationCheckpoint:
     members: np.ndarray
     settings: dict[str, Any]
     inputs: dict[str, Any]
-    nse_history: list[float]
+    efficiency_history: list[float]
     record_digests: dict[str, str]
     discarded_probes: list[str]
 
@@ -57,7 +57,9 @@ class PopulationCheckpoint:
                 energy is not None and not math.isfinite(energy) for energy in energies
             ):
                 raise ValueError("invalid population energies")
-            history = document["nse_history"]
+            # Checkpoints predating selectable efficiencies always optimized NSE.
+            settings.setdefault("efficiency", "nse")
+            history = document[f"{settings['efficiency']}_history"]
             if len(history) > settings["stall_generations"] or not all(map(math.isfinite, history)):
                 raise ValueError("invalid stall history")
             digests = document["record_digests"]

@@ -24,7 +24,7 @@ from pydantic import ValidationError
 
 from . import __release__
 from ._deps import require_calibration_deps, require_runtime_deps
-from .calibration import InitMethod
+from .calibration import Efficiency, InitMethod
 from .configuration._problems import ConfigurationError
 from .configuration.app_settings import AppSettings
 from .preprocessing.cli import app as preprocess_app
@@ -342,9 +342,15 @@ def calibrate(
     variable: Annotated[
         str, typer.Option("--variable", help="Output variable compared with the observed series.")
     ] = "arn",
+    efficiency: Annotated[
+        Efficiency,
+        typer.Option("--efficiency", help="Efficiency maximized across the selected stations."),
+    ] = Efficiency.nse,
     spinup_steps: Annotated[
         int,
-        typer.Option("--spinup-steps", min=0, help="Leading time steps excluded from the NSE."),
+        typer.Option(
+            "--spinup-steps", min=0, help="Leading time steps excluded from the efficiency."
+        ),
     ] = 0,
     maxiter: Annotated[
         int | None,
@@ -365,13 +371,15 @@ def calibrate(
         typer.Option(
             "--stall-generations",
             min=0,
-            help="Generations over which to check NSE gain (0 disables).",
+            help="Generations over which to check efficiency gain (0 disables).",
         ),
     ] = 0,
     stall_min_delta_nse: Annotated[
         float,
         typer.Option(
-            "--stall-min-delta-nse", min=0, help="Minimum best NSE gain over the stall window."
+            "--stall-min-delta-nse",
+            min=0,
+            help="Minimum best efficiency gain over the stall window.",
         ),
     ] = 0.001,
     popsize: Annotated[
@@ -441,6 +449,7 @@ def calibrate(
     from .calibration.runner import calibrate as run_calibration
 
     settings_arguments: dict = {
+        "efficiency": efficiency.value,
         "variable": variable,
         "spinup_steps": spinup_steps,
         "maxiter": maxiter,
@@ -497,9 +506,10 @@ def calibrate(
         logger.exception(e)
         raise typer.Exit(code=1) from e
 
-    best_nse = "n/a" if result.best_nse is None else f"{result.best_nse:.6f}"
+    score = result.best_efficiency
+    best_score = "n/a" if score is None else f"{score:.6f}"
     print("Calibration finished successfully!", flush=True)
-    print(f"Best NSE: {best_nse}", flush=True)
+    print(f"Best {efficiency.upper()}: {best_score}", flush=True)
     print(f"Best objective: {result.best_objective:.6g}", flush=True)
     print(f"Evaluations: {result.evaluations}", flush=True)
     print(f"Generations: {result.generations}", flush=True)

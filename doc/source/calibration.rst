@@ -48,8 +48,7 @@ The objective function
 The efficiency
 ``````````````
 
-The agreement between a simulated and an observed series at one station is the
-Nash-Sutcliffe efficiency [MCCUEN2006]_:
+By default, calibration maximizes the Nash-Sutcliffe efficiency [MCCUEN2006]_.
 
 .. math::
    :label: calibration-nse
@@ -67,6 +66,30 @@ Both sums run over the same pairs, and the mean is the mean of the observed
 values of those pairs: a step dropped because the simulation has no value for
 it is dropped from the mean as well, so numerator and denominator always
 describe the same sample.
+
+Use ``--efficiency kge`` for the Kling-Gupta efficiency [GUPTA2009]_ or ``--efficiency kge-prime`` for its modified form [KLING2012]_. The default is ``nse``.
+
+.. math::
+   :label: calibration-kge
+   :nowrap:
+
+    \[KGE = 1 - \sqrt{\left(r - 1\right)^2 + \left(\alpha - 1\right)^2 + \left(\beta - 1\right)^2}\]
+
+where:
+
+- :math:`r` – Pearson correlation coefficient of the two series over the pairs that count;
+- :math:`\alpha = \sigma_{sim} / \sigma_{obs}` – ratio of the standard deviations, the variability component;
+- :math:`\beta = \mu_{sim} / \mu_{obs}` – ratio of the means, the bias component.
+
+``kge-prime`` scores the same three terms with :math:`\gamma`, the ratio of the coefficients of variation, in the place of :math:`\alpha`:
+
+.. math::
+   :label: calibration-kge-prime
+   :nowrap:
+
+    \[KGE' = 1 - \sqrt{\left(r - 1\right)^2 + \left(\gamma - 1\right)^2 + \left(\beta - 1\right)^2}\]
+
+with :math:`\gamma = \left(\sigma_{sim} / \mu_{sim}\right) / \left(\sigma_{obs} / \mu_{obs}\right)`, each variability taken against the mean of its own series.
 
 Which values count
 ``````````````````
@@ -100,11 +123,7 @@ Stations and the average
 The two series are aligned on the station ids they share and on the time steps
 they share; a station or a step present on one side only is ignored.
 
-A station has no efficiency when fewer than two of its pairs count, or when all
-of its valid observations are equal: a constant record has no variability
-for the efficiency to explain and would divide by zero. Such a station is
-reported as having no efficiency and is left out of the average, instead of
-dragging it.
+All three scores require at least two valid pairs and varying observations. The KGE forms also require a varying simulation for the correlation and a nonzero observed mean for the bias ratio. Modified KGE requires a nonzero simulated mean for the coefficient of variation.
 
 The efficiency of a candidate is the mean over the **selected** stations that
 do have one. Without ``--stations`` every shared station is selected.
@@ -130,11 +149,7 @@ the configuration does not sample is reported once and ignored). With the
 :file:`zones_mapping.csv`, so that check, and the check of the selected
 stations, are made against the observed series alone.
 
-When every shared station has missing or constant observations, the model can
-run but the NSE calculation fails. Each worker records its error and the
-objective ``1e30``. If this happens throughout the initial population, the
-calibration stops there. Check the observations against a short simulation
-as described in `Running on a cluster or a large machine`_.
+When the chosen efficiency is undefined at every selected station, the worker records the error. If this happens throughout the initial population, calibration stops. Check the observations against a short simulation as described in `Running on a cluster or a large machine`_.
 
 The spin-up window
 ``````````````````
@@ -148,27 +163,20 @@ effect is scored, not to shorten the run.
 From the efficiency to the objective
 ````````````````````````````````````
 
-The differential evolution minimizes, so the efficiency is turned into a cost:
+Differential evolution minimizes the following cost, where :math:`E` is the mean selected efficiency.
 
 .. math::
    :label: calibration-objective
    :nowrap:
 
-    \[FO = 1000 \cdot \left(100 \cdot \left(1 - NSE\right)\right)^2\]
+    \[FO = 1000 \cdot \left(100 \cdot \left(1 - E\right)\right)^2\]
 
 A perfect simulation, :math:`NSE = 1`, gives :math:`FO = 0`; a simulation no
 better than the mean of the observations, :math:`NSE = 0`, gives
 :math:`FO = 10^7`; and the cost grows quadratically as the efficiency falls
 further.
 
-A candidate that is never run — one the admissibility check rejects — and a
-candidate whose run or evaluation fails are both recorded with the objective
-``1e30``. The worst value a real run can produce is far below it (an efficiency
-of :math:`-100`, already an absurd simulation, gives about
-:math:`1.0 \times 10^{11}`), so a rejected or failed candidate always ranks
-behind every candidate that was actually evaluated. The value is finite on
-purpose: it sorts, it is written to JSON, and it appears in the table of
-evaluations like any other objective.
+NSE retains its historical penalty of ``1e30`` for an inadmissible candidate or a failed evaluation. A valid KGE cost can exceed this value when observations vary very little. For KGE and modified KGE, the optimizer receives positive infinity for a failure. The evaluation record stores a ``null`` objective and the CSV leaves the cell empty. The error field gives the reason.
 
 Free parameters and their bounds
 --------------------------------
@@ -392,12 +400,7 @@ Stopping before the budget
    See the `SciPy differential evolution reference <https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.differential_evolution.html>`__.
 
 ``--stall-generations K`` (default ``0``) and ``--stall-min-delta-nse D`` (default ``0.001``)
-   Stop when the best NSE has gained less than :math:`D` since :math:`K`
-   generations ago. The initial population supplies the first baseline.
-   For example, ``--stall-generations 5 --stall-min-delta-nse 0.01`` stops
-   after generation five if the best NSE improved from 0.75 to 0.755.
-   A gain of 0.01 meets the threshold. A zero window disables this check
-   and leaves the threshold at its default in the resolved settings.
+   Stop when the best efficiency — the one ``--efficiency`` selected — has gained less than :math:`D` since :math:`K` generations ago. The initial population supplies the first baseline. For example, ``--stall-generations 5 --stall-min-delta-nse 0.01`` stops after generation five if the best efficiency improved from 0.75 to 0.755. A gain of 0.01 meets the threshold. A zero window disables this check and leaves the threshold at its default in the resolved settings.
 
 Model failures
    RUBEM stops and reports the first error when every evaluation dispatched for
@@ -665,15 +668,9 @@ with; :file:`evaluations.csv` is comma-separated.
    read against afterwards, and it costs nothing to look at first.
 
 :file:`evaluations.csv`
-   One row per evaluation, with the columns ``id``, ``pid``, ``started_at``,
-   ``alpha``, ``beta``, ``w_1``, ``w_2``, ``w_3``, ``rcd``, ``f``,
-   ``alpha_gw``, ``x``, ``nse``, ``objective``, ``elapsed_seconds`` and
-   ``error``. ``id`` identifies the evaluation, ``pid`` the process that made
-   it and ``started_at`` the wall-clock moment it began, in UTC; ``nse`` is
-   empty for a candidate that produced no efficiency; ``error`` is empty for a
-   successful evaluation, ``inadmissible`` for a candidate rejected without a
-   run, and the type and message of the exception for a run that failed. The
-   rows are ordered by the candidate they evaluated, not by the moment they
+   One row per evaluation, with the columns ``id``, ``pid``, ``started_at``, ``alpha``, ``beta``, ``w_1``, ``w_2``, ``w_3``, ``rcd``, ``f``, ``alpha_gw``, ``x``, the chosen efficiency, ``objective``, ``elapsed_seconds`` and ``error``: the efficiency column is named after the one ``--efficiency`` selected — ``nse`` by default, ``kge`` or ``kge-prime`` — and carries its mean over the selected stations that have one.
+   ``id`` identifies the evaluation, ``pid`` the process that made it and ``started_at`` the wall-clock moment it began, in UTC; the efficiency column is empty for a candidate that produced no efficiency; ``error`` is empty for a successful evaluation, ``inadmissible`` for a candidate rejected without a run, and the type and message of the exception for a run that failed.
+   The rows are ordered by the candidate they evaluated, not by the moment they
    were written, so that the table does not depend on how the parallel workers
    happened to finish — and ``started_at`` is what puts them back in the order
    they were made in, which is the order a convergence curve is drawn in.
@@ -684,20 +681,14 @@ with; :file:`evaluations.csv` is comma-separated.
    and retries the record at the next generation.
    Each row of ``members`` contains the values of ``free_parameters`` in order.
    The corresponding entry in ``energies`` is the objective, or ``null`` for
-   an infeasible member. The checkpoint also stores the cumulative generation
+   an infeasible member or a failed KGE evaluation. The checkpoint also stores the cumulative generation
    number, resolved settings (including bounds and fixed values), stall
    history, fingerprints of the inputs and original provenance, and a digest
    for each evaluation record so resume can detect missing or altered history.
 
 :file:`stations.csv`
-   The goodness of fit of the best candidate, one row per station the two
-   series share, with the columns ``station``, ``in_selection``, ``pairs``,
-   ``mean_observed``, ``std_observed``, ``mean_simulated``, ``std_simulated``,
-   ``r`` (Pearson correlation), ``rmse`` and ``nse``. The statistics are the
-   ones the evaluation of that candidate recorded, not a recomputation, so the
-   table and the record always agree. A station outside the selection is
-   measured like any other and marked as such: this is where the validation
-   gauges are read.
+   The goodness of fit of the best candidate, one row per station the two series share, with the columns ``station``, ``in_selection``, ``pairs``, ``mean_observed``, ``std_observed``, ``mean_simulated``, ``std_simulated``, ``r`` (Pearson correlation), ``rmse``, ``nse``, ``kge``, ``kge_prime``, ``alpha``, ``beta`` and ``gamma``.
+   A station outside the selection is marked as a validation gauge. Both KGE scores and their components appear for every objective. An empty cell indicates an undefined value.
 
 :file:`best_<variable>.csv`
    The series behind the reported efficiency: the column ``step``, then
@@ -712,16 +703,7 @@ with; :file:`evaluations.csv` is comma-separated.
    station metrics and calibrated configuration are already available.
 
 :file:`result.json`
-   The summary: ``best_parameters`` (the nine parameters, the derived ``w_3``
-   included), ``best_nse``, ``best_objective``, ``termination``, ``success``,
-   ``message``, ``nfev``, ``nit``, ``population_size``, ``resumed_from``
-   (present only on a resumed search: the checkpoint generation used for this attempt), an ``artifacts``
-   object naming every file that was written, :file:`provenance.json`
-   included, and a ``settings`` object with ``variable``,
-   ``spinup_steps``, ``maxiter``, ``popsize``, ``tol``, ``atol``,
-   ``stall_generations``, ``stall_min_delta_nse``, ``seed``, ``workers``,
-   ``temp_dir``, ``init``, ``strategy``, ``mutation``, ``recombination``,
-   ``polish``, ``bounds``, ``fixed`` and ``stations``. The workers, the
+   The summary: ``best_parameters`` (the nine parameters, the derived ``w_3`` included), ``best_nse``, ``best_efficiency`` — the mean of the efficiency ``--efficiency`` selected over the selected stations that have one, the same number as ``best_nse`` for the default — ``best_objective``, ``termination``, ``success``, ``message``, ``nfev``, ``nit``, ``population_size``, ``resumed_from`` (present only on a resumed search: the checkpoint generation used for this attempt), an ``artifacts`` object naming every file that was written, :file:`provenance.json` included, and a ``settings`` object with ``variable``, ``efficiency``, ``spinup_steps``, ``maxiter``, ``popsize``, ``tol``, ``atol``, ``stall_generations``, ``stall_min_delta_nse``, ``seed``, ``workers``, ``temp_dir``, ``init``, ``strategy``, ``mutation``, ``recombination``, ``polish``, ``bounds``, ``fixed`` and ``stations``. The workers, the
    temporary directory and the bounds are the values the run resolved and used
    — the bounds one entry per searched parameter, the settings ranges already
    narrowed — and not the defaults left unset on the command line, so the
@@ -729,14 +711,13 @@ with; :file:`evaluations.csv` is comma-separated.
 
    Read ``termination`` for the stopping reason. A normal return records
    ``converged`` for SciPy's tolerance test, ``maxiter`` for the generation
-   limit, or ``stalled`` for the NSE window. An infeasible solution or another
-   unsuccessful return before the limit records ``error``. If SciPy returns
-   an infeasible solution, the saved candidate comes from the best usable
-   evaluation record. For a stall, ``settings`` gives
-   the window and threshold that fired. The fields ``success`` and ``message``
-   describe the latest SciPy invocation, including its false success flag and
-   generic callback message for a stall. The counts ``nfev`` and ``nit``
-   cover the whole search.
+   limit, or ``stalled`` for the efficiency window. An infeasible solution or
+   another unsuccessful return before the limit records ``error``. If SciPy
+   returns an infeasible solution, the saved candidate comes from the best usable
+   evaluation record. For a stall, ``settings`` gives the window and threshold
+   that fired. The fields ``success`` and ``message`` describe the latest SciPy
+   invocation, including its false success flag and generic callback message for
+   a stall. The counts ``nfev`` and ``nit`` cover the whole search.
 
    An exception sets ``termination`` to ``interrupted`` for Ctrl+C,
    ``worker_died`` for a broken worker pool, or ``error`` for another failure.
@@ -751,12 +732,7 @@ with; :file:`evaluations.csv` is comma-separated.
    even when the input file wrote them relative to its own directory; moving
    the file to another machine therefore means fixing the paths.
 
-Next to them, the :file:`evaluations/` directory holds one JSON record per
-evaluation, written by the worker that made it. A record carries what the CSV
-row carries and, in addition, ``station_metrics``, the statistics of
-:file:`stations.csv` for every station of that evaluation, and ``station_nse``,
-the efficiencies alone — which is where to look when the mean hides one station
-behaving differently from the others, for a candidate that is not the best one.
+Workers write one JSON record per evaluation in :file:`evaluations/`. Each record includes the history row, the mean NSE (``nse``), all per-station statistics (``station_metrics``), and the per-station NSE values (``station_nse``).
 
 .. warning::
 
@@ -832,6 +808,8 @@ value. For example, resuming generation 12 with a total target of 50 allows
 38 more generations. The target must exceed the saved generation. If the saved budget is
 exhausted, increase ``--maxiter`` to continue.
 
+Resume a KGE search with the same ``--efficiency`` value. Checkpoints written before this option existed resume with the default, ``nse``.
+
 SciPy re-evaluates the feasible checkpoint members before evolving the
 population. Budget for that extra population of model runs. The random
 generator restarts from the seed and the saved generation, so subsequent
@@ -899,13 +877,7 @@ logger. A run that draws its own seed starts with the seed announcement:
    Generation 2: best objective 421033, best NSE 0.794809, 384 evaluation(s) recorded, 0 failed this generation, 232.00 s elapsed.
    Calibration finished after 2048 evaluation(s) in 16 generation(s): best objective 160757, best NSE 0.873210.
 
-The coverage lines say how much of the compared window the observations offer,
-per station, and which stations the objective leaves out. The budget line is
-the arithmetic of `The evaluation budget`_. Each generation line gives SciPy's
-best objective and the corresponding NSE, the total number of evaluation records,
-the number of evaluations that failed in **this** generation, and elapsed seconds
-since the previous line. The first interval includes the initial population.
-An unavailable best NSE is printed as ``n/a``.
+The coverage lines say how much of the compared window the observations offer, per station, and which stations the objective leaves out. The budget line is the arithmetic of `The evaluation budget`_. Each generation line gives SciPy's best objective and the corresponding efficiency, named as chosen — ``best NSE`` by default, ``best KGE`` for ``--efficiency kge`` and ``best KGE-PRIME`` for ``--efficiency kge-prime`` — the total number of evaluation records, the number of evaluations that failed in **this** generation, and elapsed seconds since the previous line. The first interval includes the initial population. An unavailable best efficiency is printed as ``n/a``.
 
 Everything else — the fixed parameters, the narrowed ranges, the stations of
 the objective, the warnings about a starting point moved onto a bound, and the
@@ -960,11 +932,7 @@ The reported best was really run
    :file:`stations.csv` repeats the statistics of that very evaluation.
 
 The efficiency of the winner, station by station
-   :file:`stations.csv` has it, one row per station, with ``in_selection``
-   separating the gauges that drove the search from the ones that only watched.
-   The same numbers are in the JSON record of that evaluation, under
-   ``station_metrics`` and ``station_nse``, and :file:`best_<variable>.csv`
-   holds the two series the numbers come from, ready to plot.
+   :file:`stations.csv` has it, one row per station, with ``in_selection`` separating the gauges that drove the search from the ones that only watched — and with both KGE forms and their components beside the NSE, so the same candidate is read in either efficiency without a run. The same numbers are in the JSON record of that evaluation, under ``station_metrics`` and ``station_nse``, and :file:`best_<variable>.csv` holds the two series the numbers come from, ready to plot.
 
 Running on a cluster or a large machine
 ---------------------------------------
@@ -1031,3 +999,7 @@ Keep the run directory
    of the model and its dependencies, the platform and the command line
    that produced them. They are small, and they are what makes a published
    calibration reproducible.
+
+.. [GUPTA2009] Gupta, H.V.; Kling, H.; Yilmaz, K.K.; Martinez, G.F. (2009). "Decomposition of the mean squared error and NSE performance criteria: Implications for improving hydrological modelling". Journal of Hydrology, v. 377, n. 1-2, p. 80-91. https://doi.org/10.1016/j.jhydrol.2009.08.003.
+
+.. [KLING2012] Kling, H.; Fuchs, M.; Paulin, M. (2012). "Runoff conditions in the upper Danube basin under an ensemble of climate change scenarios". Journal of Hydrology, v. 424-425, p. 264-277. https://doi.org/10.1016/j.jhydrol.2012.01.011.

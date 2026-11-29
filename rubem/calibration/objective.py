@@ -1,9 +1,10 @@
-"""The calibration objective: Nash-Sutcliffe efficiency over the sample stations.
+"""The calibration objective: an efficiency over the sample stations.
 
 The module reads the observed and the simulated time series, masks the values
 that stand for a missing observation, computes the goodness of fit of each
-station and turns the mean Nash-Sutcliffe efficiency (NSE) into the objective
-the optimizer minimizes.
+station and turns the mean of the selected efficiency into the objective the
+optimizer minimizes. The selected efficiency is the Nash-Sutcliffe efficiency
+unless the caller asks for the Kling-Gupta efficiency or its modified form.
 
 Nothing here imports SciPy: the efficiency, the remaining statistics and the
 objective are evaluated with NumPy alone.
@@ -11,13 +12,15 @@ objective are evaluated with NumPy alone.
 
 import csv
 import logging
+import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 
 from .._paths import PathInput, as_path
+from . import Efficiency
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +81,21 @@ def valid_mask(values: np.ndarray) -> np.ndarray:
     return mask
 
 
+def _as_pair(simulated: np.ndarray, observed: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return the two series as ``float64`` arrays of one shape.
+
+    :raises ValueError: If the two series do not have the same length.
+    """
+    simulated = np.asarray(simulated, dtype=np.float64)
+    observed = np.asarray(observed, dtype=np.float64)
+    if simulated.shape != observed.shape:
+        raise ValueError(
+            "The simulated and the observed series must have the same shape, got "
+            f"{simulated.shape} and {observed.shape}."
+        )
+    return simulated, observed
+
+
 def nash_sutcliffe(simulated: np.ndarray, observed: np.ndarray) -> float | None:
     """Return the Nash-Sutcliffe efficiency of one station, or ``None``.
 
@@ -104,14 +122,7 @@ def nash_sutcliffe(simulated: np.ndarray, observed: np.ndarray) -> float | None:
 
     :raises ValueError: If the two series do not have the same length.
     """
-    simulated = np.asarray(simulated, dtype=np.float64)
-    observed = np.asarray(observed, dtype=np.float64)
-    if simulated.shape != observed.shape:
-        raise ValueError(
-            "The simulated and the observed series must have the same shape, got "
-            f"{simulated.shape} and {observed.shape}."
-        )
-
+    simulated, observed = _as_pair(simulated, observed)
     mask = valid_mask(simulated) & valid_mask(observed)
     if int(np.count_nonzero(mask)) < 2:
         return None
@@ -127,7 +138,14 @@ def nash_sutcliffe(simulated: np.ndarray, observed: np.ndarray) -> float | None:
 
     residuals = float(np.sum((simulated_valid - observed_valid) ** 2))
     variability = float(np.sum((observed_valid - np.mean(observed_valid)) ** 2))
-    return 1.0 - residuals / variability
+    # Equal observations are already refused above. A denominator that
+    # underflows to zero is the same undefined efficiency, not an infinity.
+    if variability == 0.0 or not np.isfinite(variability) or not np.isfinite(residuals):
+        return None
+    efficiency = 1.0 - residuals / variability
+    if not np.isfinite(efficiency):
+        return None
+    return efficiency
 
 
 @dataclass(frozen=True)
@@ -135,9 +153,11 @@ class StationMetrics:
     """The goodness of fit of one station over the pairs both series have.
 
     Every field but :attr:`pairs` is ``None`` where the statistic is not
-    defined: a mean and a root mean squared error need one pair, a standard
-    deviation with ``ddof=1`` and an efficiency need two, and a correlation and
-    an efficiency need the series they divide by to vary.
+    defined: a mean, a root mean squared error and :attr:`beta` need one pair,
+    a standard deviation with ``ddof=1`` and an efficiency need two, and a
+    correlation and an efficiency need the series they divide by to vary. A
+    ratio is also ``None`` when its denominator is zero or its quotient is not
+    finite.
 
     :param pairs: Number of time steps at which both series carry a value the
         mask of :func:`valid_mask` accepts.
@@ -166,6 +186,29 @@ class StationMetrics:
 
     :param nse: Nash-Sutcliffe efficiency, as :func:`nash_sutcliffe` defines it.
     :type nse: float | None
+
+    :param kge: Kling-Gupta efficiency, as :func:`kling_gupta` defines it with
+        ``modified=False``.
+    :type kge: float | None
+
+    :param kge_prime: Modified Kling-Gupta efficiency, as :func:`kling_gupta`
+        defines it with ``modified=True``.
+    :type kge_prime: float | None
+
+    :param alpha: Ratio of the sample standard deviations, ``std_simulated /
+        std_observed``. ``None`` when the observations do not vary or the ratio
+        is not finite.
+    :type alpha: float | None
+
+    :param beta: Ratio of the means, ``mean_simulated / mean_observed``.
+        ``None`` when the observed mean is zero or the ratio is not finite.
+    :type beta: float | None
+
+    :param gamma: Ratio of the coefficients of variation,
+        ``(std_simulated / mean_simulated) / (std_observed / mean_observed)``.
+        ``None`` when a mean is zero, the observations do not vary, or the
+        ratio is not finite.
+    :type gamma: float | None
     """
 
     pairs: int
@@ -176,14 +219,49 @@ class StationMetrics:
     r: float | None
     rmse: float | None
     nse: float | None
+    kge: float | None = None
+    kge_prime: float | None = None
+    alpha: float | None = None
+    beta: float | None = None
+    gamma: float | None = None
+
+    def with_kge(self) -> "StationMetrics":
+        """Derive both KGE scores from the same paired statistics, including saved records."""
+        beta = _ratio(self.mean_simulated, self.mean_observed)
+        # A constant observation can have a tiny rounded SD. Its NSE is undefined.
+        alpha = _ratio(self.std_simulated, self.std_observed) if self.nse is not None else None
+        gamma = _ratio(alpha, beta)
+        return replace(
+            self,
+            alpha=alpha,
+            beta=beta,
+            gamma=gamma,
+            kge=_kge_score(self.r, alpha, beta),
+            kge_prime=_kge_score(self.r, gamma, beta),
+        )
+
+
+def _ratio(numerator: float | None, denominator: float | None) -> float | None:
+    if numerator is None or denominator is None or denominator == 0:
+        return None
+    value = numerator / denominator
+    return value if math.isfinite(value) else None
+
+
+def _kge_score(r: float | None, variability: float | None, bias: float | None) -> float | None:
+    if r is None or variability is None or bias is None:
+        return None
+    value = 1.0 - math.hypot(r - 1.0, variability - 1.0, bias - 1.0)
+    return value if math.isfinite(value) else None
 
 
 def station_metrics(simulated: np.ndarray, observed: np.ndarray) -> StationMetrics:
     """Return the goodness of fit of one station.
 
     Every statistic is computed over the pairs whose two members pass
-    :func:`valid_mask`, the same sample :func:`nash_sutcliffe` uses, so the
-    efficiency and the statistics that explain it always describe one sample.
+    :func:`valid_mask`, the same sample :func:`nash_sutcliffe` and
+    :func:`kling_gupta` use, so the efficiencies and the statistics that
+    explain them always describe one sample.
 
     :param simulated: Simulated values, in step order.
     :type simulated: numpy.ndarray
@@ -196,14 +274,7 @@ def station_metrics(simulated: np.ndarray, observed: np.ndarray) -> StationMetri
 
     :raises ValueError: If the two series do not have the same length.
     """
-    simulated = np.asarray(simulated, dtype=np.float64)
-    observed = np.asarray(observed, dtype=np.float64)
-    if simulated.shape != observed.shape:
-        raise ValueError(
-            "The simulated and the observed series must have the same shape, got "
-            f"{simulated.shape} and {observed.shape}."
-        )
-
+    simulated, observed = _as_pair(simulated, observed)
     mask = valid_mask(simulated) & valid_mask(observed)
     pairs = int(np.count_nonzero(mask))
     if pairs == 0:
@@ -215,7 +286,9 @@ def station_metrics(simulated: np.ndarray, observed: np.ndarray) -> StationMetri
     mean_observed = float(np.mean(observed_valid))
     rmse = float(np.sqrt(np.mean((simulated_valid - observed_valid) ** 2)))
     if pairs < 2:
-        return StationMetrics(pairs, mean_observed, None, mean_simulated, None, None, rmse, None)
+        return StationMetrics(
+            pairs, mean_observed, None, mean_simulated, None, None, rmse, None
+        ).with_kge()
 
     return StationMetrics(
         pairs=pairs,
@@ -226,7 +299,7 @@ def station_metrics(simulated: np.ndarray, observed: np.ndarray) -> StationMetri
         r=_correlation(simulated_valid, observed_valid),
         rmse=rmse,
         nse=nash_sutcliffe(simulated_valid, observed_valid),
-    )
+    ).with_kge()
 
 
 def _correlation(simulated: np.ndarray, observed: np.ndarray) -> float | None:
@@ -241,17 +314,63 @@ def _correlation(simulated: np.ndarray, observed: np.ndarray) -> float | None:
         return None
     simulated_deviations = simulated - np.mean(simulated)
     observed_deviations = observed - np.mean(observed)
-    spread = float(np.sqrt(np.sum(simulated_deviations**2) * np.sum(observed_deviations**2)))
-    return float(np.sum(simulated_deviations * observed_deviations)) / spread
+    # Correlation is scale invariant. Normalize before squaring so two small
+    # but varying fluxes do not underflow when their sums of squares multiply.
+    simulated_deviations /= np.max(np.abs(simulated_deviations))
+    observed_deviations /= np.max(np.abs(observed_deviations))
+    spread = math.sqrt(float(np.sum(simulated_deviations**2) * np.sum(observed_deviations**2)))
+    return float(np.clip(np.sum(simulated_deviations * observed_deviations) / spread, -1.0, 1.0))
+
+
+def kling_gupta(
+    simulated: np.ndarray, observed: np.ndarray, modified: bool = False
+) -> float | None:
+    """Return the Kling-Gupta efficiency of one station, or ``None``.
+
+    The efficiency is computed over the pairs whose two members are valid::
+
+        KGE = 1 - sqrt((r - 1)^2 + (alpha - 1)^2 + (beta - 1)^2)
+
+    with the Pearson ``r`` of those pairs, ``alpha = sd_sim / sd_obs`` and
+    ``beta = mean_sim / mean_obs`` (Gupta et al., 2009). The standard deviations
+    are the sample ones (``ddof=1``); their ratio does not depend on that
+    choice. ``modified=True`` returns the form of Kling et al. (2012), which
+    replaces ``alpha`` with the ratio of the coefficients of variation::
+
+        gamma = (sd_sim / mean_sim) / (sd_obs / mean_obs)
+
+    :param simulated: Simulated values, in step order.
+    :type simulated: numpy.ndarray
+
+    :param observed: Observed values, aligned with ``simulated``.
+    :type observed: numpy.ndarray
+
+    :param modified: Return KGE' instead of KGE, defaults to ``False``.
+    :type modified: bool, optional
+
+    :return: The efficiency, or ``None`` when fewer than two pairs are valid,
+        when the valid observations do not vary, when their mean is zero, when
+        the correlation is undefined, or when a ratio the form divides by is
+        undefined. A constant simulation leaves the correlation undefined, so
+        both forms are ``None`` there too.
+    :rtype: float | None
+
+    :raises ValueError: If the two series do not have the same length.
+    """
+    metrics = station_metrics(simulated, observed)
+    return metrics.kge_prime if modified else metrics.kge
 
 
 def objective(nse: float) -> float:
-    """Return the objective value of an efficiency, ``1000 (100 (1 - NSE))^2``.
+    """Return the objective value of an efficiency, ``1000 (100 (1 - E))^2``.
 
     The objective is zero for a perfect simulation and grows quadratically as
     the efficiency falls, which is what the differential evolution minimizes.
+    NSE, KGE and KGE' all have their optimum at 1, so the same expression takes
+    whichever of them the calibration selected.
 
-    :param nse: The Nash-Sutcliffe efficiency of the candidate.
+    :param nse: The selected efficiency of the candidate, the mean over the
+        selected stations.
     :type nse: float
 
     :return: The objective value.
@@ -560,11 +679,26 @@ def align_series(simulated: Series, observed: Series, spinup_steps: int = 0) -> 
     )
 
 
+def mean_efficiency(
+    metrics: dict[str, StationMetrics], stations: Sequence[str] | None, efficiency: Efficiency
+) -> float | None:
+    """Average the defined station scores within the selection."""
+    selected = None if stations is None else set(stations)
+    scores = [
+        getattr(measured, efficiency.name)
+        for station, measured in metrics.items()
+        if selected is None or station in selected
+    ]
+    values = [score for score in scores if score is not None]
+    return float(np.mean(values)) if values else None
+
+
 def evaluate_series(
     simulated: Series,
     observed: Series,
     spinup_steps: int = 0,
     stations: Sequence[str] | None = None,
+    efficiency: str = "nse",
 ) -> tuple[float, dict[str, StationMetrics]]:
     """Return the mean efficiency of a run and the goodness of fit of each station.
 
@@ -573,8 +707,10 @@ def evaluate_series(
     names the ones the mean efficiency is taken over, which is how a run
     calibrates on some of its gauges and reports the others as a validation;
     without it every shared station enters the mean. The mean is taken over the
-    selected stations that have an efficiency, so that a station of zero
-    variance, reported as ``None``, does not drag the mean.
+    selected stations that have the selected efficiency, so that a station
+    where that efficiency is undefined, reported as ``None``, does not drag
+    the mean. ``efficiency`` chooses which one: ``nse`` (the default), ``kge``
+    or ``kge-prime``.
 
     :param simulated: The series the run wrote.
     :type simulated: Series
@@ -589,14 +725,17 @@ def evaluate_series(
         default, takes it over every shared station.
     :type stations: collections.abc.Sequence[str], optional
 
-    :return: The mean efficiency of the selected stations and the statistics of
-        every shared station.
+    :param efficiency: Which efficiency to average. One of ``nse``, ``kge`` or ``kge-prime``,
+        defaults to ``nse``.
+    :type efficiency: str, optional
+
+    :return: The mean selected efficiency and the statistics of every shared station.
     :rtype: tuple[float, dict[str, StationMetrics]]
 
-    :raises ValueError: If the two series share no station id, share no time
-        step, if the selection names no shared station, or if no selected
-        station has an efficiency.
+    :raises ValueError: If the efficiency is unknown, the two series share no
+        station or step, or no selected station has a defined score.
     """
+    metric = Efficiency(efficiency)
     alignment = align_series(simulated, observed, spinup_steps)
     metrics = {
         station: station_metrics(
@@ -609,7 +748,8 @@ def evaluate_series(
     if stations is None:
         selected = list(alignment.stations)
     else:
-        selected = [station for station in alignment.stations if station in set(stations)]
+        requested = set(stations)
+        selected = [station for station in alignment.stations if station in requested]
         if not selected:
             raise ValueError(
                 f"The station(s) {', '.join(stations) or 'none'} of the objective are "
@@ -617,11 +757,15 @@ def evaluate_series(
                 f"({', '.join(alignment.stations)})."
             )
 
-    values = [metrics[station].nse for station in selected if metrics[station].nse is not None]
-    if not values:
+    score = mean_efficiency(metrics, selected, metric)
+    if score is None:
+        if metric is Efficiency.nse:
+            raise ValueError(
+                "No station has a Nash-Sutcliffe efficiency: every station of the objective "
+                f"({', '.join(selected)}) has fewer than two valid pairs or observations "
+                "without variance."
+            )
         raise ValueError(
-            "No station has a Nash-Sutcliffe efficiency: every station of the objective "
-            f"({', '.join(selected)}) has fewer than two valid pairs or observations "
-            "without variance."
+            f"No station has a defined {metric.value} efficiency among {', '.join(selected)}."
         )
-    return float(np.mean(values)), metrics
+    return score, metrics
