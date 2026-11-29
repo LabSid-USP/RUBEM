@@ -4065,6 +4065,7 @@ def test_sensitivity_records_one_failed_move_and_compares_the_others(dataset, mo
         dataset.observed,
         dataset.run_dir,
         dataset.settings(
+            workers=1,
             fixed={n: dataset.parameters[n] for n in FREE_PARAMETERS if n not in ("alpha", "x")},
         ),
     )
@@ -4085,3 +4086,61 @@ def test_sensitivity_refuses_to_replace_an_input(tmp_path):
     with pytest.raises(CalibrationError, match="overwrite an input"):
         runner.sensitivity_check(config, tmp_path / "observed.csv", tmp_path)
     assert config.read_text(encoding="utf-8") == original
+
+
+def _crash_changed_alpha(vector, context):
+    """A native process exit bypasses the candidate's exception and cleanup handlers."""
+    from rubem.calibration._worker import evaluate_sensitivity
+
+    if context.space.to_parameters(vector)["alpha"] != 4.5:
+        (Path(context.temp_dir) / "unfinished-output").touch()
+        os._exit(70)
+    return evaluate_sensitivity(vector, context)
+
+
+@pytest.mark.unit
+def test_a_native_crash_leaves_the_next_move_runnable(dataset, monkeypatch):
+    monkeypatch.setattr(runner, "evaluate_sensitivity", _crash_changed_alpha)
+    result = runner.sensitivity_check(
+        dataset.config_file,
+        dataset.observed,
+        dataset.run_dir,
+        dataset.settings(
+            workers=1,
+            fixed={n: dataset.parameters[n] for n in FREE_PARAMETERS if n not in ("alpha", "x")},
+        ),
+    )
+    assert result.failed == ["alpha"]
+    assert "BrokenProcessPool" in result.parameters["alpha"].error
+    assert result.parameters["x"].max_abs_difference > 0
+    assert not list(dataset.temp_dir.iterdir())
+
+
+@pytest.mark.unit
+def test_routed_check_reuses_one_generated_network(dataset, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    del dataset.config["RASTERS"]["ldd"]
+    dataset.config_file.write_text(json.dumps(dataset.config), encoding="utf-8")
+    paths = []
+    evaluate = runner.evaluate_sensitivity
+
+    def record_network(vector, context):
+        ldd = Path(context.document["rasters"]["ldd"])
+        assert ldd.is_file()
+        paths.append(ldd)
+        return evaluate(vector, context)
+
+    monkeypatch.setattr(runner, "evaluate_sensitivity", record_network)
+    monkeypatch.setattr(runner, "_pool", lambda _: ThreadPoolExecutor(max_workers=1))
+    result = runner.sensitivity_check(
+        dataset.config_file,
+        dataset.observed,
+        dataset.run_dir,
+        dataset.settings(
+            workers=1, fixed={n: dataset.parameters[n] for n in FREE_PARAMETERS if n != "x"}
+        ),
+    )
+    assert result.failed == []
+    assert len(paths) == 2 and paths[0] == paths[1]
+    assert not paths[0].exists()

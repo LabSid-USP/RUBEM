@@ -243,7 +243,7 @@ class DecisionSpace:
             target = value + math.copysign(step, limit - value)
             if target == value:
                 target = math.nextafter(value, limit)
-            candidate = reference.copy()
+            candidate = np.array(reference, dtype=np.float64, copy=True)
             candidate[index] = min(max(target, lower), upper)
             if not self.is_admissible(candidate):
                 candidate[index] = math.nextafter(candidate[index], value)

@@ -1,14 +1,15 @@
 """Compare one-at-a-time perturbations with the reference simulation."""
 
 import logging
+from collections.abc import Callable
 from concurrent.futures import Executor, Future
-from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 
 import numpy as np
 
-from ._worker import EvaluationContext, SensitivityEvaluation, evaluate_sensitivity
+from ._worker import SensitivityEvaluation
 from .objective import compare_sensitivity
+from .parameters import DecisionSpace
 
 progress = logging.getLogger("rubem.progress")
 
@@ -45,18 +46,6 @@ class SensitivityResult:
     failed: list[str]
 
 
-def _submit(
-    pool: Executor, context: EvaluationContext, vector: np.ndarray
-) -> Future[SensitivityEvaluation]:
-    try:
-        return pool.submit(evaluate_sensitivity, vector, context)
-    except BrokenProcessPool as exc:
-        # A native crash can break the pool while the parent is still submitting.
-        future = Future()
-        future.set_exception(exc)
-        return future
-
-
 def _result(future: Future[SensitivityEvaluation]) -> SensitivityEvaluation:
     try:
         return future.result()
@@ -66,13 +55,15 @@ def _result(future: Future[SensitivityEvaluation]) -> SensitivityEvaluation:
 
 
 def measure_sensitivity(
-    pool: Executor, context: EvaluationContext, starting_point: np.ndarray
+    pool: Executor,
+    evaluate: Callable[[np.ndarray], SensitivityEvaluation],
+    space: DecisionSpace,
+    starting_point: np.ndarray,
 ) -> SensitivityResult:
     """Submit all admissible runs before waiting for the reference."""
-    space = context.space
-    baseline = _submit(pool, context, starting_point)
+    baseline = pool.submit(evaluate, starting_point)
     moves = [space.sensitivity_move(starting_point, i) for i in range(space.dimension)]
-    futures = {i: _submit(pool, context, move) for i, move in enumerate(moves) if move is not None}
+    futures = {i: pool.submit(evaluate, move) for i, move in enumerate(moves) if move is not None}
     reference = _result(baseline)
     if reference.error:
         progress.warning("Sensitivity reference failed: %s", reference.error)

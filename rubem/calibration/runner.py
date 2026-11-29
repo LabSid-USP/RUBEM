@@ -64,7 +64,7 @@ import tempfile
 import time
 from collections import deque
 from collections.abc import Callable, Collection, Iterator, Sequence
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -87,7 +87,15 @@ from . import Efficiency, InitMethod
 from ._checkpoint import PopulationCheckpoint, file_digest
 from ._provenance import PROVENANCE_LOCK, lock_provenance, write_provenance
 from ._sensitivity import SensitivityResult, measure_sensitivity
-from ._worker import _INADMISSIBLE_ERROR, EvaluationContext, evaluate, simulate_best
+from ._worker import (
+    _INADMISSIBLE_ERROR,
+    EvaluationContext,
+    SensitivityEvaluation,
+    evaluate,
+    evaluate_sensitivity,
+    simulate_best,
+    write_reference_ldd,
+)
 from .modflow_parameters import MODFLOW_PREFIX, ModflowCatalog, catalog
 from .objective import (
     INADMISSIBLE_OBJECTIVE,
@@ -1360,6 +1368,22 @@ def _screened_space(settings: CalibrationSettings, modflow: ModflowCatalog | Non
     return decision_space(fixed=settings.fixed, bounds=settings.bounds, modflow=modflow)
 
 
+def _prepare_worker_environment(context: EvaluationContext) -> None:
+    Path(context.temp_dir).mkdir(parents=True, exist_ok=True)
+    if context.modflow is not None:
+        _deps.ensure_mf2005_on_path()
+
+
+def _isolated_sensitivity(
+    vector: np.ndarray, *, context: EvaluationContext
+) -> SensitivityEvaluation:
+    # A native crash breaks a ProcessPoolExecutor and invalidates every pending
+    # future in it. Give each candidate its own child, with concurrency bounded
+    # by the dispatching threads in the parent.
+    with _pool(1) as executor:
+        return executor.submit(evaluate_sensitivity, vector, context).result()
+
+
 def sensitivity_check(
     config_path: PathInput,
     observed_path: PathInput,
@@ -1397,13 +1421,33 @@ def sensitivity_check(
         temp_dir=prepared.temp_dir, evaluations_dir=directory / EVALUATIONS_DIRNAME
     )
     directory.mkdir(parents=True, exist_ok=True)
-    prepared.temp_dir.mkdir(parents=True, exist_ok=True)
-    if prepared.modflow is not None:
-        # The extension launches mf2005 from PATH, and the spawned workers
-        # inherit the environment of this process.
-        _deps.ensure_mf2005_on_path()
-    with _pool(min(prepared.workers, space.dimension + 1)) as pool:
-        result = measure_sensitivity(pool, context, starting_point)
+    # The parent owns the scratch tree so it can also remove the output of a
+    # worker killed before its own cleanup runs.
+    _prepare_worker_environment(context)
+    with tempfile.TemporaryDirectory(prefix="sensitivity-", dir=context.temp_dir) as scratch:
+        context = replace(context, temp_dir=scratch)
+        samples = prepared.file_v1.model_simulation_output.time_series_samples
+        rasters = prepared.configuration.raster_files
+        if not rasters.ldd and (
+            settings.variable == "arn" or samples.aggregation is Aggregation.SUBCATCHMENT
+        ):
+            ldd = str(Path(scratch) / "ldd.map")
+            with _pool(1) as pool:
+                pool.submit(
+                    write_reference_ldd,
+                    rasters.clone,
+                    rasters.dem,
+                    prepared.configuration.reference_crs,
+                    ldd,
+                ).result()
+            context.document["rasters"]["ldd"] = ldd
+
+        pool = ThreadPoolExecutor(max_workers=min(prepared.workers, space.dimension + 1))
+        try:
+            evaluate_one = functools.partial(_isolated_sensitivity, context=context)
+            result = measure_sensitivity(pool, evaluate_one, space, starting_point)
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
     # Stage beside the destination so a failed or interrupted run leaves the
     # previous complete report readable, including when a caller retries.
     with tempfile.TemporaryDirectory(prefix=".sensitivity-", dir=directory) as staging:

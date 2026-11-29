@@ -823,17 +823,18 @@ class ObjectiveSample:
     steps: dict[str, np.ndarray]
 
 
-def _measured_sample(
+def evaluate_sensitivity_series(
     simulated: Series,
     observed: Series,
-    spinup_steps: int,
-    stations: Sequence[str] | None,
+    spinup_steps: int = 0,
+    stations: Sequence[str] | None = None,
     efficiency: str = "nse",
-) -> tuple[float, dict[str, StationMetrics], "ObjectiveSample"]:
+) -> tuple[float, dict[str, StationMetrics], ObjectiveSample]:
     """Return the mean efficiency, the station statistics and the objective sample.
 
     One call aligns the series once. The search does not use it: building the
-    sample would keep values an ordinary evaluation only measures.
+    sample would keep values an ordinary evaluation only measures. The
+    selection, the efficiency and the refusals are those of :func:`evaluate_series`.
     """
     alignment, metrics, selected, mean = _comparison(
         simulated, observed, spinup_steps, stations, efficiency
@@ -852,52 +853,13 @@ def _measured_sample(
     return mean, metrics, ObjectiveSample(stations=values, steps=steps)
 
 
-def objective_sample(
-    simulated: Series,
-    observed: Series,
-    spinup_steps: int = 0,
-    stations: Sequence[str] | None = None,
-) -> ObjectiveSample:
-    """Return the simulated values on the pairs :func:`evaluate_series` averaged.
-
-    The alignment, the station selection and the efficiencies are those of
-    :func:`evaluate_series`, so the sample is the window the mean efficiency
-    describes and nothing outside it: steps during the spin-up, stations the
-    selection leaves out, stations with no efficiency and pairs the mask drops
-    are absent.
-
-    :param simulated: The series the run wrote.
-    :type simulated: Series
-
-    :param observed: The observed series.
-    :type observed: Series
-
-    :param spinup_steps: Number of initial steps to exclude, defaults to ``0``.
-    :type spinup_steps: int, optional
-
-    :param stations: Ids of the stations the objective averages. ``None``, the
-        default, averages every shared station.
-    :type stations: collections.abc.Sequence[str], optional
-
-    :return: The objective sample of the simulation.
-    :rtype: ObjectiveSample
-
-    :raises ValueError: If the two series share no station id, share no time
-        step, if the selection names no shared station, or if no selected
-        station has an efficiency. These are the refusals of
-        :func:`evaluate_series`.
-    """
-    _, _, sample = _measured_sample(simulated, observed, spinup_steps, stations)
-    return sample
-
-
 def compare_sensitivity(
     reference_series: ObjectiveSample,
     moved_series: ObjectiveSample,
 ) -> tuple[float, float | None]:
     """Return how far a moved sample is from the reference sample.
 
-    The two samples are the windows :func:`objective_sample` took, so the
+    The two samples are the windows :func:`evaluate_sensitivity_series` took, so the
     comparison is over the valid station-step pairs of the objective and over
     nothing else. The maximum absolute difference is the largest
     ``|moved - reference|`` on those pairs. The relative difference is that
