@@ -50,6 +50,7 @@ import json
 import logging
 import math
 import multiprocessing
+import operator
 import os
 import secrets
 import shutil
@@ -418,7 +419,7 @@ def calibrate(
         died before finishing its evaluation, or if every evaluation of the run
         failed. An interrupted or crashed search still leaves the table of the
         evaluations it made behind.
-    :raises ValueError: If the decision space the settings describe is not a
+    :raises ValueError: If the seed is negative, if the decision space the settings describe is not a
         search (an unknown or derived parameter, a fixed value or an overridden
         bound outside the range of the application settings, every parameter
         fixed), or if an explicit initial population does not have one column per
@@ -428,6 +429,8 @@ def calibrate(
         not there.
     :raises ConfigurationError: If the configuration carries blocking problems.
     """
+    if isinstance(argv, str):
+        raise TypeError("Pass argv as a sequence of arguments, not a command string.")
     differential_evolution = _require_scipy()
 
     from ..api import Model
@@ -496,7 +499,6 @@ def calibrate(
 
     run_directory = as_path(run_dir).absolute()
     evaluations_dir = run_directory / EVALUATIONS_DIRNAME
-    evaluations_dir.mkdir(parents=True, exist_ok=True)
     previous = _record_paths(evaluations_dir)
     if previous:
         raise CalibrationError(
@@ -509,16 +511,18 @@ def calibrate(
         if settings.temp_dir is not None
         else Path(tempfile.gettempdir())
     )
-    temp_dir.mkdir(parents=True, exist_ok=True)
 
     cpu_count = os.cpu_count()
     workers = settings.workers if settings.workers is not None else max(1, (cpu_count or 2) - 1)
-    if settings.seed is None:
-        settings = replace(settings, seed=secrets.randbits(32))
-        progress.info("Seed: %d (drawn, none was given)", settings.seed)
+    drawn = settings.seed is None
+    seed = secrets.randbits(32) if settings.seed is None else operator.index(settings.seed)
+    if seed < 0:
+        raise ValueError(f"The calibration seed must be non-negative, got {seed}.")
+    settings = replace(settings, seed=seed)
 
     resolved_settings = _settings_document(settings, space, workers, temp_dir)
     provenance_json = run_directory / PROVENANCE_JSON
+    run_directory.mkdir(parents=True, exist_ok=True)
     try:
         write_provenance(
             provenance_json,
@@ -533,6 +537,10 @@ def calibrate(
             f"Cannot create {provenance_json}: the file already exists. Choose an empty run directory."
         ) from error
 
+    if drawn:
+        progress.info("Seed: %d (drawn, none was given)", seed)
+    evaluations_dir.mkdir(exist_ok=True)
+    temp_dir.mkdir(parents=True, exist_ok=True)
     observed_csv = run_directory / OBSERVED_CSV
     _write_observed_csv(observed_csv, observed, compared_steps, settings.stations)
     _report_observed_coverage(observed, compared_steps, settings.stations)

@@ -621,17 +621,25 @@ class TestProvenance:
 
 class TestFailures:
     @pytest.mark.unit
-    def test_provenance_cannot_overwrite_the_configuration(self, dataset):
+    def test_provenance_cannot_overwrite_the_configuration(self, dataset, progress_log):
         dataset.run_dir.mkdir()
         path = dataset.run_dir / "provenance.json"
         original = dataset.config_file.read_bytes()
         path.write_bytes(original)
 
         with pytest.raises(CalibrationError, match="Choose an empty run directory"):
-            calibrate(path, dataset.observed, dataset.run_dir, dataset.settings())
+            calibrate(path, dataset.observed, dataset.run_dir, dataset.settings(seed=None))
 
         assert path.read_bytes() == original
-        assert not (dataset.run_dir / "observed.csv").exists()
+        assert list(dataset.run_dir.iterdir()) == [path]
+        assert not dataset.temp_dir.exists()
+        assert "drawn, none was given" not in progress_log.text
+
+    @pytest.mark.unit
+    def test_negative_seed_is_refused_before_creating_artifacts(self, dataset):
+        with pytest.raises(ValueError, match="seed must be non-negative"):
+            dataset.calibrate(seed=-1)
+        assert not dataset.run_dir.exists()
 
     @pytest.mark.unit
     def test_a_retry_preserves_the_provenance_of_an_interrupted_run(self, dataset, broken_search):

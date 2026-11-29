@@ -15,12 +15,13 @@ from .. import __version__
 def _source(package: Path) -> dict[str, str | bool | None] | None:
     """Describe the checkout only if Git tracks the imported package."""
 
-    environment = os.environ.copy()
+    environment = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
 
     def git(*args: str) -> str:
         return subprocess.check_output(
-            ["git", "--no-optional-locks", "-C", str(package), *args],
+            ["git", "-C", str(package), *args],
             env=environment,
+            stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             encoding="utf-8",
             errors="replace",
@@ -35,11 +36,11 @@ def _source(package: Path) -> dict[str, str | bool | None] | None:
         # repository above it. Checking a package file excludes that case.
         git("ls-files", "--error-unmatch", "--", "__init__.py")
         commit = git("rev-parse", "--verify", "HEAD")
-        branch = git("branch", "--show-current")
+        branch = git("rev-parse", "--abbrev-ref", "HEAD")
         dirty = bool(git("status", "--porcelain", "--untracked-files=normal", "--", "."))
     except (OSError, subprocess.SubprocessError):
         return None
-    return {"commit": commit, "branch": branch or None, "dirty": dirty}
+    return {"commit": commit, "branch": None if branch == "HEAD" else branch, "dirty": dirty}
 
 
 def write_provenance(
@@ -77,6 +78,11 @@ def write_provenance(
     source = _source(Path(__file__).resolve().parents[1])
     if source is not None:
         document["source"] = source
-    with path.open("x", encoding="utf-8") as output:
-        json.dump(document, output, indent=2)
-        output.write("\n")
+    payload = json.dumps(document, indent=2) + "\n"
+    output = path.open("x", encoding="utf-8")
+    try:
+        with output:
+            output.write(payload)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise

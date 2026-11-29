@@ -764,10 +764,11 @@ What a run prints
 The progress of a calibration goes to the ``rubem.progress`` logger, which the
 command line prints on standard output, exactly as it does for a simulation; a
 calibration started from Python says nothing until its host configures that
-logger. Four kinds of line are written, in this order:
+logger. A run that draws its own seed starts with the seed announcement:
 
 .. code-block:: console
 
+   Seed: 3358297306 (drawn, none was given)
    The calibration compares 216 time step(s); the observed series covers 216 of them, the step(s) 13 to 228.
    Station 1: 198 observed value(s) on the compared steps, 18 dropped as gaps.
    Station 2 (not in the objective): 204 observed value(s) on the compared steps, 12 dropped as gaps.

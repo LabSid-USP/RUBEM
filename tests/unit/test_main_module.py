@@ -29,6 +29,17 @@ class TestMainModule:
         assert calls == [((["--version"], invocation), {})]
 
     @pytest.mark.unit
+    def test_embedded_module_uses_the_arguments_supplied_by_its_host(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr("rubem.cli._run_cli", lambda args, argv: calls.append((args, argv)))
+        monkeypatch.setattr(sys, "argv", ["rubem", "--version"])
+        monkeypatch.setattr(sys, "orig_argv", ["python", "wrapper.py"])
+
+        runpy.run_module("rubem", run_name="__main__")
+
+        assert calls == [(["--version"], ["rubem", "--version"])]
+
+    @pytest.mark.unit
     def test_module_invocation_version_flag(self, tmp_path):
         env = dict(os.environ)
         env["PYTHONPATH"] = REPO_ROOT

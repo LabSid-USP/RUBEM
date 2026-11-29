@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from rubem.calibration._provenance import _source
+from rubem.calibration._provenance import _source, write_provenance
 
 
 @pytest.mark.unit
@@ -46,3 +46,19 @@ def test_source_describes_only_the_imported_package(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_WORK_TREE", str(package))
     assert _source(installed) is None
     assert _source(package)["commit"] == head
+
+
+@pytest.mark.unit
+def test_unserializable_metadata_leaves_the_destination_available(tmp_path):
+    pytest.importorskip("scipy")
+    path = tmp_path / "provenance.json"
+    with pytest.raises(TypeError, match="JSON serializable"):
+        write_provenance(
+            path,
+            configuration=tmp_path / "config.json",
+            observed=tmp_path / "series.csv",
+            cpu_count=1,
+            settings={"workers": 1, "value": object()},
+            argv=(),
+        )
+    assert not path.exists()

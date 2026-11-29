@@ -1289,6 +1289,7 @@ documented in :doc:`Calibration </calibration>`.
        --spinup-steps 12
    Loading configuration and validating inputs...
    Calibration started...
+   Seed: 3358297306 (drawn, none was given)
    The calibration compares 216 time step(s); the observed series covers 216 of them, the step(s) 13 to 228.
    Station 1: 198 observed value(s) on the compared steps, 18 dropped as gaps.
    Calibrating 8 free parameter(s) with 128 population member(s) per generation and at most 100 generation(s): up to 12928 model run(s), on 15 worker process(es).
