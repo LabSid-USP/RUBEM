@@ -99,6 +99,8 @@ class TestCliCalibrateArgumentsReachTheRunner:
         assert argv == ("rubem", *arguments)
         assert settings.variable == "arn"
         assert settings.spinup_steps == 0
+        assert (settings.tol, settings.atol) == (0.01, 0)
+        assert (settings.stall_generations, settings.stall_min_delta_nse) == (0, 0.001)
         assert settings.maxiter == 100
         assert settings.popsize == 15
         assert settings.seed is None
@@ -134,6 +136,14 @@ class TestCliCalibrateArgumentsReachTheRunner:
                 "3",
                 "--popsize",
                 "4",
+                "--tol",
+                "0.05",
+                "--atol",
+                "2",
+                "--stall-generations",
+                "3",
+                "--stall-min-delta-nse",
+                "0.02",
                 "--seed",
                 "7",
                 "--workers",
@@ -147,6 +157,8 @@ class TestCliCalibrateArgumentsReachTheRunner:
         assert settings.variable == "rnf"
         assert settings.spinup_steps == 12
         assert settings.maxiter == 3
+        assert (settings.tol, settings.atol) == (0.05, 2)
+        assert (settings.stall_generations, settings.stall_min_delta_nse) == (3, 0.02)
         assert settings.popsize == 4
         assert settings.seed == 7
         assert settings.workers == 2

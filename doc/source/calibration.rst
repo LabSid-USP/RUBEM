@@ -130,21 +130,11 @@ the configuration does not sample is reported once and ignored). With the
 :file:`zones_mapping.csv`, so that check, and the check of the selected
 stations, are made against the observed series alone.
 
-What cannot be told in advance surfaces inside the evaluations: a series whose
-shared stations all lack an efficiency, because every observation is missing or
-constant, fails each evaluation after its simulation has run. The evaluation is
-then recorded with the message of the error in its ``error`` column and with
-the objective ``1e30``, like any other failure, and the search carries on; the
-calibration ends with an error only once no evaluation of the whole run has
-succeeded.
-
-.. warning::
-
-   Such a failure is paid for in model runs before it is reported. The
-   per-generation log line is the early sign: a best objective of ``1e+30`` from
-   the first generation on means that every candidate failed. Check the observed
-   file against a run of the configuration first, over a few time steps, as
-   `Running on a cluster or a large machine`_ describes.
+When every shared station has missing or constant observations, the model can
+run but the NSE calculation fails. Each worker records its error and the
+objective ``1e30``. If this happens throughout the initial population, the
+calibration stops there. Check the observations against a short simulation
+as described in `Running on a cluster or a large machine`_.
 
 The spin-up window
 ``````````````````
@@ -335,11 +325,12 @@ The search
 Settings
 ````````
 
-The search is SciPy's ``differential_evolution``. Three of the settings that
-decide how it moves are on the command line, because a run may have to
-reproduce the settings of an earlier calibration; the budget, ``--maxiter`` and
-``--popsize``, is `The evaluation budget`_ and ``--seed`` is below; the rest
-describe the method and are fixed.
+The search is SciPy's ``differential_evolution``. The settings that decide how
+it moves and when it stops are on the command line, because a run may have to
+reproduce the settings of an earlier calibration: the budget, ``--maxiter`` and
+``--popsize``, is `The evaluation budget`_, the stopping rules are
+`Stopping before the budget`_, and ``--seed`` is below; the rest describe the
+method and are fixed.
 
 ``--strategy`` (default ``best1exp``)
    How a trial vector is built. With the default, it comes from the best member
@@ -390,6 +381,31 @@ supply that value with ``--seed`` and choose a new run directory. From the
 first generation onward, selection also depends on the objective values.
 Replaying the same candidates requires reproducible simulations with the same
 inputs and settings — see `A fixed drainage network`_.
+
+Stopping before the budget
+``````````````````````````
+
+``--tol`` (default ``0.01``) and ``--atol`` (default ``0``)
+   SciPy stops when the standard deviation of the current population's
+   objective values is at most :math:`atol + tol \cdot |mean|`.
+   Relative tolerance is dimensionless. Absolute tolerance is in objective units.
+   See the `SciPy differential evolution reference <https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.differential_evolution.html>`__.
+
+``--stall-generations K`` (default ``0``) and ``--stall-min-delta-nse D`` (default ``0.001``)
+   Stop when the best NSE has gained less than :math:`D` since :math:`K`
+   generations ago. The initial population supplies the first baseline.
+   For example, ``--stall-generations 5 --stall-min-delta-nse 0.01`` stops
+   after generation five if the best NSE improved from 0.75 to 0.755.
+   A gain of 0.01 meets the threshold. A zero window disables this check
+   and leaves the threshold at its default in the resolved settings.
+
+Model failures
+   RUBEM stops and reports the first error when every evaluation dispatched for
+   the initial population or a later generation fails. A candidate rejected as
+   ``inadmissible`` does not count as a failure. An empty batch cannot trigger
+   this rule. The failed evaluations are available in :file:`evaluations.csv`.
+   If an earlier generation produced a usable candidate, RUBEM saves it as
+   described in `An interrupted run`_.
 
 Polishing
 `````````
@@ -445,14 +461,12 @@ Fixing parameters shrinks :math:`N` and with it the population: four fixed
 parameters leave :math:`N = 4`, so ``--popsize 15`` gives
 :math:`15 \times 4 = 60`, rounded up to **64 members**.
 
-Two things make the real count lower. Members whose weights violate
-:math:`w_1 + w_2 \leq 1` are skipped by the optimizer without a model run and
-leave no record. And the search stops as soon as the objective values of the
-population agree: SciPy compares their standard deviation with its default
-tolerance of 1% of their mean, and skips the comparison while any member of
-the population is still infeasible. A search that converges this way stops
-before ``--maxiter`` is reached. Polishing works the other way and adds
-evaluations after the last generation.
+SciPy skips members whose weights violate :math:`w_1 + w_2 \leq 1`, so
+they cost no model run and leave no record. The three rules in
+`Stopping before the budget`_ can also reduce the count. With the default
+tolerances SciPy stops when the standard deviation of the population's
+objective values is at most 1% of their mean. Optional polishing adds
+evaluations after the last generation, including after a stall stop.
 
 The number of members and the resulting upper bound are logged when the
 calibration starts, so the budget can be checked before the machine is
@@ -683,7 +697,8 @@ with; :file:`evaluations.csv` is comma-separated.
    ``message``, ``nfev``, ``nit``, ``population_size``, an ``artifacts``
    object naming every file that was written, :file:`provenance.json`
    included, and a ``settings`` object with ``variable``,
-   ``spinup_steps``, ``maxiter``, ``popsize``, ``seed``, ``workers``,
+   ``spinup_steps``, ``maxiter``, ``popsize``, ``tol``, ``atol``,
+   ``stall_generations``, ``stall_min_delta_nse``, ``seed``, ``workers``,
    ``temp_dir``, ``init``, ``strategy``, ``mutation``, ``recombination``,
    ``polish``, ``bounds``, ``fixed`` and ``stations``. The workers, the
    temporary directory and the bounds are the values the run resolved and used
@@ -691,14 +706,18 @@ with; :file:`evaluations.csv` is comma-separated.
    narrowed — and not the defaults left unset on the command line, so the
    summary describes a calibration that can be repeated.
 
-   ``termination`` is ``finished`` when SciPy returns. In that case ``success``,
-   ``message``, ``nfev`` and ``nit`` are SciPy's values, including when it
-   reaches the generation limit. An exception sets ``termination`` to
-   ``interrupted`` for Ctrl+C, ``worker_died`` for a broken worker pool, or
-   ``error`` for another exception. Then ``success`` is false, ``message``
-   describes the exception, ``nfev`` counts the recorded evaluations and
-   ``nit`` is the last generation reported by the callback (zero before the
-   first callback).
+   Read ``termination`` for the stopping reason. A normal return records
+   ``converged`` for SciPy's tolerance test, ``maxiter`` for the generation
+   limit, or ``stalled`` for the NSE window. For a stall, ``settings`` gives
+   the window and threshold that fired. The fields ``success``, ``message``,
+   ``nfev`` and ``nit`` keep SciPy's values, including its false success flag
+   and generic callback message for a stall.
+
+   An exception sets ``termination`` to ``interrupted`` for Ctrl+C,
+   ``worker_died`` for a broken worker pool, or ``error`` for another failure.
+   In a recovered result, ``success`` is false, ``message`` describes the
+   exception, ``nfev`` counts the recorded evaluations and ``nit`` is the
+   last generation reported by the callback (zero before the first callback).
 
 :file:`<config>-calibrated.json`
    The calibrated configuration: the input document with the best parameters
@@ -785,11 +804,8 @@ The workers are silenced: a null handler on the root logger keeps the warnings
 of a configuration that is not validated again out of the terminal, and
 standard output is pointed at the null device so that the newline the PCRaster
 framework writes when an interpreter exits is not printed once per evaluation.
-Nothing is lost: a failure of an evaluation is recorded in that evaluation's
-JSON record and in its row of the table, and the parent logs one summary at the
-end saying how many evaluations failed and what the first failure was. One
-failing candidate never ends a calibration; it is ranked behind every candidate
-that was evaluated.
+Each failure appears in its worker record and in :file:`evaluations.csv`.
+The closing warning summarizes failures across the run.
 
 What a run prints
 `````````````````
@@ -806,17 +822,17 @@ logger. A run that draws its own seed starts with the seed announcement:
    Station 1: 198 observed value(s) on the compared steps, 18 dropped as gaps.
    Station 2 (not in the objective): 204 observed value(s) on the compared steps, 12 dropped as gaps.
    Calibrating 8 free parameter(s) with 128 population member(s) per generation and at most 100 generation(s): up to 12928 model run(s), on 15 worker process(es).
-   Generation 1: best objective 1.60757e+06, best NSE 0.601240, 256 evaluation(s) recorded.
-   Generation 2: best objective 4.21033e+05, best NSE 0.794900, 384 evaluation(s) recorded.
+   Generation 1: best objective 1.60757e+06, best NSE 0.599055, 256 evaluation(s) recorded, 1 failed this generation, 247.00 s elapsed.
+   Generation 2: best objective 421033, best NSE 0.794809, 384 evaluation(s) recorded, 0 failed this generation, 232.00 s elapsed.
    Calibration finished after 2048 evaluation(s) in 16 generation(s): best objective 160757, best NSE 0.873210.
 
 The coverage lines say how much of the compared window the observations offer,
 per station, and which stations the objective leaves out. The budget line is
-the arithmetic of `The evaluation budget`_. A generation line reports the best
-objective the optimizer holds and, beside it, the best efficiency among the
-records the workers have written so far, with how many evaluations have been
-recorded; a best objective of ``1e+30`` means no candidate has been evaluated
-successfully yet. The closing line repeats the search as SciPy reports it.
+the arithmetic of `The evaluation budget`_. Each generation line gives SciPy's
+best objective and the corresponding NSE, the total number of evaluation records,
+the number of evaluations that failed in **this** generation, and elapsed seconds
+since the previous line. The first interval includes the initial population.
+An unavailable best NSE is printed as ``n/a``.
 
 Everything else — the fixed parameters, the narrowed ranges, the stations of
 the objective, the warnings about a starting point moved onto a bound, and the
