@@ -2,8 +2,9 @@
 
 import logging
 from collections.abc import Callable
-from concurrent.futures import Executor, Future
+from concurrent.futures import Executor
 from dataclasses import dataclass
+from itertools import repeat
 
 import numpy as np
 
@@ -46,37 +47,34 @@ class SensitivityResult:
     failed: list[str]
 
 
-def _result(future: Future[SensitivityEvaluation]) -> SensitivityEvaluation:
-    try:
-        return future.result()
-    except Exception as exc:
-        # Includes a process killed before it could return its own error.
-        return SensitivityEvaluation(None, {}, None, f"{type(exc).__name__}: {exc}")
-
-
 def measure_sensitivity(
     pool: Executor,
     evaluate: Callable[[np.ndarray], SensitivityEvaluation],
     space: DecisionSpace,
     starting_point: np.ndarray,
+    preparation_error: str | None = None,
 ) -> SensitivityResult:
     """Submit all admissible runs before waiting for the reference."""
-    baseline = pool.submit(evaluate, starting_point)
     moves = [space.sensitivity_move(starting_point, i) for i in range(space.dimension)]
-    futures = {i: pool.submit(evaluate, move) for i, move in enumerate(moves) if move is not None}
-    reference = _result(baseline)
+    if preparation_error is None:
+        vectors = [starting_point, *(move for move in moves if move is not None)]
+        runs = pool.map(evaluate, vectors)
+    else:
+        runs = repeat(SensitivityEvaluation(None, {}, None, preparation_error))
+    reference = next(runs)
     if reference.error:
         progress.warning("Sensitivity reference failed: %s", reference.error)
 
     entries = {}
     for i, name in enumerate(space.free_names):
-        move, future = moves[i], futures.pop(i, None)
-        moved = _result(future) if future is not None else None
+        move = moves[i]
+        moved = next(runs) if move is not None else None
         error = moved.error if moved else "No admissible single-parameter move."
         if not error and reference.error:
             error = f"Cannot compare with the failed reference: {reference.error}"
         absolute = relative = None
         if not error:
+            assert reference.series is not None and moved is not None and moved.series is not None
             try:
                 absolute, relative = compare_sensitivity(reference.series, moved.series)
             except ValueError as exc:

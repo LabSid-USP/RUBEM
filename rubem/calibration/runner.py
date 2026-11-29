@@ -739,8 +739,28 @@ def _isolated_sensitivity(
     # A native crash breaks a ProcessPoolExecutor and invalidates every pending
     # future in it. Give each candidate its own child, with concurrency bounded
     # by the dispatching threads in the parent.
-    with _pool(1) as executor:
-        return executor.submit(evaluate_sensitivity, vector, context).result()
+    try:
+        with _pool(1) as executor:
+            return executor.submit(evaluate_sensitivity, vector, context).result()
+    except Exception as exc:
+        return SensitivityEvaluation(None, {}, None, f"{type(exc).__name__}: {exc}")
+
+
+def _prepare_sensitivity_drainage(prepared: _PreparedRun, context: EvaluationContext) -> None:
+    rasters = prepared.configuration.raster_files
+    aggregation = prepared.file_v1.model_simulation_output.time_series_samples.aggregation
+    if rasters.ldd or (context.variable != "arn" and aggregation is not Aggregation.SUBCATCHMENT):
+        return
+    ldd = str(Path(context.temp_dir) / "ldd.map")
+    with _pool(1) as pool:
+        pool.submit(
+            write_reference_ldd,
+            rasters.clone,
+            rasters.dem,
+            prepared.configuration.reference_crs,
+            ldd,
+        ).result()
+    context.document["rasters"]["ldd"] = ldd
 
 
 def sensitivity_check(
@@ -775,26 +795,18 @@ def sensitivity_check(
         prefix="sensitivity-", dir=prepared.context.temp_dir
     ) as scratch:
         context = replace(prepared.context, temp_dir=scratch)
-        samples = prepared.file_v1.model_simulation_output.time_series_samples
-        rasters = prepared.configuration.raster_files
-        if not rasters.ldd and (
-            settings.variable == "arn" or samples.aggregation is Aggregation.SUBCATCHMENT
-        ):
-            ldd = str(Path(scratch) / "ldd.map")
-            with _pool(1) as pool:
-                pool.submit(
-                    write_reference_ldd,
-                    rasters.clone,
-                    rasters.dem,
-                    prepared.configuration.reference_crs,
-                    ldd,
-                ).result()
-            context.document["rasters"]["ldd"] = ldd
+        preparation_error = None
+        try:
+            _prepare_sensitivity_drainage(prepared, context)
+        except Exception as exc:
+            preparation_error = f"Could not prepare the shared LDD: {type(exc).__name__}: {exc}"
 
         pool = ThreadPoolExecutor(max_workers=min(prepared.workers, space.dimension + 1))
         try:
             evaluate_one = functools.partial(_isolated_sensitivity, context=context)
-            result = measure_sensitivity(pool, evaluate_one, space, prepared.starting_point)
+            result = measure_sensitivity(
+                pool, evaluate_one, space, prepared.starting_point, preparation_error
+            )
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
     # Stage beside the destination so a failed or interrupted run leaves the

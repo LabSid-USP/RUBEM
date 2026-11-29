@@ -1920,3 +1920,24 @@ def test_routed_check_reuses_one_generated_network(dataset, monkeypatch):
     assert result.failed == []
     assert len(paths) == 2 and paths[0] == paths[1]
     assert not paths[0].exists()
+
+
+@pytest.mark.unit
+def test_shared_drainage_failure_is_recorded_without_running_candidates(dataset, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def broken_drainage(*_):
+        raise BrokenProcessPool("drainage worker exited")
+
+    del dataset.config["RASTERS"]["ldd"]
+    dataset.config_file.write_text(json.dumps(dataset.config), encoding="utf-8")
+    monkeypatch.setattr(runner, "write_reference_ldd", broken_drainage)
+    monkeypatch.setattr(runner, "_pool", lambda _: ThreadPoolExecutor(max_workers=1))
+    monkeypatch.setattr(runner, "evaluate_sensitivity", lambda *_: pytest.fail("unexpected run"))
+    result = runner.sensitivity_check(
+        dataset.config_file, dataset.observed, dataset.run_dir, dataset.settings()
+    )
+    assert "drainage worker exited" in result.reference.error
+    assert result.failed == list(FREE_PARAMETERS)
+    assert result.without_effect == []
+    assert json.loads((dataset.run_dir / "sensitivity.json").read_text())["failed"] == result.failed
