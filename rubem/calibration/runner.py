@@ -60,7 +60,7 @@ import sys
 import tempfile
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
@@ -399,16 +399,31 @@ class _Progress:
     generations: int = 0
     stalled: bool = False
     previous_line: float = field(default_factory=time.monotonic)
-    records: list[dict[str, Any]] = field(default_factory=list)
+    records: dict[Path, dict[str, Any]] = field(default_factory=dict)
     seen: set[Path] = field(default_factory=set)
     nse_history: deque[float] = field(default_factory=deque)
 
-    def _batch_failures(self, expected: int | None) -> tuple[int, str | None]:
+    def _collect_records(self) -> set[Path]:
+        """Cache readable records and return the paths first seen in this batch."""
         paths = _record_paths(self.evaluations_dir)
         batch = paths - self.seen
+        for path in paths - self.records.keys():
+            record = _read_record(path)
+            if record is not None:
+                self.records[path] = record
         self.seen = paths
-        new_records = _read_records(batch)
-        self.records.extend(new_records)
+        return batch
+
+    def final_records(self) -> list[dict[str, Any]]:
+        """Include records from polishing or an interrupted batch after workers exit."""
+        self._collect_records()
+        return sorted(self.records.values(), key=_record_order)
+
+    def _batch_failures(self, expected: int | None) -> tuple[int, str | None]:
+        batch = self._collect_records()
+        new_records = sorted(
+            (self.records[path] for path in batch if path in self.records), key=_record_order
+        )
         errors = _failure_messages(new_records)
         first = errors[0] if errors and len(errors) == expected == len(batch) else None
         return len(errors), first
@@ -427,8 +442,9 @@ class _Progress:
         """SciPy passes its best objective under exactly this keyword after each generation."""
         self.generations = int(intermediate_result.nit)
         failed, first = self._batch_failures(self.batch_size)
-        self.records.sort(key=_record_order)
-        _checkpoint_evaluations(self.evaluations_csv, self.records)
+        _checkpoint_evaluations(
+            self.evaluations_csv, sorted(self.records.values(), key=_record_order)
+        )
         value = float(intermediate_result.fun)
         best = _best_nse(value)
         now = time.monotonic()
@@ -438,7 +454,7 @@ class _Progress:
             self.generations,
             value,
             "n/a" if best is None else f"{best:.6f}",
-            len(self.seen),
+            len(self.records),
             failed,
             now - self.previous_line,
         )
@@ -787,7 +803,7 @@ def calibrate(
     except BaseException as error:
         saved = ""
         try:
-            records = _read_records(_record_paths(evaluations_dir))
+            records = callback.final_records()
             if records:
                 table_complete = _checkpoint_evaluations(evaluations_csv, records) is None
                 location = evaluations_csv if table_complete else evaluations_dir
@@ -822,7 +838,7 @@ def calibrate(
             ) from error
         raise
 
-    records = _read_records(_record_paths(evaluations_dir))
+    records = callback.final_records()
     table_error = _checkpoint_evaluations(evaluations_csv, records)
 
     _report_failures(records)
@@ -1477,19 +1493,16 @@ def _record_paths(evaluations_dir: Path) -> set[Path]:
     return {path for path in evaluations_dir.glob("*.json") if not path.name.startswith(".")}
 
 
-def _read_records(paths: Iterable[Path]) -> list[dict[str, Any]]:
-    """Read published worker records in evaluation-table order, skipping unreadable ones."""
-    records = []
-    for path in paths:
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(record, dict):
-                raise ValueError("Expected a JSON object")
-            records.append(record)
-        except (OSError, ValueError) as error:
-            logger.warning("Skipping the unreadable evaluation record %s: %s", path, error)
-    records.sort(key=_record_order)
-    return records
+def _read_record(path: Path) -> dict[str, Any] | None:
+    """Read one published worker record, logging any read or decoding failure."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            raise ValueError("Expected a JSON object")
+        return record
+    except (OSError, ValueError) as error:
+        logger.warning("Skipping the unreadable evaluation record %s: %s", path, error)
+        return None
 
 
 def _record_order(record: dict[str, Any]) -> tuple[tuple[float, ...], str]:

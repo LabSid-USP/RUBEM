@@ -545,6 +545,23 @@ class TestProgress:
             dataset.calibrate()
 
     @pytest.mark.unit
+    def test_retrying_an_older_record_does_not_count_its_error_in_this_generation(
+        self, tmp_path, progress_log
+    ):
+        table = tmp_path / "evaluations.csv"
+        callback = _Progress(tmp_path, table)
+        initial = tmp_path / "initial.json"
+        initial.write_text("{")
+        callback.initial_population([INADMISSIBLE_OBJECTIVE])
+
+        initial.write_text(json.dumps({"id": "initial", "error": "initial failure"}))
+        (tmp_path / "current.json").write_text(json.dumps({"id": "current", "error": None}))
+        callback.batch_size = 1
+        assert not callback(scipy_optimize.OptimizeResult(nit=1, fun=1.0))
+        assert [row["id"] for row in read_evaluations(table)] == ["current", "initial"]
+        assert "2 evaluation(s) recorded, 0 failed this generation" in progress_log.text
+
+    @pytest.mark.unit
     def test_a_failed_evaluations_update_preserves_the_previous_checkpoint(
         self, tmp_path, monkeypatch
     ):

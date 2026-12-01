@@ -403,9 +403,9 @@ Model failures
    RUBEM stops and reports the first error when every evaluation dispatched for
    the initial population or a later generation fails. A candidate rejected as
    ``inadmissible`` does not count as a failure. An empty batch cannot trigger
-   this rule. The failed evaluations are available in :file:`evaluations.csv`.
-   If an earlier generation produced a usable candidate, RUBEM saves it as
-   described in `An interrupted run`_.
+   this rule. The error names the evaluation table or, if the final checkpoint
+   failed, the worker records in :file:`evaluations/`. RUBEM also saves any
+   earlier usable candidate as described in `An interrupted run`_.
 
 Polishing
 `````````
