@@ -263,12 +263,12 @@ class TestCalibration:
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
-        ("other_objective", "maxcv"),
-        [(1.0, 0), (0.25, 0), (0.25, 0.1)],
-        ids=["tie", "discarded-polish-probe", "infeasible-return"],
+        ("other_objective", "maxcv", "interrupt"),
+        [(1.0, 0, False), (0.25, 0, False), (0.25, 0.1, False), (0.25, 0, True)],
+        ids=["tie", "discarded-polish-probe", "infeasible-return", "interrupted-polish"],
     )
     def test_station_metrics_follow_the_optimizer_winner(
-        self, dataset, monkeypatch, other_objective, maxcv
+        self, dataset, monkeypatch, other_objective, maxcv, interrupt
     ):
         def polished_search(function, search_bounds, **kwargs):
             context = function.keywords["context"]
@@ -297,10 +297,18 @@ class TestCalibration:
                 (directory / f"{identifier}.json").write_text(json.dumps(record))
                 if index == 1:
                     kwargs["callback"](intermediate_result=result)
+            if interrupt and kwargs["maxiter"] == 1 and "x0" in kwargs:
+                raise KeyboardInterrupt
             return result
 
         monkeypatch.setattr(scipy_optimize, "differential_evolution", polished_search)
         for attempt in (1, 2):
+            if attempt == 1 and interrupt:
+                with pytest.raises(KeyboardInterrupt):
+                    dataset.calibrate(polish=True, maxiter=1)
+                summary = json.loads((dataset.run_dir / "result.json").read_bytes())
+                assert summary["best_objective"] == 1.0
+                continue
             result = dataset.calibrate(polish=True, resume=attempt == 2, maxiter=attempt)
             assert result.best_objective == 1.0
             assert result.best_parameters["alpha"] == INIT[1, 0]
@@ -2337,6 +2345,36 @@ class TestPopulationCheckpoint:
         with pytest.raises(CalibrationError, match="increase.*maxiter"):
             dataset.calibrate(**_checkpoint_overrides(resume=True, maxiter=target))
         assert artifacts() == before
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "failed_write", [1, 2, 3], ids=["first", "last-generation", "post-polish"]
+    )
+    def test_population_write_failure_preserves_the_finished_result(
+        self, dataset, monkeypatch, caplog, failed_write
+    ):
+        _install_cheap_evaluations(monkeypatch)
+        original = runner._write_json
+        writes = []
+
+        def write(path, document):
+            if path.name == "population.json":
+                writes.append(document["generation"])
+                if len(writes) == failed_write:
+                    raise PermissionError("population is open")
+            return original(path, document)
+
+        monkeypatch.setattr(runner, "_write_json", write)
+        result = dataset.calibrate(**_checkpoint_overrides(maxiter=2, polish=True))
+        assert writes == [1, 2, 2]
+        assert "Could not checkpoint the population" in caplog.text
+        assert result.best_series.is_file()
+        assert result.calibrated_config.is_file()
+        assert result.stations_csv.is_file()
+        summary = json.loads(result.result_json.read_bytes())
+        assert summary["best_objective"] == result.best_objective
+        checkpoint = json.loads((dataset.run_dir / "population.json").read_bytes())
+        assert checkpoint["generation"] == 2
 
     @pytest.mark.unit
     def test_resume_retries_a_locked_evaluation_table(self, interrupted_run, monkeypatch):

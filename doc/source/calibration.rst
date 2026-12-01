@@ -822,7 +822,10 @@ those of an uninterrupted search. The stall window carries over.
 
 :file:`evaluations.csv` and the counts in :file:`result.json` cover all
 attempts, including repeated evaluations and records written after the last
-checkpoint. ``resumed_from`` identifies the generation used to start this
+checkpoint. With polishing enabled, a record written after the checkpoint
+counts toward the total but cannot supply the best candidate until its
+acceptance has been recorded. This also applies when a population checkpoint
+update fails. ``resumed_from`` identifies the generation used to start this
 attempt. :file:`provenance.json` describes the original invocation.
 
 Process model of the calibration

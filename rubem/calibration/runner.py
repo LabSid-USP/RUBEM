@@ -409,6 +409,7 @@ class _Progress:
     stall_generations: int = 0
     stall_min_delta_nse: float = 0.001
     checkpoint_header: dict[str, Any] | None = None
+    population_checkpoint: dict[str, Any] | None = None
     resumed_from: int = 0
     batch_size: int | None = None
     generations: int = 0
@@ -500,19 +501,17 @@ class _Progress:
             )
         elif self.checkpoint_header is not None:
             energies = intermediate_result.population_energies
-            _write_json(
-                self.evaluations_dir.parent / POPULATION_JSON,
-                {
-                    **self.checkpoint_header,
-                    "generation": self.generations,
-                    "members": intermediate_result.population.tolist(),
-                    "energies": [
-                        float(value) if math.isfinite(value) else None for value in energies
-                    ],
-                    "nse_history": list(self.nse_history),
-                    "record_count": len(self.record_digests),
-                    "record_digests": self.record_digests,
-                },
+            self.population_checkpoint = {
+                **self.checkpoint_header,
+                "generation": self.generations,
+                "members": intermediate_result.population.tolist(),
+                "energies": [float(value) if math.isfinite(value) else None for value in energies],
+                "nse_history": list(self.nse_history),
+                "record_count": len(self.record_digests),
+                "record_digests": self.record_digests,
+            }
+            _publish_population(
+                self.evaluations_dir.parent / POPULATION_JSON, self.population_checkpoint
             )
         if first is not None:
             raise _FailedPopulation(
@@ -745,6 +744,9 @@ def _calibrate(
         previous = _record_paths(evaluations_dir)
         discarded_probes.update(checkpoint.discarded_probes)
         previous_records = _verified_records(previous, checkpoint, digests)
+        if settings.polish:
+            # An interrupted polishing probe has no acceptance decision on disk.
+            discarded_probes.update(digests.keys() - checkpoint.record_digests.keys())
         previous_best = _best_record(
             sorted(
                 (r for r in previous_records.values() if r["id"] not in discarded_probes),
@@ -935,6 +937,11 @@ def _calibrate(
     except BaseException as error:
         saved = ""
         try:
+            if settings.polish and (callback.generations or not target):
+                # Until SciPy returns, only evaluations seen before polishing are eligible.
+                discarded_probes.update(
+                    p.stem for p in _record_paths(evaluations_dir) - callback.seen
+                )
             records = callback.final_records()
             if records:
                 table_complete = _checkpoint_evaluations(evaluations_csv, records) is None
@@ -983,14 +990,14 @@ def _calibrate(
             r.get("id") for r in records if (r.get("parameters"), r.get("objective")) == winner
         }
         discarded_probes.update(digests.keys() - before_polish - accepted_ids)
-        if population_json.is_file():
-            saved = json.loads(population_json.read_text(encoding="utf-8"))
+        if callback.population_checkpoint is not None:
+            saved = callback.population_checkpoint
             saved.update(
                 record_count=len(digests),
                 record_digests=digests,
                 discarded_probes=sorted(discarded_probes),
             )
-            _write_json(population_json, saved)
+            _publish_population(population_json, saved)
     usable_records = [r for r in records if r.get("id") not in discarded_probes]
     best = _best_record(usable_records, winner=winner)
     if previous_best is not None and (
@@ -1855,6 +1862,14 @@ def _strategy_name(strategy: str | Callable[..., np.ndarray]) -> str:
         strategy = type(strategy)
     module = getattr(strategy, "__module__", None)
     return f"{module}.{strategy.__qualname__}" if module else strategy.__qualname__
+
+
+def _publish_population(path: Path, document: dict[str, Any]) -> None:
+    """Leave the last readable generation in place when replacement fails."""
+    try:
+        _write_json(path, document)
+    except OSError as error:
+        logger.warning("Could not checkpoint the population in %s: %s", path, error)
 
 
 def _settings_document(
