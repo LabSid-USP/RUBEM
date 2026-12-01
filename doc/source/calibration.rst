@@ -126,7 +126,8 @@ they share; a station or a step present on one side only is ignored.
 All three scores require at least two valid pairs and varying observations. The KGE forms also require a varying simulation for the correlation and a nonzero observed mean for the bias ratio. Modified KGE requires a nonzero simulated mean for the coefficient of variation.
 
 The efficiency of a candidate is the mean over the **selected** stations that
-do have one. Without ``--stations`` every shared station is selected.
+do have one and are not ignored (see `Undefined stations`_). Without
+``--stations`` every shared station is selected.
 ``--stations 1,2,3`` names the ids the mean is taken over, and the stations it
 leaves out are still sampled, still compared and still measured: they carry
 ``false`` in the ``in_selection`` column of :file:`observed.csv` and of
@@ -145,11 +146,34 @@ refused before the search starts: an observed series with no time step in
 common with the simulated steps that survive the spin-up, and one whose station
 ids match none of the ids of the sample locations raster (an observed station
 the configuration does not sample is reported once and ignored). With the
-``zones`` aggregation the station ids are only known once a run has written
-:file:`zones_mapping.csv`, so that check, and the check of the selected
-stations, are made against the observed series alone.
+``zones`` aggregation, the selection uses the consecutive column ids (1 through
+the number of zones) recorded in :file:`zones_mapping.csv`.
 
-When the chosen efficiency is undefined at every selected station, the worker records the error. If this happens throughout the initial population, calibration stops. Check the observations against a short simulation as described in `Running on a cluster or a large machine`_.
+Undefined stations
+``````````````````
+
+Before starting a search, RUBEM checks each selected gauge over the compared
+window, after spin-up and removal of gaps. It reports the station id and cause
+if there are fewer than two valid observations, the observations do not vary,
+or their mean is zero for a KGE score. Change ``--stations``, correct the
+observations, or pass ``--allow-undefined-stations`` to fit the remaining gauges.
+At least one selected gauge must support the chosen efficiency.
+
+With the option enabled, RUBEM warns at startup and in the closing summary.
+Both :file:`provenance.json` and :file:`result.json` list the excluded gauges
+in ``ignored_stations``. Their rows in :file:`stations.csv` retain
+``in_selection=true`` and carry ``ignored=true`` alongside their fit statistics.
+
+During the search, each candidate is scored on the remaining gauges where its
+simulated and observed values give a defined efficiency. For example, a
+constant simulated discharge makes KGE undefined even at a gauge with varying
+observations. That gauge drops out of this candidate's mean, which can improve
+its ranking. The ``ignored`` column records exclusions established at startup.
+
+When the chosen efficiency is undefined at every selected station during the
+search, the worker records the error. If this happens throughout the initial
+population, calibration stops. Check the observations against a short simulation
+as described in `Running on a cluster or a large machine`_.
 
 The spin-up window
 ``````````````````
@@ -399,8 +423,8 @@ Stopping before the budget
    Relative tolerance is dimensionless. Absolute tolerance is in objective units.
    See the `SciPy differential evolution reference <https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.differential_evolution.html>`__.
 
-``--stall-generations K`` (default ``0``) and ``--stall-min-delta-nse D`` (default ``0.001``)
-   Stop when the best efficiency — the one ``--efficiency`` selected — has gained less than :math:`D` since :math:`K` generations ago. The initial population supplies the first baseline. For example, ``--stall-generations 5 --stall-min-delta-nse 0.01`` stops after generation five if the best efficiency improved from 0.75 to 0.755. A gain of 0.01 meets the threshold. A zero window disables this check and leaves the threshold at its default in the resolved settings.
+``--stall-generations K`` (default ``0``) and ``--stall-min-delta D`` (default ``0.001``; ``--stall-min-delta-nse`` is retained as an alias)
+   Stop when the best efficiency — the one ``--efficiency`` selected — has gained less than :math:`D` since :math:`K` generations ago. The initial population supplies the first baseline. For example, ``--stall-generations 5 --stall-min-delta 0.01`` stops after generation five if the best efficiency improved from 0.75 to 0.755. A gain of 0.01 meets the threshold. A zero window disables this check and leaves the threshold at its default in the resolved settings.
 
 Model failures
    RUBEM stops and reports the first error when every evaluation dispatched for
@@ -645,7 +669,9 @@ with; :file:`evaluations.csv` is comma-separated.
    ``numpy``, ``pcraster``, ``gdal``), ``platform``, ``cpu_count`` and ``workers``.
    ``argv`` contains the command as invoked and defaults to an empty list for a
    library call. ``configuration``, ``observed`` and ``run_dir`` are absolute paths.
-   ``settings`` contains the same resolved settings and seed as :file:`result.json`.
+   ``settings`` contains the same resolved settings and seed as :file:`result.json`,
+   and ``ignored_stations`` lists the selected stations excluded by
+   ``--allow-undefined-stations``, empty when none were.
 
    If the worker pool fails to start after this file is written, keep it as the
    record of the attempt and choose a fresh run directory for the next one.
@@ -687,8 +713,8 @@ with; :file:`evaluations.csv` is comma-separated.
    for each evaluation record so resume can detect missing or altered history.
 
 :file:`stations.csv`
-   The goodness of fit of the best candidate, one row per station the two series share, with the columns ``station``, ``in_selection``, ``pairs``, ``mean_observed``, ``std_observed``, ``mean_simulated``, ``std_simulated``, ``r`` (Pearson correlation), ``rmse``, ``nse``, ``kge``, ``kge_prime``, ``alpha``, ``beta`` and ``gamma``.
-   A station outside the selection is marked as a validation gauge. Both KGE scores and their components appear for every objective. An empty cell indicates an undefined value.
+   The goodness of fit of the best candidate, one row per station the two series share, with the columns ``station``, ``in_selection``, ``ignored``, ``pairs``, ``mean_observed``, ``std_observed``, ``mean_simulated``, ``std_simulated``, ``r`` (Pearson correlation), ``rmse``, ``nse``, ``kge``, ``kge_prime``, ``alpha``, ``beta`` and ``gamma``.
+   A station outside the selection is marked as a validation gauge. An ignored station, selected but excluded from the mean, is marked ``true`` in ``ignored``. Both KGE scores and their components appear for every objective. An empty cell indicates an undefined value.
 
 :file:`best_<variable>.csv`
    The series behind the reported efficiency: the column ``step``, then
@@ -703,7 +729,7 @@ with; :file:`evaluations.csv` is comma-separated.
    station metrics and calibrated configuration are already available.
 
 :file:`result.json`
-   The summary: ``best_parameters`` (the nine parameters, the derived ``w_3`` included), ``best_nse``, ``best_efficiency`` — the mean of the efficiency ``--efficiency`` selected over the selected stations that have one, the same number as ``best_nse`` for the default — ``best_objective``, ``termination``, ``success``, ``message``, ``nfev``, ``nit``, ``population_size``, ``resumed_from`` (present only on a resumed search: the checkpoint generation used for this attempt), an ``artifacts`` object naming every file that was written, :file:`provenance.json` included, and a ``settings`` object with ``variable``, ``efficiency``, ``spinup_steps``, ``maxiter``, ``popsize``, ``tol``, ``atol``, ``stall_generations``, ``stall_min_delta_nse``, ``seed``, ``workers``, ``temp_dir``, ``init``, ``strategy``, ``mutation``, ``recombination``, ``polish``, ``bounds``, ``fixed`` and ``stations``. The workers, the
+   The summary: ``best_parameters`` (the nine parameters, the derived ``w_3`` included), ``best_nse``, ``best_efficiency`` — the mean of the efficiency ``--efficiency`` selected over the selected stations that have one, the same number as ``best_nse`` for the default — ``best_objective``, ``termination``, ``success``, ``message``, ``nfev``, ``nit``, ``population_size``, ``ignored_stations`` (the selected stations excluded from the mean by ``--allow-undefined-stations``, an empty list otherwise), ``resumed_from`` (present only on a resumed search: the checkpoint generation used for this attempt), an ``artifacts`` object naming every file that was written, :file:`provenance.json` included, and a ``settings`` object with ``variable``, ``efficiency``, ``spinup_steps``, ``maxiter``, ``popsize``, ``tol``, ``atol``, ``stall_generations``, ``stall_min_delta_nse``, ``seed``, ``workers``, ``temp_dir``, ``init``, ``strategy``, ``mutation``, ``recombination``, ``polish``, ``bounds``, ``fixed``, ``stations`` and ``allow_undefined_stations``. The workers, the
    temporary directory and the bounds are the values the run resolved and used
    — the bounds one entry per searched parameter, the settings ranges already
    narrowed — and not the defaults left unset on the command line, so the
@@ -808,7 +834,7 @@ value. For example, resuming generation 12 with a total target of 50 allows
 38 more generations. The target must exceed the saved generation. If the saved budget is
 exhausted, increase ``--maxiter`` to continue.
 
-Resume a KGE search with the same ``--efficiency`` value. Checkpoints written before this option existed resume with the default, ``nse``.
+Resume a KGE search with the same ``--efficiency`` value. Checkpoints written before this option existed resume with the default, ``nse``. If an older search silently omitted a gauge because of its observations, resuming it requires ``--allow-undefined-stations``. The resumed result and subsequent checkpoints record that decision. The original provenance is preserved.
 
 SciPy re-evaluates the feasible checkpoint members before evolving the
 population. Budget for that extra population of model runs. The random
@@ -932,7 +958,7 @@ The reported best was really run
    :file:`stations.csv` repeats the statistics of that very evaluation.
 
 The efficiency of the winner, station by station
-   :file:`stations.csv` has it, one row per station, with ``in_selection`` separating the gauges that drove the search from the ones that only watched — and with both KGE forms and their components beside the NSE, so the same candidate is read in either efficiency without a run. The same numbers are in the JSON record of that evaluation, under ``station_metrics`` and ``station_nse``, and :file:`best_<variable>.csv` holds the two series the numbers come from, ready to plot.
+   :file:`stations.csv` has it, one row per station, with ``in_selection`` identifying the selected gauges and ``ignored`` marking any excluded at startup — and with both KGE forms and their components beside the NSE, so the same candidate is read in either efficiency without a run. The same numbers are in the JSON record of that evaluation, under ``station_metrics`` and ``station_nse``, and :file:`best_<variable>.csv` holds the two series the numbers come from, ready to plot.
 
 Running on a cluster or a large machine
 ---------------------------------------

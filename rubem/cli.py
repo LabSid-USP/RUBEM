@@ -377,6 +377,7 @@ def calibrate(
     stall_min_delta_nse: Annotated[
         float,
         typer.Option(
+            "--stall-min-delta",
             "--stall-min-delta-nse",
             min=0,
             help="Minimum best efficiency gain over the stall window.",
@@ -414,6 +415,13 @@ def calibrate(
             help="Station ids of the objective, comma-separated (default: every shared station).",
         ),
     ] = None,
+    allow_undefined_stations: Annotated[
+        bool,
+        typer.Option(
+            "--allow-undefined-stations",
+            help="Ignore selected stations whose observations cannot be scored.",
+        ),
+    ] = False,
     init: Annotated[
         InitMethod, typer.Option("--init", help="Initial population of the search.")
     ] = InitMethod.sobol,
@@ -450,6 +458,7 @@ def calibrate(
 
     settings_arguments: dict = {
         "efficiency": efficiency.value,
+        "allow_undefined_stations": allow_undefined_stations,
         "variable": variable,
         "spinup_steps": spinup_steps,
         "maxiter": maxiter,

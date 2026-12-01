@@ -229,7 +229,9 @@ class StationMetrics:
         """Derive both KGE scores from the same paired statistics, including saved records."""
         beta = _ratio(self.mean_simulated, self.mean_observed)
         # A constant observation can have a tiny rounded SD. Its NSE is undefined.
-        alpha = _ratio(self.std_simulated, self.std_observed) if self.nse is not None else None
+        # Correlation still establishes variation if the NSE residual ratio overflowed.
+        varying_observed = self.nse is not None or self.r is not None
+        alpha = _ratio(self.std_simulated, self.std_observed) if varying_observed else None
         gamma = _ratio(alpha, beta)
         return replace(
             self,

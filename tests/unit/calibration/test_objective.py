@@ -816,6 +816,17 @@ class TestKlingGupta:
         assert kling_gupta(simulated, observed, modified=True) is None
 
     @pytest.mark.unit
+    def test_finite_kge_components_survive_an_overflowing_nse(self):
+        observed = 1e-145 + np.array([0.0, 1e-157, 2e-157])
+        simulated = observed * 1e145
+
+        measured = station_metrics(simulated, observed)
+        assert measured.nse is None
+        assert measured.kge == pytest.approx(-np.hypot(measured.alpha, measured.beta))
+        assert measured.kge_prime == pytest.approx(-1e145)
+        assert np.isfinite(objective(measured.kge))
+
+    @pytest.mark.unit
     def test_an_overflowing_ratio_is_undefined_rather_than_infinite(self):
         # The observations differ, but their spread underflows to zero and the
         # ratio of the means overflows. Neither form may come back as infinity.

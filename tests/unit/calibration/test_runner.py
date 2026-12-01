@@ -41,7 +41,6 @@ from rubem.calibration.runner import (
     STATION_COLUMNS,
     CalibrationError,
     CalibrationSettings,
-    _check_observed_series,
     _population_size,
     _Progress,
     _station_ids,
@@ -50,7 +49,6 @@ from rubem.calibration.runner import (
 from rubem.configuration.model_configuration import ModelConfiguration
 from rubem.configuration.model_configuration_file import ModelConfigurationFile
 from rubem.configuration.model_configuration_file_v1 import (
-    Aggregation,
     ModelConfigurationFileV1,
 )
 from tests.helpers.config import REPO_ROOT
@@ -242,7 +240,8 @@ class TestCalibration:
         monkeypatch.setattr("rubem.calibration._worker._run_and_evaluate", run_and_evaluate)
         monkeypatch.setattr(runner, "_pool", lambda _: ThreadPoolExecutor(max_workers=1))
         for resume in (False, True):
-            result = dataset.calibrate(efficiency=efficiency, resume=resume)
+            result = dataset.calibrate(efficiency=efficiency, resume=resume, maxiter=1 + resume)
+            assert result.generations == 1 + resume
             assert result.best_objective > INADMISSIBLE_OBJECTIVE
             rows = read_evaluations(result.evaluations_csv)
             failed = [row for row in rows if row["error"]]
@@ -313,6 +312,8 @@ class TestCalibration:
         assert summary["settings"]["temp_dir"] == str(data.temp_dir)
         assert summary["settings"]["init"] == INIT.tolist()
         assert summary["settings"]["allow_blocking_problems"] is False
+        assert summary["settings"]["allow_undefined_stations"] is False
+        assert summary["ignored_stations"] == []
 
     @pytest.mark.unit
     def test_the_calibrated_configuration_loads_with_the_best_parameters(self, calibrated):
@@ -457,6 +458,7 @@ class TestCalibration:
         for row in rows:
             # The optimum reproduces the observations exactly.
             assert row["in_selection"] == "true"
+            assert row["ignored"] == "false"
             assert int(row["pairs"]) == TIMESTEPS
             assert float(row["nse"]) == pytest.approx(1.0, abs=1e-12)
             for metric in ("kge", "kge_prime", "alpha", "beta", "gamma"):
@@ -1247,22 +1249,16 @@ class TestFailures:
 
     @pytest.mark.unit
     def test_a_run_whose_evaluations_all_fail_is_reported_with_its_first_error(
-        self, dataset, tmp_path
+        self, dataset, monkeypatch
     ):
-        # The stations and the steps of this file are the ones the run samples,
-        # so the parent lets it through; every value is a gap, so every worker
-        # fails inside the evaluation of the series.
-        gaps = tmp_path / "gaps.csv"
-        gaps.write_text(
-            "0;1;2\n" + "".join(f"{step};-9999;-9999\n" for step in range(1, TIMESTEPS + 1)),
-            encoding="utf8",
-        )
+        def fail_evaluation(_context, _parameters, _directory):
+            raise ValueError("first worker failure")
 
-        with pytest.raises(CalibrationError, match="Nash-Sutcliffe") as failure:
-            dataset.calibrate(observed=gaps, maxiter=1)
+        monkeypatch.setattr("rubem.calibration._worker._run_and_evaluate", fail_evaluation)
+        monkeypatch.setattr(runner, "_pool", lambda _: ThreadPoolExecutor(max_workers=1))
 
-        # The error comes from the failed initial population.
-        assert "Every evaluation of the calibration failed" in str(failure.value)
+        with pytest.raises(CalibrationError, match="Every evaluation.*first worker failure"):
+            dataset.calibrate()
 
         rows = read_evaluations(dataset.run_dir / "evaluations.csv")
         assert len(rows) == len(INIT), "a whole failed initial population stops before generation 1"
@@ -1343,14 +1339,15 @@ def no_pool(monkeypatch):
 
 class TestObservedSeries:
     @pytest.mark.unit
+    @pytest.mark.parametrize("allow_undefined_stations", [False, True])
     def test_an_observed_series_of_foreign_stations_is_refused_before_the_search(
-        self, dataset, tmp_path, no_pool
+        self, dataset, tmp_path, no_pool, allow_undefined_stations
     ):
         foreign = tmp_path / "foreign.csv"
         foreign.write_text("0;A;B\n1;1.0;2.0\n2;2.0;3.0\n3;3.0;4.0\n", encoding="utf8")
 
         with pytest.raises(CalibrationError, match="no station in common") as failure:
-            dataset.calibrate(observed=foreign, maxiter=1)
+            dataset.calibrate(observed=foreign, allow_undefined_stations=allow_undefined_stations)
 
         # Both sets are named, and the refusal comes before anything is written
         # or any worker is started: a wrong observed file costs no model run.
@@ -1477,22 +1474,21 @@ class TestObservedSeries:
         assert _station_ids(raster) == {"1", "2"}
 
     @pytest.mark.unit
-    def test_the_stations_of_a_zones_aggregation_are_not_checked(self):
-        # The model remaps the zone ids to 1..N at run time, so the parent has
-        # no station id to compare and the check only covers the steps.
-        observed = Series(steps=np.array([1, 2, 3]), stations={"A": np.zeros(3)})
+    def test_zone_preflight_checks_remapped_columns_and_excludes_unsampled_gauges(self, dataset):
+        from tests.unit.core.test_aggregation import write_zones
 
-        assert (
-            _check_observed_series(
-                observed,
-                first_step=1,
-                last_step=3,
-                spinup_steps=0,
-                aggregation=Aggregation.ZONES,
-                station_ids={"1", "2"},
-            )
-            is None
-        )
+        document = ModelConfigurationFileV1.from_legacy(
+            ModelConfigurationFile.model_validate(dataset.config)
+        ).to_dict()
+        document["rasters"]["zones"] = write_zones(document, [7, 7, 7, 20, 20, 20, 0, 0, 0])
+        document["model_simulation_output"]["time_series_samples"]["aggregation"] = "zones"
+        dataset.config_file.write_text(json.dumps(document))
+        dataset.observed.write_text("Timestep;1;2;20\n1;1;0;0\n2;2;0;0\n3;3;0;0\n")
+        with pytest.raises(CalibrationError) as caught:
+            dataset.calibrate()
+        assert "station 2:" in str(caught.value)
+        assert "station 20:" not in str(caught.value)
+        assert not dataset.run_dir.exists()
 
 
 class TestSettings:
@@ -2183,6 +2179,7 @@ class TestStationsOfTheObjective:
         # the validation half of a calibration/validation split.
         assert stations["1"]["in_selection"] == "true"
         assert stations["2"]["in_selection"] == "false"
+        assert stations["2"]["ignored"] == "false"
         assert float(stations["2"]["nse"]) == pytest.approx(1.0, abs=1e-12)
         assert int(stations["2"]["pairs"]) == TIMESTEPS
         assert json.loads(result.result_json.read_text(encoding="utf-8"))["settings"][
@@ -2190,11 +2187,14 @@ class TestStationsOfTheObjective:
         ] == ["1"]
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("allow_undefined_stations", [False, True])
     def test_a_selection_of_stations_the_run_does_not_have_is_refused_before_the_search(
-        self, dataset, no_pool
+        self, dataset, no_pool, allow_undefined_stations
     ):
         with pytest.raises(CalibrationError, match="none of the station") as failure:
-            dataset.calibrate(stations=("7", "8"))
+            dataset.calibrate(
+                stations=("7", "8"), allow_undefined_stations=allow_undefined_stations
+            )
 
         # A misspelt id would otherwise fail every evaluation of the run and
         # spend the whole budget finding out.
@@ -2212,6 +2212,172 @@ class TestStationsOfTheObjective:
                 dataset.calibrate(stations=("1", "7"))
 
         assert "does not have (7)" in caplog.text
+
+
+class TestUndefinedStations:
+    @pytest.mark.unit
+    @pytest.mark.parametrize("efficiency", ["nse", "kge", "kge-prime"])
+    def test_a_selected_constant_is_refused_before_searching(self, dataset, no_pool, efficiency):
+        dataset.observed.write_text("0;1;2\n1;1;0\n2;2;0\n3;3;0\n", encoding="utf-8")
+
+        with pytest.raises(CalibrationError) as failure:
+            dataset.calibrate(efficiency=efficiency)
+
+        message = str(failure.value).lower()
+        assert efficiency in message
+        assert "station 2" in message and "vary" in message
+        assert "would ignore" in message
+        assert "--allow-undefined-stations" in message
+        assert "--stations" in message
+        assert "correct the observed series" in message
+        assert not dataset.run_dir.exists()
+        assert not dataset.temp_dir.exists()
+        assert no_pool == []
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("observations", "valid_count"),
+        [("1;1;-9999\n2;2;nan\n3;3;1e31\n", 0), ("1;1;-1\n2;2;0\n3;3;inf\n", 1)],
+    )
+    def test_valid_observations_use_the_same_mask_as_the_objective(
+        self, dataset, no_pool, observations, valid_count
+    ):
+        dataset.observed.write_text(f"0;1;2\n{observations}", encoding="utf-8")
+
+        with pytest.raises(CalibrationError, match=rf"station 2.*{valid_count} valid observation"):
+            dataset.calibrate(efficiency="kge")
+
+        assert not dataset.run_dir.exists()
+        assert no_pool == []
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("observations", "efficiency", "cause"),
+        [
+            ([0, "5e-324", 0], "kge", "observed mean is zero"),
+            (["1e-200", "2e-200", "3e-200"], "nse", "variability.*zero"),
+        ],
+        ids=["mean-underflows", "variance-underflows"],
+    )
+    def test_preflight_explains_when_nonconstant_observations_cannot_be_scored(
+        self, dataset, no_pool, observations, efficiency, cause
+    ):
+        rows = "".join(f"{step};{step};{value}\n" for step, value in enumerate(observations, 1))
+        dataset.observed.write_text(f"0;1;2\n{rows}", encoding="utf-8")
+
+        with pytest.raises(CalibrationError, match=rf"station 2.*{cause}"):
+            dataset.calibrate(efficiency=efficiency)
+
+        assert not dataset.run_dir.exists()
+        assert no_pool == []
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("observations", "spinup_steps", "cause"),
+        [
+            ("1;1;2\n2;2;0\n3;3;0\n", 1, "vary"),
+            ("0;1;2\n1;2;0\n2;3;0\n3;4;0\n4;5;3\n", 0, "vary"),
+            ("1;1;-1\n3;3;0\n4;4;2\n", 0, "1 valid observation"),
+        ],
+        ids=["spin-up", "outside-simulation", "sparse-steps"],
+    )
+    def test_only_observations_on_compared_steps_count(
+        self, dataset, no_pool, observations, spinup_steps, cause
+    ):
+        dataset.observed.write_text(f"0;1;2\n{observations}", encoding="utf-8")
+
+        with pytest.raises(CalibrationError, match=rf"station 2.*{cause}"):
+            dataset.calibrate(spinup_steps=spinup_steps)
+
+        assert not dataset.run_dir.exists()
+        assert no_pool == []
+
+    @pytest.mark.unit
+    def test_no_usable_selected_station_is_refused_even_with_opt_in(self, dataset, no_pool):
+        dataset.observed.write_text("0;1;2\n1;1;-1\n2;2;-1\n3;3;-1\n", encoding="utf-8")
+
+        with pytest.raises(CalibrationError) as failure:
+            dataset.calibrate(stations=("2",), allow_undefined_stations=True)
+
+        message = str(failure.value).lower()
+        assert "any selected station" in message
+        assert "station 2" in message and "0 valid observation" in message
+        assert "--stations" in message
+        assert "correct the observed series" in message
+        assert not dataset.run_dir.exists()
+        assert no_pool == []
+
+    @pytest.mark.integration
+    def test_opt_in_warns_before_and_after_search_and_marks_the_artifacts(
+        self, dataset, progress_log
+    ):
+        import pcraster as pcr
+
+        samples = ModelConfiguration(
+            dataset.config, validate_input=False
+        ).raster_files.sample_locations
+        sample_ids = pcr.pcr2numpy(pcr.readmap(samples), -9999)
+        sample_ids.flat[1] = 3
+        pcr.report(pcr.numpy2pcr(pcr.Nominal, sample_ids, -9999), samples)
+        dataset.observed.write_text("0;3;2;1\n1;-1;0;0\n2;-1;0;2\n3;-1;0;3\n", encoding="utf-8")
+
+        result = dataset.calibrate(
+            efficiency="kge", stations=("3", "2", "1"), allow_undefined_stations=True
+        )
+
+        messages = [record.getMessage() for record in progress_log.records]
+        warnings = [
+            index
+            for index, record in enumerate(progress_log.records)
+            if record.levelno == logging.WARNING
+            and "station 2" in messages[index].lower()
+            and "ignor" in messages[index].lower()
+        ]
+        assert len(warnings) == 2
+        first, last = warnings
+        generation = next(
+            i for i, message in enumerate(messages) if message.startswith("Generation 1")
+        )
+        assert first < generation < last
+        for index in warnings:
+            assert "kge" in messages[index].lower()
+            assert "vary" in messages[index].lower()
+            assert "station 3" in messages[index].lower()
+            assert "0 valid observation" in messages[index].lower()
+
+        for artifact in (result.result_json, dataset.run_dir / "provenance.json"):
+            document = json.loads(artifact.read_text(encoding="utf-8"))
+            assert document["ignored_stations"] == ["2", "3"]
+            assert document["settings"]["allow_undefined_stations"] is True
+
+        scored, ignored, empty = read_station_table(result.stations_csv)
+        assert scored["station"] == "1"
+        assert scored["in_selection"] == "true" and scored["ignored"] == "false"
+        assert result.best_efficiency == pytest.approx(float(scored["kge"]))
+        assert ignored["station"] == "2"
+        assert ignored["in_selection"] == "true" and ignored["ignored"] == "true"
+        assert ignored["kge"] == ""
+        assert int(ignored["pairs"]) == TIMESTEPS
+        assert float(ignored["rmse"]) > 0
+        assert empty["station"] == "3"
+        assert empty["in_selection"] == "true" and empty["ignored"] == "true"
+        assert empty["pairs"] == "0" and empty["kge"] == "" and empty["rmse"] == ""
+
+    @pytest.mark.integration
+    def test_an_undefined_held_out_station_keeps_its_statistics(self, dataset, caplog):
+        dataset.observed.write_text("0;1;2\n1;0;0\n2;2;0\n3;3;0\n", encoding="utf-8")
+
+        result = dataset.calibrate(efficiency="kge-prime", stations=("1",))
+
+        assert "station 2" not in caplog.text.lower()
+        document = json.loads(result.result_json.read_text(encoding="utf-8"))
+        assert document["ignored_stations"] == []
+        _, held_out = read_station_table(result.stations_csv)
+        assert held_out["station"] == "2"
+        assert held_out["in_selection"] == "false" and held_out["ignored"] == "false"
+        assert held_out["kge_prime"] == ""
+        assert int(held_out["pairs"]) == TIMESTEPS
+        assert float(held_out["rmse"]) > 0
 
 
 def _checkpoint_overrides(**overrides):
@@ -2340,17 +2506,45 @@ class TestPopulationCheckpoint:
         assert [float(row[name]) for name in ("alpha", "beta", "gamma")] == [2.0, 2.0, 1.0]
 
     @pytest.mark.unit
-    def test_legacy_checkpoint_resumes_only_with_nse(self, interrupted_run):
+    def test_legacy_checkpoint_resumes_as_nse_without_allowing_undefined_stations(
+        self, interrupted_run
+    ):
         dataset, _, _ = interrupted_run
         path = dataset.run_dir / "population.json"
         checkpoint = json.loads(path.read_text())
         del checkpoint["settings"]["efficiency"]
+        del checkpoint["settings"]["allow_undefined_stations"]
         path.write_text(json.dumps(checkpoint))
 
         with pytest.raises(CalibrationError, match="efficiency differs"):
             dataset.calibrate(**_checkpoint_overrides(resume=True, efficiency="kge"))
+        with pytest.raises(CalibrationError, match="allow_undefined_stations differs"):
+            dataset.calibrate(**_checkpoint_overrides(resume=True, allow_undefined_stations=True))
         result = dataset.calibrate(**_checkpoint_overrides(resume=True))
         assert result.best_efficiency == result.best_nse
+        assert (
+            json.loads(result.result_json.read_bytes())["settings"]["allow_undefined_stations"]
+            is False
+        )
+
+    @pytest.mark.integration
+    def test_resuming_an_older_search_that_omitted_a_constant_gauge_requires_consent(self, dataset):
+        dataset.observed.write_text("0;1;2\n1;0;0\n2;2;0\n3;3;0\n")
+        dataset.calibrate(maxiter=1, allow_undefined_stations=True)
+        path = dataset.run_dir / "population.json"
+        checkpoint = json.loads(path.read_bytes())
+        del checkpoint["settings"]["allow_undefined_stations"]
+        del checkpoint["settings"]["efficiency"]
+        path.write_text(json.dumps(checkpoint))
+        previous = path.read_bytes()
+        with pytest.raises(CalibrationError, match="would ignore"):
+            dataset.calibrate(resume=True, maxiter=2)
+        assert path.read_bytes() == previous
+
+        result = dataset.calibrate(resume=True, maxiter=2, allow_undefined_stations=True)
+        assert result.generations == 2
+        assert json.loads(result.result_json.read_bytes())["ignored_stations"] == ["2"]
+        assert json.loads(path.read_bytes())["settings"]["allow_undefined_stations"] is True
 
     @pytest.mark.unit
     def test_each_generation_atomically_replaces_the_checkpoint_with_scipys_members(
@@ -2812,12 +3006,18 @@ class TestPopulationCheckpoint:
         assert checkpoint["discarded_probes"] == ["late", "probe"]
 
     @pytest.mark.unit
-    def test_malformed_later_record_is_refused_before_dispatch(self, interrupted_run, no_pool):
+    @pytest.mark.parametrize(
+        "changes",
+        [{"parameters": {"alpha": "bad"}}, {"station_metrics": {"1": {"mean_observed": 1}}}],
+    )
+    def test_malformed_later_record_is_refused_before_dispatch(
+        self, interrupted_run, no_pool, changes
+    ):
         dataset, _, _ = interrupted_run
         directory = dataset.run_dir / "evaluations"
         record = json.loads(next(directory.glob("*.json")).read_bytes())
         record["id"] = "partial"
-        record["parameters"]["alpha"] = "bad"
+        record.update(changes)
         (directory / "partial.json").write_text(json.dumps(record))
         with pytest.raises(CalibrationError, match="incomplete evaluation record"):
             dataset.calibrate(**_checkpoint_overrides(resume=True))
