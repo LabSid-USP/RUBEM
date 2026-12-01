@@ -424,7 +424,8 @@ def calibrate(
     :raises CalibrationError: If SciPy is not installed, if the configuration
         cannot be calibrated as asked, if the observed series shares no time
         step or no station with what the configuration will sample, if the
-        station selection names none of those stations, if a worker process
+        station selection names none of those stations, if the temporary or
+        evaluation directory cannot be created, if a worker process
         died before finishing its evaluation, or if every evaluation of the run
         failed. An interrupted or crashed search still leaves the table of the
         evaluations it made behind.
@@ -544,8 +545,11 @@ def calibrate(
     ):
         if scratch.is_relative_to(artifact.resolve()) or artifact.is_dir():
             raise CalibrationError(f"The output file {artifact} cannot be used as a directory.")
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    evaluations_dir.mkdir(parents=True, exist_ok=True)
+    for directory in (temp_dir, evaluations_dir):
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise CalibrationError(f"Cannot create directory {directory}: {error}") from error
     try:
         write_provenance(
             provenance_json,

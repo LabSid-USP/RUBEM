@@ -660,16 +660,22 @@ class TestFailures:
         assert result.result_json.is_file()
 
     @pytest.mark.unit
-    def test_a_temp_directory_mkdir_failure_leaves_the_run_directory_available_for_retry(
-        self, dataset
+    @pytest.mark.parametrize("blocked_directory", ["temp", "evaluations"])
+    def test_a_directory_creation_failure_leaves_the_run_directory_available_for_retry(
+        self, dataset, blocked_directory
     ):
-        dataset.temp_dir.touch()
+        blocked = (
+            dataset.temp_dir if blocked_directory == "temp" else dataset.run_dir / "evaluations"
+        )
+        blocked.parent.mkdir(exist_ok=True)
+        blocked.touch()
 
-        with pytest.raises(FileExistsError):
+        with pytest.raises(CalibrationError) as failure:
             dataset.calibrate()
 
+        assert str(blocked) in str(failure.value)
         assert not (dataset.run_dir / "provenance.json").exists()
-        dataset.temp_dir.unlink()
+        blocked.unlink()
         result = dataset.calibrate(maxiter=0)
         assert result.result_json.is_file()
 
@@ -953,6 +959,17 @@ class TestObservedSeries:
 
 
 class TestSettings:
+    @pytest.mark.unit
+    def test_named_strategies_match_the_installed_scipy_solver(self):
+        # SciPy keeps its strategy tables private. Check them here so upgrades
+        # flag changes without coupling calibration startup to solver internals.
+        from scipy.optimize._differentialevolution import DifferentialEvolutionSolver
+
+        assert set(runner._STRATEGIES) == (
+            DifferentialEvolutionSolver._binomial.keys()
+            | DifferentialEvolutionSolver._exponential.keys()
+        )
+
     @pytest.mark.unit
     def test_the_default_decision_vector_is_the_configuration_under_calibration(self, dataset):
         vector = parameters_to_vector(dataset.parameters)
