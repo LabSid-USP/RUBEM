@@ -842,8 +842,9 @@ def calibrate(
     table_error = _checkpoint_evaluations(evaluations_csv, records)
 
     _report_failures(records)
-    best_parameters = space.to_parameters(optimum.x)
-    best = _best_record(records, preferred_parameters=best_parameters)
+    infeasible = getattr(optimum, "maxcv", 0) > 0
+    winner = None if infeasible else (space.to_parameters(optimum.x), float(optimum.fun))
+    best = _best_record(records, winner=winner)
     if best is None:
         location = evaluations_csv if table_error is None else evaluations_dir
         raise CalibrationError(
@@ -863,13 +864,10 @@ def calibrate(
             planned_members,
         )
 
-    best_objective = float(optimum.fun)
-    if getattr(optimum, "maxcv", 0) > 0:
-        # A constrained result can be infeasible even after reaching the budget.
-        # Publish the usable worker record with its own parameters and objective.
+    best_parameters = best["parameters"]
+    best_objective = float(best["objective"])
+    if infeasible:
         termination = "error"
-        best_parameters = best["parameters"]
-        best_objective = best["objective"]
     elif callback.stalled:
         termination = "stalled"
     elif optimum.success:
@@ -1601,29 +1599,20 @@ def _cell(value) -> str:
 
 
 def _best_record(
-    records: list[dict[str, Any]], *, preferred_parameters: dict[str, float] | None = None
+    records: list[dict[str, Any]], *, winner: tuple[dict[str, float], float] | None = None
 ) -> dict[str, Any] | None:
-    """Return the record of the lowest objective among those that were evaluated.
-
-    A record without an objective is not a candidate for the best one: the
-    records are written by other processes, and the parent reads whatever is in
-    the directory rather than assuming every file there is complete. When SciPy
-    returns a winner, prefer its station metrics over another candidate tied with it.
-    """
-    evaluated = [
-        record
-        for record in records
-        if not record.get("error") and record.get("objective") is not None
-    ]
-    if not evaluated:
-        return None
-    return min(
-        evaluated,
-        key=lambda record: (
-            float(record["objective"]),
-            record.get("parameters") != preferred_parameters,
-        ),
-    )
+    """Use the optimizer's accepted evaluation or recover the best usable record."""
+    best = None
+    for record in records:
+        value = record.get("objective")
+        if record.get("error") or value is None:
+            continue
+        # Polishing can probe a better point without accepting it.
+        if winner == (record.get("parameters"), value):
+            return record
+        if best is None or float(value) < float(best["objective"]):
+            best = record
+    return best
 
 
 def _first_error(records: list[dict[str, Any]]) -> str:

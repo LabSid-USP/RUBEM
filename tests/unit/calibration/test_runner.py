@@ -250,16 +250,17 @@ class TestCalibration:
         assert "CALIBRATION" in document, "a legacy configuration stays legacy"
 
     @pytest.mark.unit
-    def test_station_metrics_follow_the_optimizer_winner_when_objectives_tie(
-        self, dataset, monkeypatch
+    @pytest.mark.parametrize("probe_objective", [1.0, 0.5], ids=["tie", "rejected-polish-probe"])
+    def test_station_metrics_follow_the_optimizer_winner(
+        self, dataset, monkeypatch, probe_objective
     ):
-        def tied_search(function, search_bounds, **kwargs):
+        def search(function, search_bounds, **kwargs):
             context = function.keywords["context"]
             members = kwargs["init"][:2]
             for index, member in enumerate(members):
                 record = {
                     "parameters": context.space.to_parameters(member),
-                    "objective": 1.0,
+                    "objective": probe_objective if index == 0 else 1.0,
                     "nse": 0.99,
                     "station_metrics": {"1": {"pairs": 3, "rmse": index + 1.0}},
                 }
@@ -274,7 +275,7 @@ class TestCalibration:
                 population=members,
             )
 
-        monkeypatch.setattr(scipy_optimize, "differential_evolution", tied_search)
+        monkeypatch.setattr(scipy_optimize, "differential_evolution", search)
         result = dataset.calibrate()
 
         assert result.best_parameters["alpha"] == INIT[1, 0]
