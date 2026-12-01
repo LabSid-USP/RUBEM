@@ -75,17 +75,24 @@ class TestTif2Map:
             tif2map([tmp_path / "empty"])
 
     @pytest.mark.unit
-    def test_all_nodata_policy(self, tmp_path, caplog):
+    @pytest.mark.parametrize("override", [False, True])
+    def test_all_nodata_policy(self, tmp_path, caplog, override):
         ensure_gdal_drivers()
         empty = write_geotiff(
-            tmp_path / "empty.tif", np.full((2, 2), -9999.0, np.float32), TRANSFORM, nodata=-9999.0
+            tmp_path / "empty.tif",
+            np.full((2, 2), -9999.0, np.float32),
+            TRANSFORM,
+            nodata=None if override else -9999.0,
         )
 
+        nodata = -9999 if override else None
         with pytest.raises(PreprocessingError, match="every cell"):
-            tif2map([empty])
-        assert tif2map([empty], all_nodata=AllNoDataPolicy.SKIP) == []
+            tif2map([empty], nodata=nodata)
+        assert tif2map([empty], nodata=nodata, all_nodata=AllNoDataPolicy.SKIP) == []
         with caplog.at_level("WARNING"):
-            assert tif2map([empty], all_nodata=AllNoDataPolicy.WARN) == [tmp_path / "empty.map"]
+            assert tif2map([empty], nodata=nodata, all_nodata=AllNoDataPolicy.WARN) == [
+                tmp_path / "empty.map"
+            ]
         assert "every cell" in caplog.text
 
 
@@ -421,7 +428,7 @@ class TestCommands:
 
         ensure_gdal_drivers()
         inputs = tmp_path / "in"
-        write_geotiff(inputs / "grid1.tif", np.array([[-9999, 7, 8]], dtype=dtype), TRANSFORM)
+        write_geotiff(inputs / "grid1.tif", np.array([[-9999, 7, -9999]], dtype=dtype), TRANSFORM)
         write_geotiff(
             inputs / "grid2.tif", np.array([[-9999, 7, -1]], dtype=dtype), TRANSFORM, nodata=-1
         )
@@ -439,9 +446,105 @@ class TestCommands:
 
         main(args)
 
-        first, second = (pcr.readmap(path) for path in capsys.readouterr().out.splitlines())
-        np.testing.assert_array_equal(pcr.pcr2numpy(first, 12345), [[-9999, 7, 8]])
+        captured = capsys.readouterr()
+        warnings = [line for line in captured.err.splitlines() if "-9999" in line]
+        assert len(warnings) == 2
+        for filename, count in [("grid1.tif", 2), ("grid2.tif", 1)]:
+            (warning,) = [line for line in warnings if filename in line]
+            assert f"kept {count} cell(s) equal to -9999 as data" in warning
+            assert "--nodata -9999" in warning
+        first, second = (pcr.readmap(path) for path in captured.out.splitlines())
+        np.testing.assert_array_equal(pcr.pcr2numpy(first, 12345), [[-9999, 7, -9999]])
         np.testing.assert_array_equal(pcr.pcr2numpy(second, 12345), [[-9999, 7, 12345]])
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("command", ["tif2map", "tif2mapseries"])
+    @pytest.mark.parametrize("override", [False, True], ids=["band-nodata", "override"])
+    def test_masks_minus_9999_without_warning(
+        self, tmp_path, capsys, restore_logging, command, override
+    ):
+        ensure_gdal_drivers()
+        inputs = tmp_path / "in"
+        for name, old_marker in [("first", -1), ("second", 0)]:
+            write_geotiff(
+                inputs / f"{name}.tif",
+                np.array([[-9999, old_marker, np.nan, 3]], dtype=np.float32),
+                TRANSFORM,
+                nodata=old_marker if override else -9999,
+            )
+        args = ["preprocess", command, str(inputs), "-o", str(tmp_path / "out")]
+        if command == "tif2mapseries":
+            args.extend(["--prefix", "grid"])
+        if override:
+            args.extend(["--nodata", "-9999"])
+
+        main(args)
+
+        captured = capsys.readouterr()
+        assert "--nodata -9999" not in captured.err
+        if override:
+            for name, old_marker in [("first", -1), ("second", 0)]:
+                assert (
+                    f"{name}.tif: kept 1 cell(s) with the declared no-data value {old_marker}"
+                    in captured.err
+                )
+        else:
+            assert "kept" not in captured.err
+        paths = captured.out.splitlines()
+        assert len(paths) == 2
+        for path, old_marker in zip(paths, [-1, 0], strict=True):
+            data = read_raster(path)
+            np.testing.assert_array_equal(data.mask(), [[False, True, False, True]])
+            np.testing.assert_array_equal(data.array[data.mask()], [old_marker, 3])
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("marker, first_is_valid", [("nan", True), ("2.5", False)])
+    def test_override_is_applied_before_integer_conversion(
+        self, tmp_path, restore_logging, marker, first_is_valid
+    ):
+        ensure_gdal_drivers()
+        src = write_geotiff(
+            tmp_path / "ids.tif", np.array([[2.5, 1.0, np.nan]], np.float32), TRANSFORM, nodata=1
+        )
+        main(["preprocess", "tif2map", str(src), "--value-scale", "nominal", "--nodata", marker])
+        np.testing.assert_array_equal(
+            read_raster(src.with_suffix(".map")).mask(), [[first_is_valid, True, False]]
+        )
+
+    @pytest.mark.unit
+    def test_invalid_override_is_rejected_before_writing(self, tmp_path, restore_logging):
+        (src,) = geotiffs(tmp_path, count=1)
+        with pytest.raises(SystemExit) as error:
+            main(["preprocess", "tif2map", str(src), "--nodata", "unknown"])
+        assert error.value.code == 2
+        assert not src.with_suffix(".map").exists()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+    def test_cli_masks_only_the_exact_integer(self, tmp_path, restore_logging, dtype):
+        ensure_gdal_drivers()
+        marker = 2**53 + 1
+        src = write_geotiff(
+            tmp_path / "ids.tif", np.array([[marker - 1, marker]], dtype), TRANSFORM
+        )
+        main(["preprocess", "tif2map", str(src), "--nodata", str(marker)])
+        np.testing.assert_array_equal(read_raster(src.with_suffix(".map")).mask(), [[True, False]])
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("scale", [ValueScale.BOOLEAN, ValueScale.LDD])
+    def test_restricted_scale_reports_invalid_minus_9999(
+        self, tmp_path, capsys, restore_logging, scale
+    ):
+        ensure_gdal_drivers()
+        src = write_geotiff(tmp_path / "ids.tif", np.array([[1, -9999]], np.int32), TRANSFORM)
+        args = ["preprocess", "tif2map", str(src), "--value-scale", scale]
+        with pytest.raises(SystemExit) as error:
+            main(args)
+        assert error.value.code == 1
+        assert "ids.tif: -9999 is invalid" in capsys.readouterr().err
+        assert not src.with_suffix(".map").exists()
+        main([*args, "--nodata", "-9999"])
+        np.testing.assert_array_equal(read_raster(src.with_suffix(".map")).mask(), [[True, False]])
 
     @pytest.mark.unit
     def test_tif2map_prints_the_maps_written(self, tmp_path, capsys, restore_logging):

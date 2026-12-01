@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -53,17 +55,84 @@ def _tiff_files(inputs: Sequence[PathInput]) -> list[Path]:
     return files
 
 
+def _band_nodata(value: float | Decimal, dtype: np.dtype) -> int | float | None:
+    """Keep integer markers exact, including Int64 and UInt64 values above 2**53."""
+    marker = Decimal(value)
+    if not marker.is_finite():
+        return None  # Non-finite cells are always missing.
+    if dtype.kind not in "iu":
+        return float(marker)
+    limits = np.iinfo(dtype)
+    if limits.min <= marker <= limits.max and marker == marker.to_integral_value():
+        return int(marker)
+    return None
+
+
+def _kept_cells(data: RasterData, marker: float | None) -> int:
+    if marker is None or marker == data.nodata or not np.isfinite(marker):
+        return 0
+    matches = data.array == marker
+    if data.nodata is not None:
+        matches &= data.array != data.nodata
+    return int(np.count_nonzero(matches))
+
+
+def _convert_map(
+    target: Path,
+    source: RasterData,
+    value_scale: ValueScale,
+    nodata: float | Decimal | None,
+    all_nodata: AllNoDataPolicy,
+    label: str,
+) -> bool:
+    """Apply the input mask and report ambiguous markers for each converted file."""
+    data = (
+        source
+        if nodata is None
+        else replace(source, nodata=_band_nodata(nodata, source.array.dtype))
+    )
+    if not apply_all_nodata_policy(data, all_nodata, label):
+        return False
+    kept = _kept_cells(data, -9999)
+    if kept and value_scale in (ValueScale.BOOLEAN, ValueScale.LDD):
+        raise PreprocessingError(
+            f"{source.source}: -9999 is invalid for a {value_scale} map. "
+            "Use --nodata -9999 if these cells are missing."
+        )
+    write_pcraster_map(target, data.array, value_scale, data.geotransform, data.nodata)
+    if kept:
+        logger.warning(
+            "%s: kept %d cell(s) equal to -9999 as data. "
+            "Use --nodata -9999 to mark them as missing in place of the current no-data value.",
+            data.source,
+            kept,
+        )
+    if nodata is not None and source.nodata != -9999:
+        restored = _kept_cells(data, source.nodata)
+        if restored:
+            logger.warning(
+                "%s: kept %d cell(s) with the declared no-data value %s as data "
+                "because --nodata overrides it.",
+                data.source,
+                restored,
+                source.nodata,
+            )
+    logger.info("Wrote %s", target)
+    return True
+
+
 def tif2map(
     inputs: Sequence[PathInput],
     output_dir: PathInput | None = None,
     value_scale: ValueScale = ValueScale.SCALAR,
     all_nodata: AllNoDataPolicy = AllNoDataPolicy.ERROR,
+    nodata: float | Decimal | None = None,
 ) -> list[Path]:
     """Convert GeoTIFF files (or directories of them) to PCRaster maps.
 
     Each output is named after its input with the ``.map`` suffix, in
     ``output_dir`` (default: next to the input). The value scale decides the
-    PCRaster type; the source no-data cells become missing values.
+    PCRaster type. Supplying ``nodata`` replaces each source's no-data value.
 
     :return: The maps written, in order.
     """
@@ -79,11 +148,8 @@ def tif2map(
     written: list[Path] = []
     for source, target in targets:
         data = read_raster(source)
-        if not apply_all_nodata_policy(data, all_nodata, "tif2map"):
-            continue
-        write_pcraster_map(target, data.array, value_scale, data.geotransform, data.nodata)
-        logger.info("Wrote %s", target)
-        written.append(target)
+        if _convert_map(target, data, value_scale, nodata, all_nodata, "tif2map"):
+            written.append(target)
     return written
 
 
@@ -95,6 +161,7 @@ def tif2mapseries(
     value_scale: ValueScale = ValueScale.SCALAR,
     all_nodata: AllNoDataPolicy = AllNoDataPolicy.ERROR,
     first_step: int = 1,
+    nodata: float | Decimal | None = None,
 ) -> list[Path]:
     """Convert a directory of GeoTIFF files to a PCRaster map series.
 
@@ -104,7 +171,7 @@ def tif2mapseries(
     all-no-data raster still consumes its step, so the numbering follows the
     file order, but no map is left at its target. ``manifest.csv`` is written
     last, after removing any leftover from an earlier run, so its presence
-    means the run completed.
+    means the run completed. Supplying ``nodata`` replaces each source's no-data value.
 
     :return: The maps written, in order.
     """
@@ -127,11 +194,9 @@ def tif2mapseries(
             reference = data
         else:
             check_same_geometry(reference, data, "tif2mapseries")
-        if not apply_all_nodata_policy(data, all_nodata, "tif2mapseries"):
+        if not _convert_map(target, data, value_scale, nodata, all_nodata, "tif2mapseries"):
             target.unlink(missing_ok=True)
             continue
-        write_pcraster_map(target, data.array, value_scale, data.geotransform, data.nodata)
-        logger.info("Wrote %s", target)
         written.append(target)
         manifest.append((str(source), str(target)))
     write_manifest(destination, manifest)

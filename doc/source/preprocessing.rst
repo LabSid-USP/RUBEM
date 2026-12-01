@@ -40,7 +40,11 @@ The function of the script allows to convert a file in format :file:`.tif` to a 
 
     The model requires input rasters to be in PCRaster map format, each file also has to match the appropriate PCRaster value format, see :doc:`File Formats </fileformats>` for more information.
 
-    Both ``tif2map`` and ``tif2mapseries`` preserve a valid ``-9999`` in scalar, directional, nominal, and ordinal maps. Declared no-data and non-finite cells become missing. Integer conversions fail if a valid cell would overflow a signed 32-bit integer or use the reserved missing value ``-2147483648``.
+    Both ``tif2map`` and ``tif2mapseries`` preserve a valid ``-9999`` in scalar, directional, nominal, and ordinal maps. Boolean and LDD maps reject a valid ``-9999`` because it is outside their value scales. By default, declared no-data and non-finite cells become missing. Integer conversions fail if a valid cell would overflow a signed 32-bit integer or use the reserved missing value ``-2147483648``.
+
+    When either command keeps cells equal to ``-9999`` as data, it logs the input filename and the number of such cells. If ``-9999`` means missing in your inputs, pass ``--nodata -9999`` to either command. For example, ``rubem preprocess tif2mapseries rainfall/ --prefix rain --nodata -9999`` applies that value to every GeoTIFF in the series.
+
+    The option replaces each file's declared no-data value for this conversion, so cells equal to a different, previously declared finite value become data. Both commands report the number of these cells per file. Non-finite cells remain missing. If every cell becomes missing, the default is to stop. Use ``--all-nodata warn`` to write an empty map or ``--all-nodata skip`` to skip it.
 
 For correct output file format code, change the line 55 (``outputType``) from :file:`preprocessing/tif2map.py` must be modified according to table follows:
 

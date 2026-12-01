@@ -5,6 +5,7 @@ Only the standard library and Typer are imported at module level, so that
 each command imports what it needs when it runs.
 """
 
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated
 
@@ -45,6 +46,24 @@ def info(
     _run(operation)
 
 
+def _parse_nodata(value: str) -> Decimal:
+    try:
+        return Decimal(value)
+    except InvalidOperation as error:
+        raise typer.BadParameter("Expected a numeric no-data value.") from error
+
+
+InputNoData = Annotated[
+    Decimal | None,
+    typer.Option(
+        "--nodata",
+        parser=_parse_nodata,
+        metavar="VALUE",
+        help="Treat this value as missing in every input, replacing each GeoTIFF's no-data value.",
+    ),
+]
+
+
 @app.command("tif2map")
 def tif2map_command(
     inputs: Annotated[
@@ -66,6 +85,7 @@ def tif2map_command(
             "--all-nodata", help="What to do with an all-no-data raster: error, warn or skip."
         ),
     ] = "error",
+    nodata: InputNoData = None,
 ) -> None:
     """Convert GeoTIFF files to PCRaster maps."""
     from .._deps import require_runtime_deps
@@ -75,7 +95,9 @@ def tif2map_command(
     from .conversions import tif2map
 
     for path in _run(
-        lambda: tif2map(inputs, output_dir, ValueScale(value_scale), AllNoDataPolicy(all_nodata))
+        lambda: tif2map(
+            inputs, output_dir, ValueScale(value_scale), AllNoDataPolicy(all_nodata), nodata=nodata
+        )
     ):
         print(path)
 
@@ -113,6 +135,7 @@ def tif2mapseries_command(
     first_step: Annotated[
         int, typer.Option("--first-step", min=1, help="Step number of the first file.")
     ] = 1,
+    nodata: InputNoData = None,
 ) -> None:
     """Convert a directory of GeoTIFF files to a PCRaster map series."""
     from .._deps import require_runtime_deps
@@ -130,6 +153,7 @@ def tif2mapseries_command(
             ValueScale(value_scale),
             AllNoDataPolicy(all_nodata),
             first_step,
+            nodata=nodata,
         )
     ):
         print(path)
