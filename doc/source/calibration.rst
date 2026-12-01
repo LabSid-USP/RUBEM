@@ -754,7 +754,7 @@ behaving differently from the others, for a candidate that is not the best one.
 
    Choose an empty directory for a new search. RUBEM refuses an existing
    checkpoint, provenance file or evaluation records. To continue the same
-   search in its original directory, see `An interrupted run`_. Output files
+   search from its saved directory, see `An interrupted run`_. Output files
    must have different paths from the input configuration and observations.
 
 An interrupted run
@@ -799,13 +799,16 @@ directory. For example, after interrupting the first command, run the second:
 The Python equivalent is ``CalibrationSettings(resume=True)``. Resume requires
 a completed generation, its :file:`population.json`, the original provenance
 and the evaluation records. Reuse the original configuration, observations and
-model inputs. RUBEM checks the paths and contents of the configuration and
-observations. Keep referenced rasters and other model data unchanged.
+model inputs. You may move the run directory and the two input files. RUBEM
+checks the SHA-256 hashes of the configuration and observations. Make sure all
+paths in the configuration still resolve to the same rasters and other model
+data. RUBEM does not hash those files.
 
-Repeat the original search options. You can change ``--workers`` and the total
+Repeat the original search options. You can change ``--temp-dir``, ``--workers`` and the total
 generation target, ``--maxiter``. Omitting the target or seed reuses the saved
 value. For example, resuming generation 12 with a total target of 50 allows
-38 more generations. A target below the saved generation is refused.
+38 more generations. The target must exceed the saved generation. If the saved budget is
+exhausted, increase ``--maxiter`` to continue.
 
 SciPy re-evaluates the feasible checkpoint members before evolving the
 population. Budget for that extra population of model runs. The random

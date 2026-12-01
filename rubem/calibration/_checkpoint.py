@@ -73,19 +73,23 @@ class PopulationCheckpoint:
             raise ValueError(f"Invalid population checkpoint {path}: {error}") from error
 
     def check_settings(self, settings: dict[str, Any], inputs: dict[str, Any]) -> None:
-        """Only the worker count and total generation budget may change between attempts."""
+        """Validate search settings and input contents independently of their location."""
         for name, value in settings.items():
-            if name not in ("maxiter", "workers") and (
+            if name not in ("maxiter", "workers", "temp_dir") and (
                 name not in self.settings or self.settings[name] != value
             ):
                 raise ValueError(f"Cannot resume: {name} differs from the population checkpoint.")
-        if self.inputs != inputs:
+        if not isinstance(self.inputs, dict) or any(
+            not isinstance(self.inputs.get(name), dict)
+            or self.inputs[name].get("sha256") != entry["sha256"]
+            for name, entry in inputs.items()
+        ):
             raise ValueError(
                 "Cannot resume: configuration or observed series differs from the checkpoint."
             )
-        if settings["maxiter"] < self.generation:
+        if settings["maxiter"] <= self.generation:
             raise ValueError(
-                f"Cannot resume with maxiter below saved generation {self.generation}."
+                f"Cannot resume: increase maxiter above saved generation {self.generation}."
             )
         # SciPy's scaling from the unit interval can round an endpoint by a few ulps.
         lower, upper = np.asarray(list(settings["bounds"].values())).T

@@ -2288,6 +2288,50 @@ class TestPopulationCheckpoint:
         assert Path(summary["artifacts"]["population_json"]) == directory / "population.json"
         assert "population_json" in summary["artifacts"]
 
+    @pytest.mark.integration
+    def test_identical_inputs_and_run_history_can_move(self, interrupted_run, tmp_path):
+        dataset, _, _ = interrupted_run
+        moved = tmp_path / "moved"
+        moved.mkdir()
+        run_dir = dataset.run_dir.rename(moved / "calibration")
+        config = dataset.config_file.rename(moved / "config.json")
+        observed = dataset.observed.rename(moved / "flow.csv")
+        provenance = (run_dir / "provenance.json").read_bytes()
+        result = calibrate(
+            config,
+            observed,
+            run_dir,
+            dataset.settings(**_checkpoint_overrides(resume=True, temp_dir=str(moved / "temp"))),
+        )
+        assert result.generations == 3
+        assert (run_dir / "provenance.json").read_bytes() == provenance
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("input_name", ["config_file", "observed"])
+    def test_changed_input_bytes_refuse_resume(self, interrupted_run, input_name, no_pool):
+        dataset, _, _ = interrupted_run
+        path = getattr(dataset, input_name)
+        with path.open("ab") as stream:
+            stream.write(b"\n")
+        with pytest.raises(CalibrationError, match="configuration or observed series differs"):
+            dataset.calibrate(**_checkpoint_overrides(resume=True))
+        assert no_pool == []
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("target", [None, 1])
+    def test_exhausted_budget_preserves_artifacts(self, dataset, monkeypatch, target):
+        _install_cheap_evaluations(monkeypatch)
+        dataset.calibrate(**_checkpoint_overrides(maxiter=1))
+        monkeypatch.setattr(runner, "_pool", _forbid_search)
+
+        def artifacts():
+            return {p: p.read_bytes() for p in dataset.run_dir.rglob("*") if p.is_file()}
+
+        before = artifacts()
+        with pytest.raises(CalibrationError, match="increase.*maxiter"):
+            dataset.calibrate(**_checkpoint_overrides(resume=True, maxiter=target))
+        assert artifacts() == before
+
     @pytest.mark.unit
     @pytest.mark.parametrize(
         "case",
@@ -2325,7 +2369,7 @@ class TestPopulationCheckpoint:
             message = "evaluation records are missing"
         elif case == "maxiter":
             overrides["maxiter"] = 0
-            message = "maxiter below saved generation"
+            message = "increase maxiter above saved generation"
         elif case == "occupied":
             overrides = {}
             message = "already holds"
