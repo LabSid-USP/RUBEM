@@ -1658,6 +1658,13 @@ def _report_observed_coverage(
         )
 
 
+def _station_statistics(measured: dict[str, Any]) -> dict[str, Any]:
+    """Recover KGE when a legacy station record carries its source statistics."""
+    if "kge" not in measured and "mean_observed" in measured:
+        return asdict(StationMetrics(**measured).with_kge())
+    return measured
+
+
 def _write_stations_csv(
     path: Path,
     station_metrics: dict[str, Any],
@@ -1676,10 +1683,7 @@ def _write_stations_csv(
         writer = csv.writer(table, delimiter=STATION_SEPARATOR)
         writer.writerow(STATION_COLUMNS)
         for station in sorted(station_metrics):
-            measured = station_metrics[station] or {}
-            # A winning record from an NSE-only checkpoint stores the source statistics.
-            if "kge" not in measured and "mean_observed" in measured:
-                measured = asdict(StationMetrics(**measured).with_kge())
+            measured = _station_statistics(station_metrics[station] or {})
             writer.writerow(
                 [
                     station,
@@ -1961,8 +1965,8 @@ def _valid_resume_record(record: dict[str, Any], identifier: str, efficiency: st
         ):
             return False
         try:
-            StationMetrics(**measured)
-        except TypeError:
+            _station_statistics(measured)
+        except (TypeError, ValueError, OverflowError):
             return False
     return True
 
