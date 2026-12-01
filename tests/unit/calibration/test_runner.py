@@ -1,6 +1,7 @@
 """The calibration runner: a small deterministic differential evolution and its artifacts."""
 
 import csv
+import functools
 import inspect
 import json
 import logging
@@ -559,6 +560,18 @@ def _provenance(run_dir):
 
 class TestProvenance:
     @pytest.mark.unit
+    def test_names_for_wrapped_and_moduleless_strategies(self):
+        class Strategy:
+            def __call__(self, candidate, population, rng=None):
+                return population[candidate]
+
+        assert runner._strategy_name(Strategy()) == f"{Strategy.__module__}.{Strategy.__qualname__}"
+        Strategy.__module__ = None
+        assert runner._strategy_name(functools.partial(Strategy())) == (
+            f"functools.partial({Strategy.__qualname__})"
+        )
+
+    @pytest.mark.unit
     def test_a_callable_strategy_runs_and_is_recorded_by_name(self, dataset):
         candidates = []
 
@@ -678,9 +691,10 @@ class TestFailures:
         assert not dataset.run_dir.exists()
 
     @pytest.mark.unit
-    def test_the_temp_directory_cannot_claim_the_provenance_path(self, dataset):
-        with pytest.raises(CalibrationError, match="provenance path"):
-            dataset.calibrate(temp_dir=str(dataset.run_dir / "provenance.json" / "scratch"))
+    @pytest.mark.parametrize("filename", ["provenance.json", "observed.csv", "result.json"])
+    def test_the_temp_directory_cannot_claim_an_output_file(self, dataset, filename):
+        with pytest.raises(CalibrationError, match=filename):
+            dataset.calibrate(temp_dir=str(dataset.run_dir / filename / "scratch"))
 
         assert not dataset.run_dir.exists()
 

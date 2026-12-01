@@ -350,7 +350,8 @@ describe the method and are fixed.
    offsets. Fewer generations is what matters when one evaluation is a full
    simulation. RUBEM checks the strategy name before creating the run artifacts.
    Library callers can also pass a SciPy-compatible callable. The settings record
-   its qualified name (the type name for callable instances). To repeat such a
+   its qualified name, or its type name for a callable instance. A
+   ``functools.partial`` also identifies the callable it wraps. To repeat such a
    run, supply the original callable and its configuration.
 
 ``--init`` (default ``sobol``)

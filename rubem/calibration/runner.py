@@ -521,15 +521,29 @@ def calibrate(
 
     resolved_settings = _settings_document(settings, space, workers, temp_dir)
     provenance_json = run_directory / PROVENANCE_JSON
+    observed_csv = run_directory / OBSERVED_CSV
+    evaluations_csv = run_directory / EVALUATIONS_CSV
+    result_json = run_directory / RESULT_JSON
+    calibrated_config = run_directory / f"{config_file.stem}-calibrated.json"
+    stations_csv = run_directory / STATIONS_CSV
+    best_series = run_directory / f"best_{settings.variable}.csv"
     occupied = (
         f"Cannot create {provenance_json}: the file already exists. Choose an empty run directory."
     )
     if provenance_json.exists() or provenance_json.is_symlink():
         raise CalibrationError(occupied)
-    if temp_dir.resolve().is_relative_to(provenance_json.resolve()):
-        raise CalibrationError(
-            f"The temporary directory cannot use the provenance path {provenance_json}."
-        )
+    scratch = temp_dir.resolve()
+    for artifact in (
+        provenance_json,
+        observed_csv,
+        evaluations_csv,
+        result_json,
+        calibrated_config,
+        stations_csv,
+        best_series,
+    ):
+        if scratch.is_relative_to(artifact.resolve()) or artifact.is_dir():
+            raise CalibrationError(f"The output file {artifact} cannot be used as a directory.")
     temp_dir.mkdir(parents=True, exist_ok=True)
     evaluations_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -546,7 +560,6 @@ def calibrate(
 
     if drawn:
         progress.info("Seed: %d (drawn, none was given)", seed)
-    observed_csv = run_directory / OBSERVED_CSV
     _write_observed_csv(observed_csv, observed, compared_steps, settings.stations)
     _report_observed_coverage(observed, compared_steps, settings.stations)
     context = EvaluationContext(
@@ -597,7 +610,6 @@ def calibrate(
     }
     if constraint is not None:
         arguments["constraints"] = constraint
-    evaluations_csv = run_directory / EVALUATIONS_CSV
     try:
         try:
             optimum = differential_evolution(
@@ -646,10 +658,6 @@ def calibrate(
 
     best_parameters = space.to_parameters(optimum.x)
     best_objective = float(optimum.fun)
-    result_json = run_directory / RESULT_JSON
-    calibrated_config = run_directory / f"{config_file.stem}-calibrated.json"
-    stations_csv = run_directory / STATIONS_CSV
-    best_series = run_directory / f"best_{settings.variable}.csv"
     _write_stations_csv(stations_csv, best.get("station_metrics") or {}, settings.stations)
     _write_calibrated_config(calibrated_config, configuration, file_v1, best_parameters)
     _write_best_series(
@@ -1392,6 +1400,18 @@ def _write_result_json(
     path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
 
 
+def _strategy_name(strategy: str | Callable[..., np.ndarray]) -> str:
+    """Identify the strategy in JSON without serializing user code or state."""
+    if isinstance(strategy, str):
+        return strategy
+    if isinstance(strategy, functools.partial):
+        return f"functools.partial({_strategy_name(strategy.func)})"
+    if not getattr(strategy, "__qualname__", None):
+        strategy = type(strategy)
+    module = getattr(strategy, "__module__", None)
+    return f"{module}.{strategy.__qualname__}" if module else strategy.__qualname__
+
+
 def _settings_document(
     settings: CalibrationSettings, space: DecisionSpace, workers: int, temp_dir: Path
 ) -> dict[str, Any]:
@@ -1404,12 +1424,6 @@ def _settings_document(
     application settings narrowed by whatever the caller asked for.
     """
     init = settings.init if isinstance(settings.init, str) else np.asarray(settings.init).tolist()
-    strategy = settings.strategy
-    if callable(strategy):
-        kind = type(strategy)
-        module = getattr(strategy, "__module__", kind.__module__)
-        name = getattr(strategy, "__qualname__", kind.__qualname__)
-        strategy = f"{module}.{name}"
     return {
         "variable": settings.variable,
         "spinup_steps": settings.spinup_steps,
@@ -1419,7 +1433,7 @@ def _settings_document(
         "workers": workers,
         "temp_dir": str(temp_dir),
         "init": init,
-        "strategy": strategy,
+        "strategy": _strategy_name(settings.strategy),
         "mutation": list(settings.mutation),
         "recombination": settings.recombination,
         "polish": settings.polish,
