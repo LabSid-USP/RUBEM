@@ -81,7 +81,7 @@ from ..configuration.model_configuration_file_v1 import (
 )
 from . import InitMethod
 from ._checkpoint import PopulationCheckpoint, file_digest
-from ._provenance import lock_provenance, write_provenance
+from ._provenance import PROVENANCE_LOCK, lock_provenance, write_provenance
 from ._worker import _INADMISSIBLE_ERROR, EvaluationContext, evaluate, simulate_best
 from .objective import INADMISSIBLE_OBJECTIVE, Series, align_series, read_series, valid_mask
 from .parameters import (
@@ -679,6 +679,7 @@ def _calibrate(
 
     for artifact in (
         population_json,
+        run_directory / PROVENANCE_LOCK,
         evaluations_dir,
         provenance_json,
         observed_csv,
@@ -717,6 +718,12 @@ def _calibrate(
             directory.mkdir(parents=True, exist_ok=True)
         except OSError as error:
             raise CalibrationError(f"Cannot create directory {directory}: {error}") from error
+    try:
+        resources.enter_context(lock_provenance(provenance_json))
+    except (OSError, ValueError) as error:
+        raise CalibrationError(
+            f"Cannot lock calibration directory {run_directory}: {error}"
+        ) from error
     checkpoint = None
     previous_records: dict[Path, dict[str, Any]] = {}
     previous_best = None
@@ -724,7 +731,6 @@ def _calibrate(
     discarded_probes: set[str] = set()
     if settings.resume:
         try:
-            resources.enter_context(lock_provenance(provenance_json))
             checkpoint = PopulationCheckpoint.read(
                 population_json, space, file_digest(provenance_json)
             )
@@ -771,7 +777,6 @@ def _calibrate(
                 settings=resolved_settings,
                 argv=argv,
             )
-            resources.enter_context(lock_provenance(provenance_json))
         except FileExistsError as error:
             raise CalibrationError(occupied) from error
     remaining = target - resumed_from
@@ -1758,22 +1763,25 @@ def _verified_records(
     paths: set[Path], checkpoint: PopulationCheckpoint, digests: dict[str, str]
 ) -> dict[Path, dict[str, Any]]:
     """Verify checkpoint-era records and include later work from a partial generation."""
+    if checkpoint.record_digests.keys() - {p.stem for p in paths}:
+        raise CalibrationError("Cannot resume: evaluation records are missing.")
     records = {}
     for path in paths:
         record = _read_record(path, digests)
-        if record is not None:
-            records[path] = record
-    if len(records) != len(paths) or not checkpoint.record_digests.items() <= digests.items():
-        raise CalibrationError(
-            "Cannot resume: evaluation records are missing, altered or unreadable."
-        )
-    if any(
-        record.get("id") not in digests
-        or not isinstance(record.get("parameters"), dict)
-        or not isinstance(record.get("objective"), (float, int))
-        for record in records.values()
-    ):
-        raise CalibrationError("Cannot resume: incomplete evaluation record.")
+        if record is None:
+            raise CalibrationError("Cannot resume: unreadable evaluation record.")
+        if (
+            path.stem in checkpoint.record_digests
+            and checkpoint.record_digests[path.stem] != digests[path.stem]
+        ):
+            raise CalibrationError("Cannot resume: altered evaluation record.")
+        if (
+            record.get("id") != path.stem
+            or not isinstance(record.get("parameters"), dict)
+            or not isinstance(record.get("objective"), (float, int))
+        ):
+            raise CalibrationError("Cannot resume: incomplete evaluation record.")
+        records[path] = record
     return records
 
 

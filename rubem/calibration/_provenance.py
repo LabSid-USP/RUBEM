@@ -12,6 +12,8 @@ from typing import Any
 
 from .. import __version__
 
+PROVENANCE_LOCK = ".provenance.json.lock"
+
 
 def _source(package: Path) -> dict[str, str | bool | None] | None:
     """Describe the checkout only if Git tracks the imported package."""
@@ -92,18 +94,24 @@ def write_provenance(
 @contextmanager
 def lock_provenance(path: Path) -> Generator[None, None, None]:
     """Keep a single search in the directory; the OS releases the lock on process exit."""
-    with path.open("rb") as stream:
+    # Windows byte-range locks can block readers of the provenance document.
+    # Keep the separate lock file so all contenders lock the same file.
+    lock_path = path.with_name(PROVENANCE_LOCK)
+    with lock_path.open("a+b") as stream:
         try:
             if os.name == "nt":
                 import msvcrt
 
-                # Lock one byte beyond the immutable document so readers can still open it.
-                stream.seek(0, os.SEEK_END)
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBRLCK, 1)
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
 
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
-            raise ValueError(f"Cannot lock {path} for this calibration: {error}") from error
-        yield
+            raise ValueError(f"Cannot lock {lock_path} for this calibration: {error}") from error
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)

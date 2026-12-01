@@ -1,8 +1,10 @@
+import hashlib
 import shutil
 import subprocess
 
 import pytest
 
+from rubem.calibration._checkpoint import file_digest
 from rubem.calibration._provenance import _source, lock_provenance, write_provenance
 
 
@@ -68,8 +70,17 @@ def test_unserializable_metadata_leaves_the_destination_available(tmp_path):
 def test_one_calibration_owns_the_directory_until_its_provenance_is_unlocked(tmp_path):
     path = tmp_path / "provenance.json"
     path.write_text("{}", encoding="utf-8")
-    with lock_provenance(path):
+    digest = hashlib.sha256(b"{}").hexdigest()
+
+    with pytest.raises(RuntimeError, match="Search interrupted"), lock_provenance(path):
+        assert path.read_text(encoding="utf-8") == "{}"
+        assert file_digest(path) == digest
         with pytest.raises(ValueError, match="Cannot lock"), lock_provenance(path):
             pytest.fail("Overlapping calibrations acquired the same directory")
+        raise RuntimeError("Search interrupted")
+
+    # Keep reusing the same file so all contenders lock the same filesystem entry.
+    lock_path = tmp_path / ".provenance.json.lock"
+    assert lock_path.is_file()
     with lock_provenance(path):
-        assert path.read_text(encoding="utf-8") == "{}"
+        assert file_digest(path) == digest

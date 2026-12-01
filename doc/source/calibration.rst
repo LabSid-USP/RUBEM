@@ -788,8 +788,11 @@ If every recorded evaluation failed, the table contains the errors and there
 is no best candidate to summarize. If no evaluation was recorded,
 :file:`evaluations.csv` contains only its header.
 
-To resume, repeat the original command with ``--resume`` and the same run
-directory. For example, after interrupting the first command, run the second:
+One calibration at a time can own a run directory. Leave the hidden
+:file:`.provenance.json.lock` file in place. The operating system releases the
+lock when the calibration process exits.
+
+To resume, pass ``--resume`` and the directory containing the checkpoint. For example, after interrupting the first command, run the second:
 
 .. code-block:: console
 

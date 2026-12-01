@@ -1160,7 +1160,8 @@ class TestFailures:
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
-        "input_name", ["result.json", "stations.csv", "observed.csv", "evaluations"]
+        "input_name",
+        ["result.json", "stations.csv", "observed.csv", "evaluations", ".provenance.json.lock"],
     )
     def test_a_run_artifact_cannot_overwrite_an_input(self, dataset, input_name):
         dataset.run_dir.mkdir()
