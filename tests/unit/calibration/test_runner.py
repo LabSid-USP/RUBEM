@@ -1795,6 +1795,19 @@ def _record_then_raise(error, *, generation=0, failed_only=False):
 
 class TestInterruptedSearch:
     @pytest.mark.unit
+    def test_zero_generation_search_recovers_initial_evaluations_before_polishing(
+        self, dataset, monkeypatch
+    ):
+        monkeypatch.setattr(
+            scipy_optimize, "differential_evolution", _record_then_raise(KeyboardInterrupt())
+        )
+        with pytest.raises(KeyboardInterrupt):
+            dataset.calibrate(maxiter=0, polish=True)
+        summary = json.loads((dataset.run_dir / "result.json").read_bytes())
+        assert summary["nit"] == 0
+        assert summary["best_objective"] == 5625000.0
+
+    @pytest.mark.unit
     @pytest.mark.parametrize(
         ("error", "termination", "expected", "generation"),
         [

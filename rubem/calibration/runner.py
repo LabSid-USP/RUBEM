@@ -937,7 +937,10 @@ def _calibrate(
     except BaseException as error:
         saved = ""
         try:
-            if settings.polish and (callback.generations or not target):
+            could_be_polishing = callback.generations > resumed_from or (
+                remaining == 0 and callback.batch_size is not None
+            )
+            if settings.polish and could_be_polishing:
                 # Until SciPy returns, only evaluations seen before polishing are eligible.
                 discarded_probes.update(
                     p.stem for p in _record_paths(evaluations_dir) - callback.seen
