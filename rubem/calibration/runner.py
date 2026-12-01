@@ -765,7 +765,8 @@ def calibrate(
     )
     if table_error is not None:
         raise CalibrationError(
-            f"Could not confirm the final checkpoint for {evaluations_csv}. "
+            f"Could not confirm the final checkpoint for {evaluations_csv}."
+            f"{_open_file_hint(table_error)} "
             f"The evaluation records are in {evaluations_dir} and the best candidate is in {result_json}."
         ) from table_error
     _write_best_series(
@@ -1401,13 +1402,27 @@ def _record_order(record: dict[str, Any]) -> tuple[tuple[float, ...], str]:
     return values, str(record.get("id", ""))
 
 
+def _open_file_hint(error: OSError) -> str:
+    """Suggest closing the table when Windows denies its replacement."""
+    if (
+        isinstance(error, PermissionError)
+        and getattr(error, "winerror", None) is not None
+        and error.filename2 is not None
+    ):
+        return " If the CSV is open in another program, close it so Windows can replace the table."
+    return ""
+
+
 def _checkpoint_evaluations(path: Path, records: list[dict[str, Any]]) -> OSError | None:
     """Report a checkpoint error without interrupting the search or its recovery."""
     try:
         _write_evaluations_csv(path, records)
     except OSError as error:
         logger.warning(
-            "Could not checkpoint %s: %s. Worker records are in evaluations/.", path, error
+            "Could not checkpoint %s: %s.%s Worker records are in evaluations/.",
+            path,
+            error,
+            _open_file_hint(error),
         )
         return error
     return None

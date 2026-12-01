@@ -566,6 +566,16 @@ class TestProgress:
         assert [row["id"] for row in read_evaluations(table)] == ["completed", "pending"]
 
     @pytest.mark.unit
+    def test_open_file_hint_ignores_unrelated_checkpoint_errors(self):
+        staging_denied = PermissionError(errno.EACCES, "Access denied", "staging")
+        staging_denied.winerror = 5
+        assert runner._open_file_hint(staging_denied) == ""
+
+        posix_denied = PermissionError(errno.EACCES, "Access denied", "staged", None, "table")
+        assert runner._open_file_hint(posix_denied) == ""
+        assert runner._open_file_hint(OSError(errno.ENOSPC, "Disk full")) == ""
+
+    @pytest.mark.unit
     @pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="requires directory fsync")
     @pytest.mark.parametrize("directory_error", [errno.EINVAL, errno.EBADF, errno.EIO])
     def test_checkpoint_syncs_the_file_before_publication_and_the_directory_afterwards(
@@ -1642,7 +1652,13 @@ class TestInterruptedSearch:
 
         def lock_existing_table(path, target):
             if target == table and table.exists():
-                raise PermissionError("table is locked")
+                if os.name == "nt":
+                    with table.open("rb"):
+                        return replace(path, target)
+                # Reproduce the Windows replacement error on other CI platforms.
+                error = PermissionError(errno.EACCES, "Access denied", path, None, target)
+                error.winerror = 5
+                raise error
             return replace(path, target)
 
         monkeypatch.setattr(Path, "replace", lock_existing_table)
@@ -1656,8 +1672,13 @@ class TestInterruptedSearch:
             with pytest.raises(CalibrationError, match="best candidate") as caught:
                 dataset.calibrate(maxiter=0)
             assert isinstance(caught.value.__cause__, PermissionError)
+            assert "close it so Windows can replace the table" in str(caught.value)
 
-        assert "table is locked" in caplog.text
+        assert any(
+            "Could not checkpoint" in record.getMessage()
+            and "close it so Windows can replace the table" in record.getMessage()
+            for record in caplog.records
+        )
         assert read_evaluations(table) == []
         summary = json.loads((dataset.run_dir / "result.json").read_text())
         assert "evaluations_csv" not in summary["artifacts"]

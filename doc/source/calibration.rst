@@ -736,9 +736,12 @@ Recovery after a power loss depends on the filesystem and backing storage.
 
 When the search returns or raises an exception, the runner updates the table
 with the remaining records. If a checkpoint write fails, the runner logs a
-warning and retries at the next update. If the final update fails, the
-runner still saves a usable best candidate. Its summary links to the worker
-records in ``artifacts.evaluations_dir`` and omits ``artifacts.evaluations_csv``.
+warning and retries at the next update. On Windows, opening
+:file:`evaluations.csv` in a spreadsheet viewer can block its replacement.
+Close the CSV in that program to allow the next update. If the final update
+fails, the runner still saves a usable best candidate. Its summary links to
+the worker records in ``artifacts.evaluations_dir`` and omits
+``artifacts.evaluations_csv``.
 
 On a search exception, if any evaluation produced a usable objective, the
 runner writes :file:`result.json`, :file:`stations.csv` and
