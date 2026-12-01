@@ -717,24 +717,38 @@ behaving differently from the others, for a candidate that is not the best one.
 .. warning::
 
    Use a fresh run directory for each calibration. Output files must have
-   different paths from the input configuration and observations. RUBEM refuses a directory
-   that already contains :file:`provenance.json` or evaluation records. This
-   preserves the original settings even if the search stopped before its first
-   evaluation.
+   different paths from the input configuration and observations. RUBEM refuses
+   a directory that already contains :file:`provenance.json` or evaluation
+   records. This preserves the original settings even if the search stopped
+   before its first evaluation.
 
 An interrupted run
 ``````````````````
 
-When the search ends early, the runner consolidates any recorded evaluations
-into :file:`evaluations.csv`. If at least one evaluation produced a usable
-objective, it writes :file:`result.json`, :file:`stations.csv` and
+Before the search starts, the runner creates :file:`evaluations.csv` with
+its column headers. After each generation, it atomically replaces the table
+with all evaluations recorded so far. If the parent process is killed, the
+last published table remains available. Evaluations completed since that
+update can be found in :file:`evaluations/`. A hidden staging directory
+left by an abrupt stop may hold an unfinished copy. The runner flushes the
+CSV to storage before replacement and syncs the run directory where supported.
+Recovery after a power loss depends on the filesystem and backing storage.
+
+When the search returns or raises an exception, the runner updates the table
+with the remaining records. If a checkpoint write fails, the runner logs a
+warning and retries at the next update. If the final update fails, the
+worker records remain available and the runner still saves a usable best
+candidate.
+
+On a search exception, if any evaluation produced a usable objective, the
+runner writes :file:`result.json`, :file:`stations.csv` and
 :file:`<config>-calibrated.json` from the best record. The recovery log names
 the saved table and summary. Recovery uses the recorded parameters and station
 metrics, so it skips the model re-run and omits ``best_series`` from the summary.
 
 If every recorded evaluation failed, the table contains the errors and there
-is no best candidate to summarize. If no evaluation was recorded, only the
-pre-search files :file:`observed.csv` and :file:`provenance.json` remain.
+is no best candidate to summarize. If no evaluation was recorded,
+:file:`evaluations.csv` contains only its header.
 For another attempt, use a new run directory. When a calibrated configuration
 was recovered, pass it with ``-c`` to start from those parameters.
 

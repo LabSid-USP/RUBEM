@@ -37,7 +37,9 @@ Added
   and software environment before the search starts, including for interrupted
   runs. Completed runs link to it from :file:`result.json`
   (`#358 <https://github.com/LabSid-USP/RUBEM/issues/358>`__).
-- Interrupted or failed calibration searches now save the best recorded
+- Calibrations now publish :file:`evaluations.csv` before the search and
+  refresh it atomically after each generation.
+  Interrupted or failed calibration searches save the best recorded
   parameters, station metrics and calibrated configuration. The new
   ``termination`` field in :file:`result.json` identifies how the search
   ended. A finished search also preserves its summary if the final model

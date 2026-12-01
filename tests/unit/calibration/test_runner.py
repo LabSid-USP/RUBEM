@@ -1,6 +1,7 @@
 """The calibration runner: a small deterministic differential evolution and its artifacts."""
 
 import csv
+import errno
 import functools
 import inspect
 import json
@@ -9,6 +10,7 @@ import multiprocessing
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 from concurrent.futures import ProcessPoolExecutor
@@ -113,6 +115,20 @@ class Dataset:
 def read_evaluations(path):
     with path.open(encoding="utf-8", newline="") as table:
         return list(csv.DictReader(table))
+
+
+def interrupt_artifact_write(monkeypatch, filename):
+    """Simulate a short write followed by an I/O error at the artifact's actual path."""
+    open_path = Path.open
+
+    def fail_write(path, mode="r", *args, **kwargs):
+        if path.name == filename and "w" in mode:
+            with open_path(path, mode, *args, **kwargs) as stream:
+                stream.write("partial output")
+            raise OSError("artifact write failed")
+        return open_path(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_write)
 
 
 def read_station_table(path):
@@ -487,7 +503,94 @@ class TestProgress:
         # SciPy reads the signature of the callback: only a callback whose one
         # parameter is called ``intermediate_result`` is given the result of the
         # generation, any other is called with the old ``(x, convergence)`` pair.
-        assert set(inspect.signature(_Progress(Path())).parameters) == {"intermediate_result"}
+        assert set(
+            inspect.signature(_Progress(Path("evaluations"), Path("evaluations.csv"))).parameters
+        ) == {"intermediate_result"}
+
+    @pytest.mark.unit
+    def test_the_first_generation_checkpoints_evaluations_before_the_search_returns(
+        self, dataset, monkeypatch
+    ):
+        table = dataset.run_dir / "evaluations.csv"
+
+        def search(function, search_bounds, **kwargs):
+            context = function.keywords["context"]
+            directory = Path(context.evaluations_dir)
+            for index, objective in ((1, 3.0), (0, 1.0)):
+                record = {
+                    "id": f"candidate-{index}",
+                    "parameters": context.space.to_parameters(INIT[index]),
+                    "objective": objective,
+                    "nse": 0.75,
+                }
+                (directory / f"{index}.json").write_text(json.dumps(record), encoding="utf8")
+
+            stop = kwargs["callback"](
+                intermediate_result=scipy_optimize.OptimizeResult(nit=1, fun=1.0)
+            )
+            assert stop is False
+
+            rows = read_evaluations(table)
+            assert [(row["id"], float(row["objective"])) for row in rows] == [
+                ("candidate-0", 1.0),
+                ("candidate-1", 3.0),
+            ]
+            assert [float(row["alpha"]) for row in rows] == INIT[:2, 0].tolist()
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(scipy_optimize, "differential_evolution", search)
+        with pytest.raises(KeyboardInterrupt):
+            dataset.calibrate()
+
+    @pytest.mark.unit
+    def test_a_failed_evaluations_update_preserves_the_previous_checkpoint(
+        self, tmp_path, monkeypatch
+    ):
+        table = tmp_path / "evaluations.csv"
+        completed = {"id": "completed", "objective": 1.0}
+        runner._write_evaluations_csv(table, [completed])
+        previous = table.read_bytes()
+
+        evaluations = tmp_path / "evaluations"
+        evaluations.mkdir()
+        for record in (completed, {"id": "pending", "objective": 2.0}):
+            (evaluations / f"{record['id']}.json").write_text(json.dumps(record))
+        callback = _Progress(evaluations, table)
+        with monkeypatch.context() as locked:
+            interrupt_artifact_write(locked, table.name)
+            assert callback(scipy_optimize.OptimizeResult(fun=1.0, nit=2)) is False
+
+        assert table.read_bytes() == previous
+        assert not list(tmp_path.glob(".evaluations.csv-*"))
+        callback(scipy_optimize.OptimizeResult(fun=1.0, nit=3))
+        assert [row["id"] for row in read_evaluations(table)] == ["completed", "pending"]
+
+    @pytest.mark.unit
+    @pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="requires directory fsync")
+    @pytest.mark.parametrize("directory_error", [errno.EINVAL, errno.EIO])
+    def test_checkpoint_syncs_the_file_before_publication_and_the_directory_afterwards(
+        self, tmp_path, monkeypatch, directory_error
+    ):
+        table = tmp_path / "evaluations.csv"
+        synced = []
+
+        def sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                assert table.is_file()
+                synced.append("directory")
+                raise OSError(directory_error, "directory sync")
+            assert not table.exists()
+            assert os.fstat(fd).st_size > 0
+            synced.append("file")
+
+        monkeypatch.setattr(os, "fsync", sync)
+        if directory_error == errno.EINVAL:
+            runner._write_evaluations_csv(table, [])
+        else:
+            with pytest.raises(OSError) as caught:
+                runner._write_evaluations_csv(table, [])
+            assert caught.value.errno == directory_error
+        assert synced == ["file", "directory"]
 
     @pytest.mark.unit
     def test_the_callback_logs_the_generation_and_lets_the_search_go_on(
@@ -496,7 +599,7 @@ class TestProgress:
         evaluations = tmp_path / "evaluations"
         evaluations.mkdir()
         (evaluations / "one.json").write_text("{}", encoding="utf8")
-        callback = _Progress(evaluations)
+        callback = _Progress(evaluations, tmp_path / "evaluations.csv")
 
         stop = callback(scipy_optimize.OptimizeResult(fun=12.5, nit=3))
 
@@ -522,7 +625,9 @@ class TestProgress:
                 encoding="utf8",
             )
 
-        _Progress(evaluations)(scipy_optimize.OptimizeResult(fun=1.0, nit=2))
+        _Progress(evaluations, tmp_path / "evaluations.csv")(
+            scipy_optimize.OptimizeResult(fun=1.0, nit=2)
+        )
 
         # SciPy reports the objective; the efficiency behind it is read from
         # the records, which is where the workers write it.
@@ -634,7 +739,6 @@ class TestProvenance:
         assert (dataset.run_dir / "observed.csv").is_file()
         assert (dataset.run_dir / "provenance.json").is_file()
         assert not (dataset.run_dir / "result.json").exists()
-        assert not (dataset.run_dir / "evaluations.csv").exists()
 
         import datetime
 
@@ -739,14 +843,16 @@ class TestFailures:
         assert not dataset.run_dir.exists()
 
     @pytest.mark.unit
-    def test_provenance_cannot_overwrite_the_configuration(self, dataset, progress_log):
+    @pytest.mark.parametrize("input_attribute", ["config_file", "observed"])
+    def test_provenance_cannot_overwrite_an_input(self, dataset, progress_log, input_attribute):
         dataset.run_dir.mkdir()
         path = dataset.run_dir / "provenance.json"
-        original = dataset.config_file.read_bytes()
+        original = getattr(dataset, input_attribute).read_bytes()
         path.write_bytes(original)
+        setattr(dataset, input_attribute, path)
 
-        with pytest.raises(CalibrationError, match="Choose an empty run directory"):
-            calibrate(path, dataset.observed, dataset.run_dir, dataset.settings(seed=None))
+        with pytest.raises(CalibrationError, match="would overwrite an input file"):
+            dataset.calibrate(seed=None)
 
         assert path.read_bytes() == original
         assert list(dataset.run_dir.iterdir()) == [path]
@@ -811,7 +917,7 @@ class TestFailures:
             dataset.calibrate()
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("input_name", ["result.json", "stations.csv"])
+    @pytest.mark.parametrize("input_name", ["result.json", "stations.csv", "observed.csv"])
     def test_a_run_artifact_cannot_overwrite_an_input(self, dataset, input_name):
         dataset.run_dir.mkdir()
         source = dataset.run_dir / input_name
@@ -1402,14 +1508,15 @@ def _record_then_raise(error, *, generation=0, failed_only=False):
             }
             (directory / "initial.json").write_text(json.dumps(other), encoding="utf8")
             (directory / "deadbeef.json").write_text(json.dumps(record), encoding="utf8")
-        failed = {**record, "id": "failed", "nse": None, "error": "simulation failed"}
-        (directory / "failed.json").write_text(json.dumps(failed), encoding="utf8")
         if generation:
             kwargs["callback"](
                 intermediate_result=scipy_optimize.OptimizeResult(
                     nit=generation, fun=record["objective"]
                 )
             )
+        # This record belongs to the incomplete generation after the last checkpoint.
+        failed = {**record, "id": "failed", "nse": None, "error": "simulation failed"}
+        (directory / "failed.json").write_text(json.dumps(failed), encoding="utf8")
         raise error
 
     return stub
@@ -1488,15 +1595,77 @@ class TestInterruptedSearch:
         assert (station["station"], station["pairs"], station["nse"]) == ("1", "3", "0.25")
 
     @pytest.mark.unit
-    def test_a_search_that_recorded_nothing_leaves_no_table_or_summary(
-        self, dataset, broken_search
+    def test_the_evaluations_header_is_available_before_the_search_records_anything(
+        self, dataset, monkeypatch
     ):
+        table = dataset.run_dir / "evaluations.csv"
+
+        def search(function, search_bounds, **kwargs):
+            with table.open(encoding="utf8", newline="") as stream:
+                assert list(csv.reader(stream)) == [list(EVALUATION_COLUMNS)]
+            raise RuntimeError("the search broke")
+
+        monkeypatch.setattr(scipy_optimize, "differential_evolution", search)
         with pytest.raises(RuntimeError, match="the search broke"):
             dataset.calibrate()
 
-        assert not (dataset.run_dir / "evaluations.csv").exists()
+        assert read_evaluations(table) == []
         assert not (dataset.run_dir / "result.json").exists()
         assert (dataset.run_dir / "provenance.json").is_file()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("interrupted", [True, False], ids=["interrupted", "finished"])
+    def test_a_locked_table_at_exit_still_leaves_the_best_candidate(
+        self, dataset, monkeypatch, caplog, interrupted
+    ):
+        table = dataset.run_dir / "evaluations.csv"
+        replace = Path.replace
+
+        def lock_existing_table(path, target):
+            if target == table and table.exists():
+                raise PermissionError("table is locked")
+            return replace(path, target)
+
+        monkeypatch.setattr(Path, "replace", lock_existing_table)
+        if interrupted:
+            monkeypatch.setattr(
+                scipy_optimize, "differential_evolution", _record_then_raise(KeyboardInterrupt())
+            )
+            with pytest.raises(KeyboardInterrupt):
+                dataset.calibrate()
+        else:
+            with pytest.raises(CalibrationError, match="best candidate") as caught:
+                dataset.calibrate(maxiter=0)
+            assert isinstance(caught.value.__cause__, PermissionError)
+
+        assert "table is locked" in caplog.text
+        assert read_evaluations(table) == []
+        summary = json.loads((dataset.run_dir / "result.json").read_text())
+        assert summary["termination"] == ("interrupted" if interrupted else "finished")
+        assert summary["nfev"] == len(list((dataset.run_dir / "evaluations").glob("*.json")))
+        assert Path(summary["artifacts"]["stations_csv"]).is_file()
+        assert Path(summary["artifacts"]["calibrated_config"]).is_file()
+        assert "best_series" not in summary["artifacts"]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("artifact", ["stations.csv", "config-calibrated.json"])
+    def test_a_failed_candidate_write_does_not_publish_a_partial_artifact(
+        self, dataset, monkeypatch, artifact, caplog
+    ):
+        interruption = KeyboardInterrupt()
+        monkeypatch.setattr(
+            scipy_optimize, "differential_evolution", _record_then_raise(interruption)
+        )
+        interrupt_artifact_write(monkeypatch, artifact)
+        with pytest.raises(KeyboardInterrupt) as failure:
+            dataset.calibrate()
+
+        assert failure.value is interruption
+        assert "artifact write failed" in caplog.text
+        assert not (dataset.run_dir / artifact).exists()
+        assert not (dataset.run_dir / "result.json").exists()
+        assert not list(dataset.run_dir.glob(f".{artifact}*"))
+        assert len(read_evaluations(dataset.run_dir / "evaluations.csv")) == 3
 
     @pytest.mark.unit
     def test_an_interruption_with_only_failed_records_still_writes_the_table(
