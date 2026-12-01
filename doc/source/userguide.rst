@@ -1274,14 +1274,14 @@ fit of the best candidate at each station), ``best_<variable>.csv`` (its series
 beside the observed one), ``result.json``, ``<config>-calibrated.json`` and the
 ``evaluations/`` directory of per-evaluation records into the ``--run-dir``,
 which must be free of earlier provenance and evaluation records.
-``--bound`` and ``--fix`` are repeatable, one parameter each; ``--stations`` names the gauges the objective averages, and the others
-are still measured and reported. ``--allow-blocking-problems`` is the
-counterpart of the option of ``run``: the inputs are validated once, before the
-search, and the option lets a configuration whose inputs carry blocking
-problems be searched on anyway. The method itself (the objective, the
-parameter bounds, the derivation of ``w3``, how to budget the number of
-evaluations, what the run prints and what it needs from the configuration) is
-documented in :doc:`Calibration </calibration>`.
+``--bound`` and ``--fix`` are repeatable, one parameter each; ``--stations`` names
+the gauges the objective averages, and the others are still measured and
+reported. ``--allow-blocking-problems`` is the counterpart of the option of
+``run``: the inputs are validated once, before the search, and the option lets
+a configuration whose inputs carry blocking problems be searched on anyway.
+The method itself (the objective, the parameter bounds, the derivation of
+``w3``, how to budget the number of evaluations, what the run prints and what
+it needs from the configuration) is documented in :doc:`Calibration </calibration>`.
 
 .. code-block:: console
 

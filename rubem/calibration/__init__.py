@@ -10,3 +10,14 @@ imported inside the functions that need it, so that reading a series or
 computing an efficiency works in an installation without the
 ``rubem[calibration]`` extra.
 """
+
+from enum import StrEnum
+
+
+class InitMethod(StrEnum):
+    """Initial populations the differential evolution can be started from."""
+
+    sobol = "sobol"
+    latinhypercube = "latinhypercube"
+    halton = "halton"
+    random = "random"

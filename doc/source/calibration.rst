@@ -348,7 +348,10 @@ describe the method and are fixed.
    found so far and converges in fewer generations than the random-base ones
    [STORN1997]_, at some cost in exploration, which the dithered mutation below
    offsets. Fewer generations is what matters when one evaluation is a full
-   simulation. Every strategy name SciPy accepts is accepted here.
+   simulation. RUBEM checks the strategy name before creating the run artifacts.
+   Library callers can also pass a SciPy-compatible callable. The settings record
+   its qualified name (the type name for callable instances). To repeat such a
+   run, supply the original callable and its configuration.
 
 ``--init`` (default ``sobol``)
    The initial population: ``sobol``, ``latinhypercube``, ``halton`` or
@@ -617,6 +620,9 @@ with; :file:`evaluations.csv` is comma-separated.
    ``argv`` contains the command as invoked and defaults to an empty list for a
    library call. ``configuration``, ``observed`` and ``run_dir`` are absolute paths.
    ``settings`` contains the same resolved settings and seed as :file:`result.json`.
+
+   If the worker pool fails to start after this file is written, keep it as the
+   record of the attempt and choose a fresh run directory for the next one.
 
    When Git can identify the imported package's checkout, ``source`` records
    its ``commit``, its ``branch`` (null for a detached HEAD) and whether the

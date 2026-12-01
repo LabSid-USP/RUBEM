@@ -56,7 +56,7 @@ import secrets
 import shutil
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field, replace
@@ -72,6 +72,7 @@ from ..configuration.model_configuration_file_v1 import (
     Aggregation,
     ModelConfigurationFileV1,
 )
+from . import InitMethod
 from ._provenance import write_provenance
 from ._worker import _INADMISSIBLE_ERROR, EvaluationContext, evaluate, simulate_best
 from .objective import Series, align_series, read_series, valid_mask
@@ -144,6 +145,14 @@ STATION_SEPARATOR = ";"
 """The separator of the per-station tables, the one the model writes its own tables with."""
 
 
+_STRATEGIES = tuple(
+    mutation + crossover
+    for mutation in ("best1", "best2", "rand1", "rand2", "randtobest1", "currenttobest1")
+    for crossover in ("bin", "exp")
+)
+"""Named strategies supported by SciPy's differential evolution solver."""
+
+
 class CalibrationError(RuntimeError):
     """A calibration that could not start, or that produced no usable evaluation."""
 
@@ -191,8 +200,8 @@ class CalibrationSettings:
         for every parameter :attr:`fixed` takes out of the decision vector.
     :type init: str | numpy.ndarray
 
-    :param strategy: Differential evolution strategy.
-    :type strategy: str
+    :param strategy: A SciPy strategy name or a callable that builds a trial vector.
+    :type strategy: str | callable
 
     :param mutation: Mutation constant, a ``(min, max)`` pair for dithering.
     :type mutation: tuple[float, float]
@@ -241,7 +250,7 @@ class CalibrationSettings:
     workers: int | None = None
     temp_dir: str | None = None
     init: str | np.ndarray = "sobol"
-    strategy: str = "best1exp"
+    strategy: str | Callable[..., np.ndarray] = "best1exp"
     mutation: tuple[float, float] = (0.5, 1.0)
     recombination: float = 0.7
     polish: bool = False
@@ -419,11 +428,10 @@ def calibrate(
         died before finishing its evaluation, or if every evaluation of the run
         failed. An interrupted or crashed search still leaves the table of the
         evaluations it made behind.
-    :raises ValueError: If the seed is negative, if the decision space the settings describe is not a
-        search (an unknown or derived parameter, a fixed value or an overridden
-        bound outside the range of the application settings, every parameter
-        fixed), or if an explicit initial population does not have one column per
-        free parameter.
+    :raises ValueError: If the search settings or initial population are invalid,
+        the seed is negative, or the decision space is invalid (an unknown or
+        derived parameter, a fixed value or an overridden bound outside the
+        range of the application settings, every parameter fixed).
     :raises ImportError: If PCRaster or GDAL are not installed.
     :raises FileNotFoundError: If the configuration or the observed series is
         not there.
@@ -449,17 +457,8 @@ def calibrate(
             f"The calibration needs at least one worker process, got {settings.workers}."
         )
     _check_stations(settings.stations)
-
     space = decision_space(fixed=settings.fixed, bounds=settings.bounds)
-    if not isinstance(settings.init, str):
-        shape = np.shape(settings.init)
-        if len(shape) != 2 or shape[1] != space.dimension:
-            raise ValueError(
-                f"The initial population has the shape {shape} and the search has "
-                f"{space.dimension} free parameter(s) ({', '.join(space.free_names)}); it must "
-                f"be a two-dimensional array of {shape[0] if shape else 0} member(s) with one "
-                "column per free parameter."
-            )
+    _check_search_settings(settings, space)
 
     config_file = as_path(config_path).absolute()
     # The only validation of a whole calibration: the workers never revalidate,
@@ -522,7 +521,17 @@ def calibrate(
 
     resolved_settings = _settings_document(settings, space, workers, temp_dir)
     provenance_json = run_directory / PROVENANCE_JSON
-    run_directory.mkdir(parents=True, exist_ok=True)
+    occupied = (
+        f"Cannot create {provenance_json}: the file already exists. Choose an empty run directory."
+    )
+    if provenance_json.exists() or provenance_json.is_symlink():
+        raise CalibrationError(occupied)
+    if temp_dir.resolve().is_relative_to(provenance_json.resolve()):
+        raise CalibrationError(
+            f"The temporary directory cannot use the provenance path {provenance_json}."
+        )
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    evaluations_dir.mkdir(parents=True, exist_ok=True)
     try:
         write_provenance(
             provenance_json,
@@ -533,14 +542,10 @@ def calibrate(
             argv=argv,
         )
     except FileExistsError as error:
-        raise CalibrationError(
-            f"Cannot create {provenance_json}: the file already exists. Choose an empty run directory."
-        ) from error
+        raise CalibrationError(occupied) from error
 
     if drawn:
         progress.info("Seed: %d (drawn, none was given)", seed)
-    evaluations_dir.mkdir(exist_ok=True)
-    temp_dir.mkdir(parents=True, exist_ok=True)
     observed_csv = run_directory / OBSERVED_CSV
     _write_observed_csv(observed_csv, observed, compared_steps, settings.stations)
     _report_observed_coverage(observed, compared_steps, settings.stations)
@@ -715,6 +720,34 @@ def _require_scipy():
     from scipy.optimize import differential_evolution
 
     return differential_evolution
+
+
+def _check_search_settings(settings: CalibrationSettings, space: DecisionSpace) -> None:
+    """Validate solver inputs before claiming the run directory."""
+    if not callable(settings.strategy) and settings.strategy not in _STRATEGIES:
+        raise ValueError(
+            f"Unknown differential evolution strategy {settings.strategy!r}. "
+            f"Choose one of {', '.join(_STRATEGIES)}."
+        )
+    if len(settings.mutation) != 2 or not all(0 <= value < 2 for value in settings.mutation):
+        raise ValueError(f"Mutation constants must be a pair in [0, 2), got {settings.mutation!r}.")
+    if isinstance(settings.init, str):
+        if settings.init not in InitMethod:
+            raise ValueError(
+                f"Unknown initial population method {settings.init!r}. "
+                f"Choose one of {', '.join(InitMethod)}."
+            )
+    else:
+        shape = np.asarray(settings.init, dtype=np.float64).shape
+        if len(shape) != 2 or shape[1] != space.dimension:
+            raise ValueError(
+                f"The initial population has the shape {shape} and the search has "
+                f"{space.dimension} free parameter(s) ({', '.join(space.free_names)}); it must "
+                f"be a two-dimensional array of {shape[0] if shape else 0} member(s) with one "
+                "column per free parameter."
+            )
+        if shape[0] < 5:
+            raise ValueError(f"The initial population needs at least five members, got {shape[0]}.")
 
 
 def _check_stations(stations: tuple[str, ...] | None) -> None:
@@ -1371,6 +1404,12 @@ def _settings_document(
     application settings narrowed by whatever the caller asked for.
     """
     init = settings.init if isinstance(settings.init, str) else np.asarray(settings.init).tolist()
+    strategy = settings.strategy
+    if callable(strategy):
+        kind = type(strategy)
+        module = getattr(strategy, "__module__", kind.__module__)
+        name = getattr(strategy, "__qualname__", kind.__qualname__)
+        strategy = f"{module}.{name}"
     return {
         "variable": settings.variable,
         "spinup_steps": settings.spinup_steps,
@@ -1380,7 +1419,7 @@ def _settings_document(
         "workers": workers,
         "temp_dir": str(temp_dir),
         "init": init,
-        "strategy": settings.strategy,
+        "strategy": strategy,
         "mutation": list(settings.mutation),
         "recombination": settings.recombination,
         "polish": settings.polish,

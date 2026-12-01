@@ -24,6 +24,7 @@ from pydantic import ValidationError
 
 from . import __release__
 from ._deps import require_calibration_deps, require_runtime_deps
+from .calibration import InitMethod
 from .configuration._problems import ConfigurationError
 from .configuration.app_settings import AppSettings
 from .preprocessing.cli import app as preprocess_app
@@ -70,15 +71,6 @@ class SchemaFormat(StrEnum):
 
     v1 = "v1"
     legacy = "legacy"
-
-
-class InitMethod(StrEnum):
-    """Initial populations the differential evolution can be started from."""
-
-    sobol = "sobol"
-    latinhypercube = "latinhypercube"
-    halton = "halton"
-    random = "random"
 
 
 def _parse_bounds(values: list[str] | None) -> dict[str, tuple[float, float]]:

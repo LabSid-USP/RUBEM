@@ -559,6 +559,22 @@ def _provenance(run_dir):
 
 class TestProvenance:
     @pytest.mark.unit
+    def test_a_callable_strategy_runs_and_is_recorded_by_name(self, dataset):
+        candidates = []
+
+        def strategy(candidate, population, rng=None):
+            candidates.append(candidate)
+            return population[candidate]
+
+        result = dataset.calibrate(strategy=strategy)
+
+        assert candidates, "SciPy called the supplied strategy"
+        name = f"{strategy.__module__}.{strategy.__qualname__}"
+        assert _provenance(result.run_dir)["settings"]["strategy"] == name
+        summary = json.loads(result.result_json.read_text(encoding="utf-8"))
+        assert summary["settings"]["strategy"] == name
+
+    @pytest.mark.unit
     def test_an_interrupted_search_already_has_provenance_with_the_resolved_settings(
         self, dataset, broken_search, progress_log
     ):
@@ -620,6 +636,54 @@ class TestProvenance:
 
 
 class TestFailures:
+    @pytest.mark.unit
+    def test_an_invalid_strategy_leaves_the_run_directory_available_for_retry(self, dataset):
+        with pytest.raises(ValueError) as failure:
+            dataset.calibrate(strategy="best1expp")
+
+        assert not (dataset.run_dir / "provenance.json").exists()
+        assert "best1expp" in str(failure.value)
+        result = dataset.calibrate(maxiter=0)
+        assert result.result_json.is_file()
+
+    @pytest.mark.unit
+    def test_a_temp_directory_mkdir_failure_leaves_the_run_directory_available_for_retry(
+        self, dataset
+    ):
+        dataset.temp_dir.touch()
+
+        with pytest.raises(FileExistsError):
+            dataset.calibrate()
+
+        assert not (dataset.run_dir / "provenance.json").exists()
+        dataset.temp_dir.unlink()
+        result = dataset.calibrate(maxiter=0)
+        assert result.result_json.is_file()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("settings", "message"),
+        [
+            ({"mutation": (3, 3)}, "Mutation constants"),
+            ({"init": "foo"}, "initial population method"),
+            ({"init": INIT[:4]}, "at least five members"),
+        ],
+    )
+    def test_invalid_solver_settings_are_rejected_before_creating_artifacts(
+        self, dataset, settings, message
+    ):
+        with pytest.raises(ValueError, match=message):
+            dataset.calibrate(**settings)
+
+        assert not dataset.run_dir.exists()
+
+    @pytest.mark.unit
+    def test_the_temp_directory_cannot_claim_the_provenance_path(self, dataset):
+        with pytest.raises(CalibrationError, match="provenance path"):
+            dataset.calibrate(temp_dir=str(dataset.run_dir / "provenance.json" / "scratch"))
+
+        assert not dataset.run_dir.exists()
+
     @pytest.mark.unit
     def test_provenance_cannot_overwrite_the_configuration(self, dataset, progress_log):
         dataset.run_dir.mkdir()
