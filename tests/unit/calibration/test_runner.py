@@ -691,6 +691,42 @@ class TestProgress:
 class TestStopping:
     @pytest.mark.unit
     @pytest.mark.parametrize(
+        ("success", "nit", "maxcv", "expected"),
+        [(False, 0, 0, "error"), (False, 1, 0.1, "error"), (True, 1, 0, "converged")],
+    )
+    def test_optimizer_status_at_and_before_the_limit(
+        self, dataset, monkeypatch, success, nit, maxcv, expected
+    ):
+        def search(function, search_bounds, **kwargs):
+            member = kwargs["x0"]
+            value = function(member)
+            winner = member.copy()
+            if maxcv:
+                winner[2:4] = (0.6, 0.5)
+            return scipy_optimize.OptimizeResult(
+                x=winner,
+                fun=np.inf if maxcv else value,
+                success=success,
+                nit=nit,
+                maxcv=maxcv,
+                message="optimizer status",
+                nfev=1,
+                population=kwargs["init"],
+            )
+
+        monkeypatch.setattr(scipy_optimize, "differential_evolution", search)
+        result = dataset.calibrate(maxiter=1)
+        summary = json.loads(result.result_json.read_text())
+        assert summary["termination"] == expected
+        assert summary["success"] is success
+        assert summary["message"] == "optimizer status"
+        assert summary["best_parameters"] == pytest.approx(dataset.parameters)
+        assert summary["best_objective"] == float(
+            read_evaluations(result.evaluations_csv)[0]["objective"]
+        )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
         ("window", "delta", "atol", "reason", "generations", "success"),
         [(2, 0.001, 0, "stalled", 2, False), (0, -1, 1e25, "converged", 1, True)],
     )

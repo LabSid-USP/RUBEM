@@ -42,10 +42,11 @@ Added
   Interrupted or failed calibration searches save the best recorded
   parameters, station metrics and calibrated configuration. The new
   ``termination`` field in :file:`result.json` identifies how the search
-  ended. A finished search also preserves its summary if the final model
+  ended, including convergence, the generation limit or a stalled best NSE.
+  A finished search also preserves its summary if the final model
   run for ``best_<variable>.csv`` fails
   (`#359 <https://github.com/LabSid-USP/RUBEM/issues/359>`__).
-- Added relative and absolute calibration tolerances and an optional stopping rule for a stalled best NSE. A wholly failed initial population or generation now ends the search immediately. Generation logs include the batch's failure count and elapsed time (`#360 <https://github.com/LabSid-USP/RUBEM/issues/360>`__).
+- Added relative and absolute calibration tolerances and an optional stopping rule for a stalled best NSE. A wholly failed initial population or generation now ends the search immediately. The summary records the tolerances, window and minimum gain alongside SciPy's success flag. Generation logs include the batch's failure count and elapsed time (`#360 <https://github.com/LabSid-USP/RUBEM/issues/360>`__).
 - Added ``rubem run --allow-blocking-problems``, which runs the model even when the input
   validation finds blocking problems: the same checks run, every problem is still reported
   (the non-blocking ones as warnings, the blocking ones as errors, followed by one error line
@@ -182,7 +183,6 @@ Added
 Changed
 ```````
 
-- Calibration summaries replace ``finished`` with ``converged``, ``maxiter`` or ``stalled``. The ``settings`` object records the tolerances, stall window and minimum NSE gain. The ``success`` field keeps SciPy's flag (`#360 <https://github.com/LabSid-USP/RUBEM/issues/360>`__).
 - The model overview states, next to the equations they modify, the six rules the model applies
   beyond the published formulation and confirmed by the model authors: the zero floor of the
   root zone storage, the saturated root zone of open water cells, the saturation-excess runoff

@@ -1245,8 +1245,9 @@ Use ``-h`` or ``--help`` to get a brief description of each command and its argu
      --stall-generations <int range>
                                      Generations over which to check NSE gain (0
                                      disables).  [default: 0; x>=0]
-     --stall-min-delta-nse <float>   Minimum best NSE gain over the stall window.
-                                     [default: 0.001]
+     --stall-min-delta-nse <float range>
+                                     Minimum best NSE gain over the stall window.
+                                     [default: 0.001; x>=0]
      --popsize <int range>           Population multiplier of the search.
                                      [default: 15; x>=1]
      --seed <int>                    Search seed. Omit to draw and record a
@@ -1290,11 +1291,11 @@ reported. ``--allow-blocking-problems`` is the counterpart of the option of
 a configuration whose inputs carry blocking problems be searched on anyway.
 The search ends on SciPy's convergence test
 (``--tol``, ``--atol``), on the stall rule of ``--stall-generations`` and
-``--stall-min-delta-nse``, on a generation whose every evaluation failed, or
-at ``--maxiter``, and a saved :file:`result.json` records the reason in ``termination``. The method itself (the objective, the
-parameter bounds, the derivation of ``w3``, how to budget the number of
-evaluations, what the run prints and what it needs from the configuration) is
-documented in :doc:`Calibration </calibration>`.
+``--stall-min-delta-nse``, or at ``--maxiter``. It also stops if every
+evaluation in the initial population or a later generation fails. A saved
+:file:`result.json` records the reason in ``termination``. For the objective,
+parameter bounds, derivation of ``w3``, evaluation budget, progress reports
+and configuration requirements, see :doc:`Calibration </calibration>`.
 
 .. code-block:: console
 

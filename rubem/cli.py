@@ -358,7 +358,9 @@ def calibrate(
     ] = 0,
     stall_min_delta_nse: Annotated[
         float,
-        typer.Option("--stall-min-delta-nse", help="Minimum best NSE gain over the stall window."),
+        typer.Option(
+            "--stall-min-delta-nse", min=0, help="Minimum best NSE gain over the stall window."
+        ),
     ] = 0.001,
     popsize: Annotated[
         int, typer.Option("--popsize", min=1, help="Population multiplier of the search.")

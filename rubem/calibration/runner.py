@@ -848,9 +848,20 @@ def calibrate(
         )
 
     best_objective = float(optimum.fun)
-    termination = "converged" if optimum.success else "maxiter"
-    if callback.stalled:
+    if getattr(optimum, "maxcv", 0) > 0:
+        # A constrained result can be infeasible even after reaching the budget.
+        # Publish the usable worker record with its own parameters and objective.
+        termination = "error"
+        best_parameters = best["parameters"]
+        best_objective = best["objective"]
+    elif callback.stalled:
         termination = "stalled"
+    elif optimum.success:
+        termination = "converged"
+    elif optimum.nit >= settings.maxiter:
+        termination = "maxiter"
+    else:
+        termination = "error"
     summary = save_candidate(
         best,
         best_parameters,

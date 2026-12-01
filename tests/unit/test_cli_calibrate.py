@@ -400,6 +400,7 @@ class TestCliCalibrateFailures:
             ("--workers", "0"),
             ("--workers", "-1"),
             ("--spinup-steps", "-1"),
+            ("--stall-min-delta-nse", "-0.01"),
         ],
     )
     def test_a_search_size_outside_its_range_is_rejected(

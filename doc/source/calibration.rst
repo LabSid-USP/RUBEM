@@ -708,7 +708,10 @@ with; :file:`evaluations.csv` is comma-separated.
 
    Read ``termination`` for the stopping reason. A normal return records
    ``converged`` for SciPy's tolerance test, ``maxiter`` for the generation
-   limit, or ``stalled`` for the NSE window. For a stall, ``settings`` gives
+   limit, or ``stalled`` for the NSE window. An infeasible solution or another
+   unsuccessful return before the limit records ``error``. If SciPy returns
+   an infeasible solution, the saved candidate comes from the best usable
+   evaluation record. For a stall, ``settings`` gives
    the window and threshold that fired. The fields ``success``, ``message``,
    ``nfev`` and ``nit`` keep SciPy's values, including its false success flag
    and generic callback message for a stall.
