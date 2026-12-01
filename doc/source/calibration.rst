@@ -674,6 +674,8 @@ with; :file:`evaluations.csv` is comma-separated.
 
 :file:`population.json`
    At the end of each generation, RUBEM atomically replaces this checkpoint.
+   If an evaluation record cannot be read, RUBEM keeps the previous checkpoint
+   and retries the record at the next generation.
    Each row of ``members`` contains the values of ``free_parameters`` in order.
    The corresponding entry in ``energies`` is the objective, or ``null`` for
    an infeasible member. The checkpoint also stores the cumulative generation

@@ -262,15 +262,20 @@ class TestCalibration:
         assert "CALIBRATION" in document, "a legacy configuration stays legacy"
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("other_objective", [1.0, 0.25], ids=["tie", "discarded-polish-probe"])
+    @pytest.mark.parametrize(
+        ("other_objective", "maxcv"),
+        [(1.0, 0), (0.25, 0), (0.25, 0.1)],
+        ids=["tie", "discarded-polish-probe", "infeasible-return"],
+    )
     def test_station_metrics_follow_the_optimizer_winner(
-        self, dataset, monkeypatch, other_objective
+        self, dataset, monkeypatch, other_objective, maxcv
     ):
         def polished_search(function, search_bounds, **kwargs):
             context = function.keywords["context"]
             members = kwargs["init"]
             result = scipy_optimize.OptimizeResult(
                 x=members[1],
+                maxcv=maxcv,
                 fun=1.0,
                 nfev=2,
                 nit=1,
@@ -2332,6 +2337,67 @@ class TestPopulationCheckpoint:
         with pytest.raises(CalibrationError, match="increase.*maxiter"):
             dataset.calibrate(**_checkpoint_overrides(resume=True, maxiter=target))
         assert artifacts() == before
+
+    @pytest.mark.unit
+    def test_resume_retries_a_locked_evaluation_table(self, interrupted_run, monkeypatch):
+        dataset, _, _ = interrupted_run
+        original_replace = Path.replace
+        attempts = []
+
+        def replace(source, target):
+            if target == dataset.run_dir / "evaluations.csv":
+                attempts.append(target)
+                if len(attempts) == 1:
+                    raise PermissionError("table is open")
+            if target == dataset.run_dir / "observed.csv":
+                raise PermissionError("unchanged observations are open")
+            return original_replace(source, target)
+
+        monkeypatch.setattr(Path, "replace", replace)
+        result = dataset.calibrate(**_checkpoint_overrides(resume=True))
+        assert len(attempts) > 1
+        assert len(read_evaluations(result.evaluations_csv)) == result.evaluations
+
+    @pytest.mark.unit
+    def test_unreadable_record_preserves_last_resumable_population(self, tmp_path):
+        directory = tmp_path / "evaluations"
+        directory.mkdir()
+        progress = _Progress(directory, tmp_path / "evaluations.csv", checkpoint_header={})
+
+        def generation(nit):
+            progress(
+                scipy_optimize.OptimizeResult(
+                    nit=nit, fun=1, population=INIT, population_energies=np.ones(len(INIT))
+                )
+            )
+
+        generation(1)
+        population = tmp_path / "population.json"
+        first = population.read_bytes()
+        record = directory / "late.json"
+        record.write_text("{")
+        generation(2)
+        assert population.read_bytes() == first
+        record.write_text('{"id":"late"}')
+        generation(3)
+        checkpoint = json.loads(population.read_bytes())
+        assert checkpoint["generation"] == 3
+        assert checkpoint["record_count"] == 1
+        assert checkpoint["record_digests"] == {
+            "late": hashlib.sha256(record.read_bytes()).hexdigest()
+        }
+
+    @pytest.mark.unit
+    def test_malformed_later_record_is_refused_before_dispatch(self, interrupted_run, no_pool):
+        dataset, _, _ = interrupted_run
+        directory = dataset.run_dir / "evaluations"
+        record = json.loads(next(directory.glob("*.json")).read_bytes())
+        record["id"] = "partial"
+        record["parameters"]["alpha"] = "bad"
+        (directory / "partial.json").write_text(json.dumps(record))
+        with pytest.raises(CalibrationError, match="incomplete evaluation record"):
+            dataset.calibrate(**_checkpoint_overrides(resume=True))
+        assert no_pool == []
 
     @pytest.mark.unit
     @pytest.mark.parametrize(

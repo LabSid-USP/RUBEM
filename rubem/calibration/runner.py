@@ -48,6 +48,7 @@ this module without it works and raises nothing.
 
 import csv
 import errno
+import filecmp
 import functools
 import hashlib
 import json
@@ -492,7 +493,12 @@ class _Progress:
                     self.stall_min_delta_nse,
                     self.stall_generations,
                 )
-        if self.checkpoint_header is not None:
+        if self.checkpoint_header is not None and self.seen != self.records.keys():
+            logger.warning(
+                "Skipping the population checkpoint for generation %d: incomplete evaluation history.",
+                self.generations,
+            )
+        elif self.checkpoint_header is not None:
             energies = intermediate_result.population_energies
             _write_json(
                 self.evaluations_dir.parent / POPULATION_JSON,
@@ -504,7 +510,7 @@ class _Progress:
                         float(value) if math.isfinite(value) else None for value in energies
                     ],
                     "nse_history": list(self.nse_history),
-                    "record_count": len(self.seen),
+                    "record_count": len(self.record_digests),
                     "record_digests": self.record_digests,
                 },
             )
@@ -780,7 +786,12 @@ def _calibrate(
         except FileExistsError as error:
             raise CalibrationError(occupied) from error
     remaining = target - resumed_from
-    _write_evaluations_csv(evaluations_csv, sorted(previous_records.values(), key=_record_order))
+    if checkpoint is None:
+        _write_evaluations_csv(evaluations_csv, [])
+    else:
+        _checkpoint_evaluations(
+            evaluations_csv, sorted(previous_records.values(), key=_record_order)
+        )
     if drawn:
         progress.info("Seed: %d (drawn, none was given)", seed)
     _write_observed_csv(observed_csv, observed, compared_steps, settings.stations)
@@ -965,22 +976,23 @@ def _calibrate(
     _report_failures(records)
     infeasible = getattr(optimum, "maxcv", 0) > 0
     winner = None if infeasible else (space.to_parameters(optimum.x), float(optimum.fun))
-    usable_records = [r for r in records if r.get("id") not in discarded_probes]
-    best = _best_record(usable_records, winner=winner)
-    if settings.polish and population_json.exists():
+    if settings.polish:
         # The callback snapshots the records before polishing. Keep rejected
         # probes in the table, but exclude them from future winner selection.
         accepted_ids = {
             r.get("id") for r in records if (r.get("parameters"), r.get("objective")) == winner
         }
         discarded_probes.update(digests.keys() - before_polish - accepted_ids)
-        saved = json.loads(population_json.read_text(encoding="utf-8"))
-        saved.update(
-            record_count=len(digests),
-            record_digests=digests,
-            discarded_probes=sorted(discarded_probes),
-        )
-        _write_json(population_json, saved)
+        if population_json.is_file():
+            saved = json.loads(population_json.read_text(encoding="utf-8"))
+            saved.update(
+                record_count=len(digests),
+                record_digests=digests,
+                discarded_probes=sorted(discarded_probes),
+            )
+            _write_json(population_json, saved)
+    usable_records = [r for r in records if r.get("id") not in discarded_probes]
+    best = _best_record(usable_records, winner=winner)
     if previous_best is not None and (
         best is None or previous_best["objective"] < best["objective"]
     ):
@@ -1461,7 +1473,10 @@ def _write_observed_csv(
     afterwards, and it is cheaper to read it first.
     """
     window = _observed_window(observed, compared_steps)
-    with path.open("w", encoding="utf-8", newline="") as table:
+    with (
+        _staged_output(path, keep_identical=True) as staged,
+        staged.open("w", encoding="utf-8", newline="") as table,
+    ):
         writer = csv.writer(table, delimiter=STATION_SEPARATOR)
         writer.writerow(OBSERVED_COLUMNS)
         for station in sorted(observed.stations):
@@ -1759,6 +1774,33 @@ def _best_record(
     return best
 
 
+def _record_number(value: Any) -> bool:
+    """Accept finite JSON numbers representable in the calibration tables."""
+    return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
+
+
+def _valid_resume_record(record: dict[str, Any], identifier: str) -> bool:
+    """Validate the fields consumed by the cumulative table and winner artifacts."""
+    if record.get("id") != identifier or not _record_number(record.get("objective")):
+        return False
+    parameters = record.get("parameters")
+    if not isinstance(parameters, dict) or not all(map(_record_number, parameters.values())):
+        return False
+    if not record.get("error") and parameters.keys() != set(CALIBRATION_PARAMETERS):
+        return False
+    if "nse" not in record or any(
+        value is not None and not _record_number(value)
+        for value in (record["nse"], record.get("elapsed_seconds"))
+    ):
+        return False
+    metrics = record.get("station_metrics", {})
+    return isinstance(metrics, dict) and all(
+        isinstance(measured, dict)
+        and all(value is None or _record_number(value) for value in measured.values())
+        for measured in metrics.values()
+    )
+
+
 def _verified_records(
     paths: set[Path], checkpoint: PopulationCheckpoint, digests: dict[str, str]
 ) -> dict[Path, dict[str, Any]]:
@@ -1775,11 +1817,7 @@ def _verified_records(
             and checkpoint.record_digests[path.stem] != digests[path.stem]
         ):
             raise CalibrationError("Cannot resume: altered evaluation record.")
-        if (
-            record.get("id") != path.stem
-            or not isinstance(record.get("parameters"), dict)
-            or not isinstance(record.get("objective"), (float, int))
-        ):
+        if not _valid_resume_record(record, path.stem):
             raise CalibrationError("Cannot resume: incomplete evaluation record.")
         records[path] = record
     return records
@@ -1791,11 +1829,13 @@ def _first_error(records: list[dict[str, Any]]) -> str:
 
 
 @contextmanager
-def _staged_output(path: Path) -> Iterator[Path]:
+def _staged_output(path: Path, *, keep_identical: bool = False) -> Iterator[Path]:
     """Publish a complete artifact by replacing its destination on the same filesystem."""
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=f".{path.name}-") as directory:
         staged = Path(directory) / path.name
         yield staged
+        if keep_identical and path.is_file() and filecmp.cmp(staged, path, shallow=False):
+            return
         staged.replace(path)
 
 
