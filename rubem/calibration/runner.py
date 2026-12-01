@@ -535,6 +535,7 @@ def calibrate(
     best_series = run_directory / f"best_{settings.variable}.csv"
 
     for artifact in (
+        evaluations_dir,
         provenance_json,
         observed_csv,
         evaluations_csv,
@@ -643,6 +644,7 @@ def calibrate(
         parameters: dict[str, float],
         objective: float,
         *,
+        table_complete: bool,
         termination: str,
         nfev: int,
         nit: int,
@@ -665,13 +667,16 @@ def calibrate(
             "population_size": population_size,
             "settings": resolved_settings,
             "artifacts": {
-                "evaluations_csv": str(evaluations_csv),
                 "observed_csv": str(observed_csv),
                 "provenance_json": str(provenance_json),
                 "stations_csv": str(stations_csv),
                 "calibrated_config": str(calibrated_config),
             },
         }
+        if table_complete:
+            summary["artifacts"]["evaluations_csv"] = str(evaluations_csv)
+        else:
+            summary["artifacts"]["evaluations_dir"] = str(evaluations_dir)
         _write_json(result_json, summary)
         return summary
 
@@ -689,14 +694,16 @@ def calibrate(
         try:
             records = _read_records(evaluations_dir)
             if records:
-                if _checkpoint_evaluations(evaluations_csv, records) is None:
-                    saved = f" The evaluations made so far are in {evaluations_csv}."
+                table_complete = _checkpoint_evaluations(evaluations_csv, records) is None
+                location = evaluations_csv if table_complete else evaluations_dir
+                saved = f" The evaluations made so far are in {location}."
                 best = _best_record(records)
                 if best is not None:
                     save_candidate(
                         best,
                         best["parameters"],
                         best["objective"],
+                        table_complete=table_complete,
                         termination=_termination(error),
                         nfev=len(records),
                         nit=callback.generations,
@@ -748,6 +755,7 @@ def calibrate(
         best,
         best_parameters,
         best_objective,
+        table_complete=table_error is None,
         termination="finished",
         nfev=int(optimum.nfev),
         nit=int(optimum.nit),
@@ -1429,14 +1437,24 @@ def _write_evaluations_csv(path: Path, records: list[dict[str, Any]]) -> None:
         os.fsync(table.fileno())
     # The file data and the directory entry published by replace are separate writes.
     if hasattr(os, "O_DIRECTORY"):
-        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            os.fsync(directory_fd)
+            directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
         except OSError as error:
-            if error.errno not in (errno.EINVAL, errno.ENOTSUP):
+            # Some filesystems allow replacement but cannot open or sync a directory.
+            if error.errno not in (
+                errno.EACCES,
+                errno.EPERM,
+                errno.EBADF,
+                errno.EINVAL,
+                errno.ENOTSUP,
+                errno.EOPNOTSUPP,
+            ):
                 raise
-        finally:
-            os.close(directory_fd)
+            logger.debug("Directory sync unavailable for %s: %s", path.parent, error)
 
 
 def _cell(value) -> str:

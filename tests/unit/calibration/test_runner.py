@@ -567,7 +567,7 @@ class TestProgress:
 
     @pytest.mark.unit
     @pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="requires directory fsync")
-    @pytest.mark.parametrize("directory_error", [errno.EINVAL, errno.EIO])
+    @pytest.mark.parametrize("directory_error", [errno.EINVAL, errno.EBADF, errno.EIO])
     def test_checkpoint_syncs_the_file_before_publication_and_the_directory_afterwards(
         self, tmp_path, monkeypatch, directory_error
     ):
@@ -584,13 +584,30 @@ class TestProgress:
             synced.append("file")
 
         monkeypatch.setattr(os, "fsync", sync)
-        if directory_error == errno.EINVAL:
+        if directory_error != errno.EIO:
             runner._write_evaluations_csv(table, [])
         else:
             with pytest.raises(OSError) as caught:
                 runner._write_evaluations_csv(table, [])
             assert caught.value.errno == directory_error
         assert synced == ["file", "directory"]
+
+    @pytest.mark.unit
+    @pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="requires directory fsync")
+    def test_table_is_published_when_directory_cannot_be_opened_for_sync(
+        self, tmp_path, monkeypatch
+    ):
+        table = tmp_path / "evaluations.csv"
+        original_open = os.open
+
+        def open_fd(path, flags, *args, **kwargs):
+            if path == tmp_path and flags & os.O_DIRECTORY:
+                raise PermissionError(errno.EACCES, "directory cannot be opened for sync")
+            return original_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", open_fd)
+        runner._write_evaluations_csv(table, [{"id": "published"}])
+        assert [row["id"] for row in read_evaluations(table)] == ["published"]
 
     @pytest.mark.unit
     def test_the_callback_logs_the_generation_and_lets_the_search_go_on(
@@ -917,7 +934,9 @@ class TestFailures:
             dataset.calibrate()
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("input_name", ["result.json", "stations.csv", "observed.csv"])
+    @pytest.mark.parametrize(
+        "input_name", ["result.json", "stations.csv", "observed.csv", "evaluations"]
+    )
     def test_a_run_artifact_cannot_overwrite_an_input(self, dataset, input_name):
         dataset.run_dir.mkdir()
         source = dataset.run_dir / input_name
@@ -1641,6 +1660,13 @@ class TestInterruptedSearch:
         assert "table is locked" in caplog.text
         assert read_evaluations(table) == []
         summary = json.loads((dataset.run_dir / "result.json").read_text())
+        assert "evaluations_csv" not in summary["artifacts"]
+        assert Path(summary["artifacts"]["evaluations_dir"]) == dataset.run_dir / "evaluations"
+        if interrupted:
+            assert (
+                f"The evaluations made so far are in {dataset.run_dir / 'evaluations'}."
+                in caplog.text
+            )
         assert summary["termination"] == ("interrupted" if interrupted else "finished")
         assert summary["nfev"] == len(list((dataset.run_dir / "evaluations").glob("*.json")))
         assert Path(summary["artifacts"]["stations_csv"]).is_file()
