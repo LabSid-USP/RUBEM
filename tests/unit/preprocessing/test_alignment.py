@@ -90,6 +90,20 @@ def test_directional_pcraster_tag_selects_nearest(tmp_path):
         align(directions, directions, tmp_path / "out", resampling="average")
 
 
+@pytest.mark.parametrize("tag", ["VS_NOTDETERMINED", "VS_CLASSIFIED"])
+def test_unknown_pcraster_value_scale_needs_an_explicit_one(tmp_path, tag):
+    from osgeo import gdal
+
+    src = _raster(tmp_path / "classes.tif", np.array([[1, 2]], dtype=np.int32))
+    with gdal.Open(str(src), gdal.GA_Update) as dataset:
+        dataset.SetMetadataItem("PCRASTER_VALUESCALE", tag)
+    with pytest.raises(AlignmentArgumentError, match=tag) as error:
+        align(src, src, tmp_path / "out")
+    assert error.value.parameter == "value_scale"
+    [out] = align(src, src, tmp_path / "out", value_scale=ValueScale.NOMINAL)
+    np.testing.assert_array_equal(read_raster(out).array, [[1, 2]])
+
+
 def test_ldd_tag_is_honored_without_an_explicit_scale(tmp_path):
     ldd = write_pcraster_map(tmp_path / "ldd.map", np.array([[5]]), ValueScale.LDD, TRANSFORM)
     with pytest.raises(PreprocessingError, match="LDD"):

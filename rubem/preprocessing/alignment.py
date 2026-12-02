@@ -75,11 +75,19 @@ def _resampling(dataset, scale: ValueScale | None, method: str | None) -> str:
     tag = dataset.GetMetadataItem("PCRASTER_VALUESCALE")
     if tag:
         # GDAL calls PCRaster's directional scale VS_DIRECTION.
-        tagged = (
-            ValueScale.DIRECTIONAL
-            if tag == "VS_DIRECTION"
-            else ValueScale(tag.removeprefix("VS_").lower())
-        )
+        name = "directional" if tag == "VS_DIRECTION" else tag.removeprefix("VS_").lower()
+        try:
+            tagged = ValueScale(name)
+        except ValueError:
+            # VS_NOTDETERMINED and the scales of CSF version 1 maps, such as
+            # VS_CLASSIFIED, do not say how the values may be resampled.
+            if scale is None:
+                raise AlignmentArgumentError(
+                    "value_scale",
+                    f"The source has the PCRaster value scale {tag}. Set the value scale "
+                    "of its data.",
+                ) from None
+            tagged = scale
         if scale is not None and scale != tagged:
             raise AlignmentArgumentError(
                 "value_scale",
