@@ -1,5 +1,6 @@
 import csv
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -8,6 +9,7 @@ from rubem.preprocessing._io import PreprocessingError
 from rubem.preprocessing.station_consistency import (
     SERIES_COLUMNS,
     SUMMARY_COLUMNS,
+    _nearest_existing,
     _regional_vector,
     _test_station,
     check_stations,
@@ -486,6 +488,12 @@ def test_a_report_cannot_be_written_inside_a_file(tmp_path):
             check_stations(stations, output, series=series, start_year=FIRST_YEAR)
     assert archive.read_text(encoding="utf-8") == "kept\n"
     assert sorted(path.name for path in tmp_path.iterdir()) == ["archive.csv", "stations.csv"]
+
+
+def test_a_report_folder_without_an_existing_ancestor_is_left_to_the_writer(tmp_path, monkeypatch):
+    # As on a Windows drive that is not mounted: no ancestor exists.
+    monkeypatch.setattr(Path, "exists", lambda self, **kwargs: False)
+    assert _nearest_existing(tmp_path / "offline" / "summary.csv") is None
 
 
 def test_a_parent_step_in_a_report_path_creates_no_folder(tmp_path):

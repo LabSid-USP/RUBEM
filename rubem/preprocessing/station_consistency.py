@@ -441,9 +441,9 @@ def _report_path(path: PathInput) -> Path:
     return path.parent.resolve() / path.name
 
 
-def _nearest_existing(path: Path) -> Path:
-    """Return the closest ancestor of an absolute ``path`` that exists."""
-    return next(parent for parent in path.parents if parent.exists())
+def _nearest_existing(path: Path) -> Path | None:
+    """Return the closest ancestor of an absolute ``path`` that exists, if any."""
+    return next((parent for parent in path.parents if parent.exists()), None)
 
 
 def _overlap(first: Path, second: Path) -> bool:
@@ -499,8 +499,10 @@ def check_stations(
     directories = [str(report) for report in reports if report.is_dir()]
     if directories:
         raise PreprocessingError(f"A report cannot replace a directory: {', '.join(directories)}.")
+    # A drive that is not mounted has no existing ancestor; writing reports it.
+    folders = [_nearest_existing(report) for report in reports]
     files = sorted(
-        {str(folder) for folder in map(_nearest_existing, reports) if not folder.is_dir()}
+        {str(folder) for folder in folders if folder is not None and not folder.is_dir()}
     )
     if files:
         raise PreprocessingError(f"A report cannot be written inside a file: {', '.join(files)}.")
