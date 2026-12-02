@@ -219,3 +219,14 @@ simulation. If any valid cell has a non-positive or non-finite result, the
 tool reports each offending member and aborts before writing any member.
 It also rejects a valid result that equals the output no-data value.
 Results above 1 are written with a warning.
+
+The tool treats a cell as missing only when an input declares it no-data or
+its value is not finite. Some gridded datasets store cells outside their
+coverage, such as over the sea, as ``0`` instead. Where both wind speed and
+relative humidity are ``0``, the result is
+:math:`0.482 + 0.024 \cdot \ln(B)`, about 0.554 to 0.564 for fetch distances
+of 20 to 30 m, and the tool writes it without a warning. Check how your
+dataset stores these cells. If it stores them as ``0``, set them to the
+declared no-data value before running ``kp``, for example by masking the
+inputs to the model domain. Do not declare ``0`` as the no-data value of the
+wind speed series, because calm cells inside the domain would become missing.
