@@ -313,25 +313,29 @@ def _test_station(totals, years, ids, col, significance, excluded=()):
         result.note = f"{shortfall} and the station scale {MIN_SCALE_YEARS}."
         return result
     ratios = observed[result.tested] / reference[result.tested]
+    notes = []
     try:
         coefficient = _sample_mode(ratios, f"station {ids[col]}")
     except PreprocessingError as error:
-        result.note = str(error)
-        return result
-    if coefficient <= 0:
-        result.note = "The station has no positive rainfall to scale against the reference."
-        return result
-    # A record too short for the test still gets its double mass curve.
-    result.coefficient = coefficient
-    result.expected = coefficient * reference
+        # A record with a large break can skew its ratios until the modal
+        # scale is not positive; the statistics do not depend on that scale.
+        notes.append(str(error))
+    else:
+        if coefficient <= 0:
+            result.note = "The station has no positive rainfall to scale against the reference."
+            return result
+        # A record too short for the test still gets its double mass curve.
+        result.coefficient = coefficient
+        result.expected = coefficient * reference
+        ratios = ratios / coefficient
     if count < MIN_TEST_YEARS:
-        result.note = f"{shortfall}."
+        result.note = " ".join([*notes, f"{shortfall}."])
         return result
     result.critical = critical_values(count, significance)
-    ratios = ratios / coefficient
     result.deviations = cumulative_deviations(ratios)
     if result.deviations is None:
-        result.note = "The ratio to the reference is constant; there is no break to test."
+        notes.append("The ratio to the reference is constant; there is no break to test.")
+        result.note = " ".join(notes)
         return result
     absolute = np.abs(result.deviations)
     result.q = float(absolute.max())
@@ -343,9 +347,10 @@ def _test_station(totals, years, ids, col, significance, excluded=()):
     if before > 0:
         result.shift = float(ratios[extreme + 1 :].mean() / before - 1)
     else:
-        result.note = (
+        notes.append(
             "The mean ratio up to the extreme year is zero, so the relative shift is undefined."
         )
+    result.note = " ".join(notes)
     return result
 
 

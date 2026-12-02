@@ -495,6 +495,32 @@ def test_a_station_without_a_positive_scale_is_reported_untested(ratios, note):
     assert note in test.note
 
 
+def test_a_station_without_a_modal_scale_is_still_tested(tmp_path):
+    stations = tmp_path / "stations.csv"
+    annual = np.full((20, 6), 1200.0)
+    annual[3:, 0] = 0  # The gauge records zeros after three years.
+    write_annual(stations, annual)
+
+    summary, series = run(stations, tmp_path, exclude_from_reference="1")
+
+    failed = summary["1"]
+    ratios = np.array([1.0] * 3 + [0.0] * 17)
+    centered = ratios - ratios.mean()
+    q = centered[:3].sum() / (centered.std() * math.sqrt(20))
+    assert "Nonpositive modal rainfall estimate for station 1" in failed["note"]
+    assert failed["coefficient"] == ""
+    assert float(failed["q"]) == pytest.approx(q)
+    assert int(failed["extreme_year"]) == FIRST_YEAR + 2
+    assert float(failed["shift"]) == pytest.approx(-1)
+    assert q > critical_values(20)[0]
+    assert flagged(failed) is True
+    year = series["1", FIRST_YEAR + 2]
+    assert year["expected"] == year["ratio"] == year["cumulative_expected"] == ""
+    assert float(year["cumulative_deviation"]) == pytest.approx(q)
+    # Kept out of the other references, the failed gauge leaves them testable.
+    assert all(flagged(summary[str(station)]) is False for station in range(2, 7))
+
+
 def test_a_station_too_short_to_scale_has_no_double_mass_curve():
     annual = noisy_network(stations=6, years=14)
     annual[2:, 0] = np.nan
