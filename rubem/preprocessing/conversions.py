@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import os
 import shlex
-import subprocess
 from collections.abc import Sequence
 from dataclasses import replace
 from decimal import Decimal
@@ -61,12 +60,17 @@ def _tiff_files(inputs: Sequence[PathInput]) -> list[Path]:
 
 
 def _exact(value: float | Decimal) -> Decimal:
-    """``value`` as an exact decimal; a binary float keeps its binary value, never its ``str``."""
+    """``value`` as an exact decimal, never through ``str`` or a narrower float."""
     if isinstance(value, Decimal):
         return value
     if isinstance(value, (int, np.integer)):
         return Decimal(int(value))
-    return Decimal.from_float(float(value))
+    if not np.isfinite(value):
+        return Decimal(repr(float(value)))  # nan, inf or -inf
+    # Exact for every binary float, including a long double wider than a Python float.
+    numerator, denominator = value.as_integer_ratio()
+    exponent = denominator.bit_length() - 1  # The denominator is a power of two.
+    return Decimal(f"{numerator * 5**exponent}E-{exponent}")
 
 
 def _stored(marker: Decimal, dtype: np.dtype, bits: int | None = None) -> int | float | None:
@@ -101,8 +105,12 @@ def _float_bits_supported(band: BandType) -> bool:
 
 
 def _quoted(path: str) -> str:
-    """``path`` quoted for the user's shell, so that a suggested command can be pasted as is."""
-    return subprocess.list2cmdline([path]) if os.name == "nt" else shlex.quote(path)
+    """``path`` quoted for the user's shell, so that a suggested command can be pasted as is.
+
+    ``cmd.exe`` reads ``&`` or ``^`` as syntax unless they are inside double quotes, and a
+    Windows path cannot contain a double quote, so a Windows path is always quoted.
+    """
+    return f'"{path}"' if os.name == "nt" else shlex.quote(path)
 
 
 def _band_nodata(value: float | Decimal, band: BandType, source: str) -> int | float | None:

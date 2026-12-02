@@ -215,6 +215,15 @@ class TestTif2Map:
                 [False, True],
             ),
             (np.int16, [-9999, 7], np.int16(-9999), [False, True]),
+            pytest.param(
+                np.int64,
+                [2**53, 2**53 + 1],
+                np.longdouble(str(2**53 + 1)),
+                [True, False],
+                marks=pytest.mark.skipif(
+                    np.finfo(np.longdouble).nmant <= 52, reason="long double is a double here"
+                ),
+            ),
         ],
     )
     def test_python_values_are_taken_at_their_exact_value(
@@ -239,11 +248,10 @@ class TestTif2Map:
         np.testing.assert_array_equal(read_raster(target).mask(), [[False, True]])
 
     @pytest.mark.unit
-    def test_the_suggested_command_quotes_the_path_for_the_shell(self, tmp_path):
+    @pytest.mark.parametrize("name", ["land $year.tif", "a&b.tif"])
+    def test_the_suggested_command_quotes_the_path_for_the_shell(self, tmp_path, name):
         ensure_gdal_drivers()
-        src = write_geotiff(
-            tmp_path / "land $year.tif", np.array([[1, 0]], np.uint8), TRANSFORM, nodata=1
-        )
+        src = write_geotiff(tmp_path / name, np.array([[1, 0]], np.uint8), TRANSFORM, nodata=1)
 
         with pytest.raises(PreprocessingError) as error:
             tif2map([src], nodata=-9999)
