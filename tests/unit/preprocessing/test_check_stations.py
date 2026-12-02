@@ -1,27 +1,24 @@
 import csv
+import math
 
 import numpy as np
 import pytest
 
 from rubem.preprocessing._io import PreprocessingError
-from rubem.preprocessing.station_consistency import _regional_vector, check_stations
+from rubem.preprocessing.station_consistency import (
+    SERIES_COLUMNS,
+    SUMMARY_COLUMNS,
+    _regional_vector,
+    _test_station,
+    check_stations,
+    critical_values,
+    cumulative_deviations,
+)
 
 pytestmark = pytest.mark.unit
 
-REPORT_COLUMNS = {
-    "station",
-    "year",
-    "months",
-    "annual_total",
-    "regional_index",
-    "coefficient",
-    "correlation",
-    "ratio",
-    "cumulative_observed",
-    "cumulative_expected",
-    "flagged",
-}
-MONTHLY_RAINFALL = (10, 20, 30, 40, 10, 20)
+LEVELS = (80, 95, 70, 110, 100, 85, 120, 90, 75, 105, 115, 88)
+FIRST_YEAR = 1981
 
 
 def monthly_values(yearly_levels):
@@ -35,78 +32,246 @@ def write_matrix(path, station_values):
             writer.writerow([-46, -23 + station / 10, *values])
 
 
-def read_report(stations, report, **options):
-    assert check_stations(stations, report, start_year=2000, **options) == report
-    with report.open(encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle)
-        assert REPORT_COLUMNS <= set(reader.fieldnames or [])
-        rows = list(reader)
-    by_station_year = {(row["station"], int(row["year"])): row for row in rows}
-    assert len(by_station_year) == len(rows)
-    return by_station_year
+def noisy_network(seed=2, stations=8, years=30, noise=0.04):
+    """Annual totals of a homogeneous region, rounded as monthly depths of 0.1 mm."""
+    rng = np.random.RandomState(seed)  # The legacy generator keeps its stream across releases.
+    regional = rng.gamma(20, 60, years)
+    scales = np.linspace(0.7, 1.4, stations)
+    annual = np.outer(regional, scales) * rng.normal(1, noise, (years, stations))
+    return np.round(annual / 12, 1) * 12
+
+
+def write_annual(path, annual):
+    write_matrix(path, [monthly_values(column / 12) for column in annual.T])
+
+
+def read_csv(path):
+    with path.open(encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def run(stations, tmp_path, **options):
+    summary, series = tmp_path / "summary.csv", tmp_path / "series.csv"
+    options.setdefault("start_year", FIRST_YEAR)
+    assert check_stations(stations, summary, series=series, **options) == summary
+    summary_rows = read_csv(summary)
+    series_rows = read_csv(series)
+    assert tuple(summary_rows[0]) == SUMMARY_COLUMNS
+    assert tuple(series_rows[0]) == SERIES_COLUMNS
+    by_station_year = {(row["station"], int(row["year"])): row for row in series_rows}
+    assert len(by_station_year) == len(series_rows)
+    return {row["station"]: row for row in summary_rows}, by_station_year
 
 
 def flagged(row):
-    value = row["flagged"].lower()
-    assert value in {"true", "false", "1", "0"}
-    return value in {"true", "1"}
+    return {"True": True, "False": False, "": None}[row["flagged"]]
 
 
-def test_proportional_stations_match_the_regional_vector(tmp_path):
+def test_proportional_network_has_no_break_to_test(tmp_path):
     stations = tmp_path / "stations.csv"
-    scales = (1, 2, 3, 4)
-    write_matrix(
-        stations, [monthly_values(scale * level for level in MONTHLY_RAINFALL) for scale in scales]
-    )
+    scales = (1, 2, 3, 4, 5)
+    write_matrix(stations, [monthly_values(scale * level for level in LEVELS) for scale in scales])
 
-    rows = read_report(stations, tmp_path / "report.csv")
+    summary, series = run(stations, tmp_path)
 
-    assert set(rows) == {(str(station), year) for station in scales for year in range(2000, 2006)}
+    for station in map(str, scales):
+        row = summary[station]
+        assert (int(row["first_year"]), int(row["last_year"]), int(row["years"])) == (
+            1981,
+            1992,
+            12,
+        )
+        assert float(row["correlation"]) == pytest.approx(1)
+        assert row["q"] == row["r"] == row["extreme_year"] == row["shift"] == ""
+        weight = (1 / math.sqrt(10) - 1 / math.sqrt(12)) / (1 / math.sqrt(10) - 1 / math.sqrt(20))
+        assert float(row["q_critical"]) == pytest.approx(1.29 + 0.13 * weight)
+        assert flagged(row) is False
+        assert "constant" in row["note"]
     for station in scales:
         cumulative = 0
-        for year, level in enumerate(MONTHLY_RAINFALL, start=2000):
-            row = rows[str(station), year]
-            total = 12 * level * station
-            cumulative += total
+        for year, level in enumerate(LEVELS, start=FIRST_YEAR):
+            row = series[str(station), year]
+            cumulative += 12 * level * station
             assert int(row["months"]) == 12
-            assert float(row["annual_total"]) == pytest.approx(total)
-            assert float(row["coefficient"]) * float(row["regional_index"]) == pytest.approx(total)
-            assert float(row["correlation"]) == pytest.approx(1)
+            assert int(row["reference_stations"]) == 4
+            assert float(row["expected"]) == pytest.approx(12 * level * station)
             assert float(row["ratio"]) == pytest.approx(1)
             assert float(row["cumulative_observed"]) == pytest.approx(cumulative)
             assert float(row["cumulative_expected"]) == pytest.approx(cumulative)
-            assert not flagged(row)
+            assert row["cumulative_deviation"] == ""
 
 
-def test_flags_start_at_the_gauge_step_change(tmp_path):
+def test_homogeneous_noisy_network_flags_no_station(tmp_path):
     stations = tmp_path / "stations.csv"
-    stable = [monthly_values(scale * level for level in MONTHLY_RAINFALL) for scale in (1, 2, 3, 4)]
-    shifted = monthly_values((*MONTHLY_RAINFALL[:4], 17, 34))
-    write_matrix(stations, [*stable, shifted])
+    write_annual(stations, noisy_network())
 
-    rows = read_report(stations, tmp_path / "report.csv")
+    summary, _ = run(stations, tmp_path)
 
-    assert {key for key, row in rows.items() if flagged(row)} == {("5", 2004), ("5", 2005)}
-    assert all(float(rows["5", year]["ratio"]) > 1.2 for year in (2004, 2005))
+    assert len(summary) == 8
+    for row in summary.values():
+        assert int(row["years"]) == 30
+        assert row["note"] == ""
+        assert float(row["q"]) < float(row["q_critical"])
+        assert float(row["r"]) < float(row["r_critical"])
+        assert flagged(row) is False
 
-    wider_band = read_report(stations, tmp_path / "wide.csv", ratio_min=0.5, ratio_max=2)
-    assert not any(flagged(row) for row in wider_band.values())
 
-
-@pytest.mark.parametrize("option,excluding_limit", [("ratio_min", 1.01), ("ratio_max", 0.99)])
-def test_ratio_limits_include_the_boundary(tmp_path, option, excluding_limit):
+def test_step_change_flags_the_station_and_the_last_year_before_it(tmp_path):
     stations = tmp_path / "stations.csv"
-    write_matrix(stations, [monthly_values((8, 16, 24, 24, 16, 8))] * 4)
+    annual = noisy_network()
+    annual[15:, 3] *= 0.85
+    write_annual(stations, annual)
 
-    rows = read_report(stations, tmp_path / "report.csv", **{option: 1})
+    summary, series = run(stations, tmp_path)
 
-    assert len(rows) == 24
-    assert all(float(row["ratio"]) == pytest.approx(1) for row in rows.values())
-    assert not any(flagged(row) for row in rows.values())
+    assert {station for station, row in summary.items() if flagged(row)} == {"4"}
+    shifted = summary["4"]
+    assert int(shifted["extreme_year"]) == FIRST_YEAR + 14
+    assert float(shifted["q"]) > float(shifted["q_critical"])
+    assert float(shifted["shift"]) == pytest.approx(-0.15, abs=0.02)
+    deviations = [float(series["4", year]["cumulative_deviation"]) for year in range(1981, 2011)]
+    assert float(shifted["q"]) == pytest.approx(max(map(abs, deviations)))
+    assert float(shifted["r"]) == pytest.approx(max(deviations) - min(deviations))
+    assert deviations[-1] == 0
 
-    excluded = read_report(stations, tmp_path / "excluded.csv", **{option: excluding_limit})
-    assert excluded.keys() == rows.keys()
-    assert all(flagged(row) for row in excluded.values())
+
+def test_one_anomalous_year_flags_no_other_station(tmp_path):
+    stations = tmp_path / "stations.csv"
+    annual = noisy_network()
+    annual[10, 2] *= 1.8
+    write_annual(stations, annual)
+
+    summary, _ = run(stations, tmp_path)
+
+    assert not any(flagged(row) for row in summary.values())
+
+
+def test_the_tested_station_is_not_part_of_its_reference():
+    annual = noisy_network()
+    years = np.arange(FIRST_YEAR, FIRST_YEAR + 30)
+    ids = [str(station) for station in range(1, 9)]
+    changed = annual.copy()
+    changed[15:, 3] *= 0.85
+    changed[10, 3] *= 3
+
+    before = _test_station(annual, years, ids, 3, 0.01)
+    after = _test_station(changed, years, ids, 3, 0.01)
+
+    np.testing.assert_array_equal(after.reference, before.reference)
+    np.testing.assert_array_equal(after.reference_stations, before.reference_stations)
+
+
+def test_a_station_excluded_from_the_reference_is_still_tested(tmp_path):
+    stations = tmp_path / "stations.csv"
+    annual = noisy_network()
+    annual[15:, 3] *= 0.85
+    write_annual(stations, annual)
+    years = np.arange(FIRST_YEAR, FIRST_YEAR + 30)
+    ids = [str(station) for station in range(1, 9)]
+    clean = np.delete(annual, 3, axis=1)
+
+    summary, series = run(stations, tmp_path, exclude_from_reference=["4"])
+
+    assert {station for station, row in summary.items() if flagged(row)} == {"4"}
+    assert {int(series["1", year]["reference_stations"]) for year in years} == {6}
+    expected = _test_station(clean, years, [i for i in ids if i != "4"], 0, 0.01)
+    assert float(summary["1"]["q"]) == pytest.approx(expected.q)
+    with pytest.raises(PreprocessingError, match="Unknown stations"):
+        check_stations(stations, tmp_path / "x.csv", start_year=1981, exclude_from_reference=["9"])
+
+
+def test_station_coefficient_does_not_change_the_statistics(tmp_path):
+    annual = noisy_network()
+    annual[15:, 3] *= 0.85
+    scaled = annual.copy()
+    scaled[:, 3] *= 3
+    write_annual(tmp_path / "a.csv", annual)
+    write_annual(tmp_path / "b.csv", scaled)
+    (tmp_path / "one").mkdir()
+    (tmp_path / "two").mkdir()
+
+    first, _ = run(tmp_path / "a.csv", tmp_path / "one")
+    second, _ = run(tmp_path / "b.csv", tmp_path / "two")
+
+    assert float(second["4"]["coefficient"]) == pytest.approx(3 * float(first["4"]["coefficient"]))
+    for column in ("q", "r", "shift"):
+        assert float(second["4"][column]) == pytest.approx(float(first["4"][column]))
+    assert second["4"]["extreme_year"] == first["4"]["extreme_year"]
+
+
+def test_cumulative_deviations_follow_the_rescaled_partial_sums():
+    # Mean 1.5, standard deviation 0.5 (denominator n), n = 6.
+    deviations = cumulative_deviations([1, 1, 1, 2, 2, 2])
+    np.testing.assert_allclose(deviations, np.array([-1, -2, -3, -2, -1, 0]) / math.sqrt(6))
+    assert cumulative_deviations([2.0] * 12) is None
+    assert cumulative_deviations([1.0, 1.0 + 1e-9] * 6) is None
+
+
+def test_q_and_r_match_an_independent_implementation():
+    # Q/sqrt(n) and R/sqrt(n) from pyhomogeneity 1.1 (buishand_q_test and
+    # buishand_range_test) for this series.
+    series = [1.0, 1.3, 0.9, 1.2, 1.05, 0.8, 0.7, 1.1, 0.8, 0.75, 1.25, 0.8]
+    deviations = cumulative_deviations(series)
+    assert np.abs(deviations).max() == pytest.approx(0.8624479015846475, abs=1e-12)
+    assert deviations.max() - deviations.min() == pytest.approx(1.0192566109636787, abs=1e-12)
+    # pyhomogeneity reports the change point as the length of the first segment.
+    assert np.argmax(np.abs(deviations)) + 1 == 5
+
+
+@pytest.mark.parametrize(
+    "years, significance, expected",
+    [
+        # Rows of Buishand (1982), Table 1.
+        (10, 0.1, (1.05, 1.21)),
+        (20, 0.01, (1.42, 1.60)),
+        (30, 0.05, (1.24, 1.50)),
+        (40, 0.1, (1.13, 1.42)),
+        (50, 0.01, (1.52, 1.78)),
+        (100, 0.05, (1.29, 1.62)),
+    ],
+)
+def test_critical_values_match_the_table_at_its_sample_sizes(years, significance, expected):
+    assert critical_values(years, significance) == pytest.approx(expected, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    "years, significance, expected",
+    [
+        # Leander and Buishand (2004), Table 3.2: 1% criteria for 53 and 71 years.
+        (53, 0.01, (1.52, 1.78)),
+        (71, 0.01, (1.53, 1.81)),
+        # Wijngaard et al. (2003), Table IV: simulated R/sqrt(n) for n = 70.
+        (70, 0.01, (None, 1.81)),
+        (70, 0.05, (None, 1.59)),
+    ],
+)
+def test_critical_values_between_the_sizes_agree_with_published_criteria(
+    years, significance, expected
+):
+    for value, published in zip(critical_values(years, significance), expected):
+        if published is not None:
+            assert value == pytest.approx(published, abs=0.015)
+
+
+@pytest.mark.parametrize("years", [15, 70])
+def test_interpolated_critical_values_keep_their_level(years):
+    rng = np.random.default_rng(years)
+    centered = rng.normal(size=(40_000, years))
+    centered -= centered.mean(axis=1, keepdims=True)
+    spread = np.sqrt(np.mean(centered**2, axis=1, keepdims=True))
+    deviations = np.cumsum(centered, axis=1) / (spread * math.sqrt(years))
+    q, r = critical_values(years, 0.01)
+    assert 0.008 < np.mean(np.abs(deviations).max(axis=1) > q) < 0.012
+    assert 0.008 < np.mean(np.ptp(deviations, axis=1) > r) < 0.012
+
+
+def test_critical_values_beyond_the_table():
+    assert critical_values(9) is None
+    q, r = critical_values(400)
+    assert (q, r) == pytest.approx(((1.63 + 1.55) / 2, (2.00 + 1.86) / 2))
+    assert critical_values(10**12) == pytest.approx((1.63, 2.00), abs=1e-4)
+    with pytest.raises(PreprocessingError, match="significance"):
+        critical_values(30, 0.02)
 
 
 def test_missing_year_does_not_advance_either_double_mass_axis(tmp_path):
@@ -114,75 +279,109 @@ def test_missing_year_does_not_advance_either_double_mass_axis(tmp_path):
     with stations.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle, delimiter=";")
         writer.writerow(["step", "id", "x", "y", "value"])
-        for step, value in enumerate(monthly_values(MONTHLY_RAINFALL), start=1):
-            for scale, station in enumerate(("A", "B", "C", "D"), start=1):
+        for step, value in enumerate(monthly_values(LEVELS), start=1):
+            for scale, station in enumerate("ABCDE", start=1):
                 if station != "D" or not 25 <= step <= 36:
                     writer.writerow([step, station, -46, -23 + scale / 10, scale * value])
 
-    rows = read_report(stations, tmp_path / "report.csv", stations_format="long")
+    summary, series = run(stations, tmp_path, stations_format="long")
 
-    assert len(rows) == 24
-    missing = rows["D", 2002]
+    assert int(summary["D"]["years"]) == 11
+    missing = series["D", 1983]
     assert int(missing["months"]) == 0
-    for column in (
-        "annual_total",
-        "ratio",
-        "cumulative_observed",
-        "cumulative_expected",
-        "flagged",
-    ):
+    for column in ("annual_total", "ratio", "cumulative_observed", "cumulative_expected"):
         assert missing[column] == ""
-    assert float(rows["A", 2002]["annual_total"]) == pytest.approx(360)
-    assert float(rows["A", 2002]["cumulative_expected"]) == pytest.approx(720)
-    for year, cumulative in [(2001, 1440), (2003, 3360), (2005, 4800)]:
-        row = rows["D", year]
+    assert int(series["A", 1983]["reference_stations"]) == 3
+    assert float(series["A", 1983]["cumulative_expected"]) == pytest.approx(12 * sum(LEVELS[:3]))
+    for year, last in [(1982, 2), (1984, 4), (1992, 12)]:
+        row = series["D", year]
+        cumulative = 4 * 12 * (sum(LEVELS[:last]) - (LEVELS[2] if last > 2 else 0))
         assert float(row["cumulative_observed"]) == pytest.approx(cumulative)
         assert float(row["cumulative_expected"]) == pytest.approx(cumulative)
 
 
 def test_hydrological_year_starts_in_october_and_uses_start_year_label(tmp_path):
     stations = tmp_path / "stations.csv"
-    write_matrix(stations, [[scale * value for value in range(1, 73)] for scale in (1, 2, 3, 4)])
+    write_matrix(stations, [[scale * (1 + v % 7) for v in range(1, 145)] for scale in range(1, 6)])
 
-    rows = read_report(
-        stations,
-        tmp_path / "report.csv",
-        start_month=9,
-        year_start_month=10,
-        min_months=11,
-    )
+    _, series = run(stations, tmp_path, start_month=9, year_start_month=10, min_months=11)
 
-    assert int(rows["1", 1999]["months"]) == 1
-    assert rows["1", 1999]["annual_total"] == ""
-    for year, first_step in enumerate((2, 14, 26, 38, 50), start=2000):
-        row = rows["1", year]
+    assert int(series["1", 1980]["months"]) == 1
+    assert series["1", 1980]["annual_total"] == ""
+    for year, first_step in enumerate(range(2, 134, 12), start=1981):
+        row = series["1", year]
         assert int(row["months"]) == 12
-        assert float(row["annual_total"]) == pytest.approx(sum(range(first_step, first_step + 12)))
-    assert int(rows["1", 2005]["months"]) == 11
-    assert float(rows["1", 2005]["annual_total"]) == pytest.approx(sum(range(62, 73)))
+        steps = range(first_step, first_step + 12)
+        assert float(row["annual_total"]) == pytest.approx(sum(1 + v % 7 for v in steps))
+    assert int(series["1", 1992]["months"]) == 11
 
 
 def test_constant_station_has_blank_correlation(tmp_path):
     stations = tmp_path / "stations.csv"
-    variable = [monthly_values(scale * level for level in MONTHLY_RAINFALL) for scale in (1, 2, 3)]
-    write_matrix(stations, [*variable, monthly_values((10,) * 6)])
+    variable = [monthly_values(scale * level for level in LEVELS) for scale in (1, 2, 3, 4)]
+    write_matrix(stations, [*variable, monthly_values((100,) * 12)])
 
-    rows = read_report(stations, tmp_path / "report.csv")
+    summary, _ = run(stations, tmp_path)
 
-    for year in range(2000, 2006):
-        assert rows["4", year]["correlation"] == ""
-        assert float(rows["4", year]["ratio"]) > 0
-        assert float(rows["1", year]["correlation"]) > 0.9
+    assert summary["5"]["correlation"] == ""
+    assert float(summary["1"]["correlation"]) > 0.9
 
 
-def test_report_cannot_overwrite_station_input(tmp_path):
+def test_reports_cannot_overwrite_the_input_or_each_other(tmp_path):
     stations = tmp_path / "stations.csv"
-    write_matrix(stations, [monthly_values(MONTHLY_RAINFALL)] * 4)
+    write_annual(stations, noisy_network())
     original = stations.read_bytes()
 
-    with pytest.raises(PreprocessingError, match="different files"):
-        check_stations(stations, stations, start_year=2000)
+    for output, series in [
+        (stations, None),
+        (tmp_path / "summary.csv", stations),
+        (tmp_path / "same.csv", tmp_path / "same.csv"),
+    ]:
+        with pytest.raises(PreprocessingError, match="different files"):
+            check_stations(stations, output, series=series, start_year=FIRST_YEAR)
     assert stations.read_bytes() == original
+    assert not (tmp_path / "summary.csv").exists()
+
+
+def test_series_is_optional(tmp_path):
+    stations = tmp_path / "stations.csv"
+    write_annual(stations, noisy_network())
+    summary = tmp_path / "summary.csv"
+
+    check_stations(stations, summary, start_year=FIRST_YEAR)
+
+    assert len(read_csv(summary)) == 8
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["stations.csv", "summary.csv"]
+
+
+def test_station_with_too_few_years_is_reported_untested(tmp_path):
+    stations = tmp_path / "stations.csv"
+    annual = noisy_network(years=14)
+    annual[:6, 0] = np.nan
+    write_matrix(
+        stations,
+        [
+            [None if math.isnan(value) else value for value in monthly_values(column / 12)]
+            for column in annual.T
+        ],
+    )
+
+    summary, _ = run(stations, tmp_path)
+
+    untested = summary["1"]
+    assert int(untested["years"]) == 8
+    assert untested["q"] == untested["q_critical"] == untested["flagged"] == ""
+    assert "needs 10" in untested["note"]
+    assert all(flagged(summary[str(station)]) is not None for station in range(2, 9))
+
+
+@pytest.mark.parametrize("stations_count, years", [(4, 12), (5, 9)])
+def test_network_too_small_for_any_test_is_an_error(tmp_path, stations_count, years):
+    stations = tmp_path / "stations.csv"
+    write_annual(stations, noisy_network(stations=stations_count, years=years))
+    with pytest.raises(PreprocessingError, match="No station could be tested"):
+        check_stations(stations, tmp_path / "summary.csv", start_year=FIRST_YEAR)
+    assert not (tmp_path / "summary.csv").exists()
 
 
 def test_station_scales_follow_equation_27_and_the_unit_modal_index():
@@ -212,17 +411,22 @@ def test_both_axes_need_enough_observations_for_the_mode():
 
 def test_uniformly_dry_year_and_local_zero_are_observations(tmp_path):
     stations = tmp_path / "stations.csv"
-    levels = [10, 11, 0, 9, 12, 10]
+    levels = [10, 11, 0, 9, 12, 10, 11, 9, 10, 12, 11, 10]
     values = [monthly_values(levels) for _ in range(5)]
     values[-1][-12:] = [0] * 12
     write_matrix(stations, values)
-    rows = read_report(stations, tmp_path / "report.csv")
-    dry = rows["5", 2002]
-    assert float(dry["annual_total"]) == float(dry["regional_index"]) == 0
-    assert dry["ratio"] == dry["flagged"] == ""
-    assert float(dry["cumulative_observed"]) == float(rows["5", 2001]["cumulative_observed"])
-    local = rows["5", 2005]
-    assert float(local["ratio"]) == 0 and flagged(local)
+
+    summary, series = run(stations, tmp_path)
+
+    dry = series["5", 1983]
+    assert float(dry["annual_total"]) == float(dry["reference_index"]) == 0
+    assert dry["ratio"] == dry["cumulative_deviation"] == ""
+    assert float(dry["cumulative_observed"]) == float(series["5", 1982]["cumulative_observed"])
+    local = series["5", 1992]
+    assert float(local["ratio"]) == 0
+    assert local["cumulative_deviation"] == "0.0"
+    assert int(summary["5"]["years"]) == 11
+    assert int(summary["5"]["extreme_year"]) == 1991
 
 
 def test_staggered_proportional_network_shares_one_scale():
@@ -235,24 +439,13 @@ def test_staggered_proportional_network_shares_one_scale():
     np.testing.assert_allclose(np.outer(indices, scales)[available], totals[available])
 
 
-def test_constant_regional_index_has_no_correlation(tmp_path):
+def test_constant_reference_has_no_correlation(tmp_path):
     stations = tmp_path / "stations.csv"
-    levels = [800, 900, 1000, 1100]
-    write_matrix(stations, [monthly_values(levels[i:] + levels[:i]) for i in range(4)])
-    rows = read_report(stations, tmp_path / "report.csv")
-    assert all(row["correlation"] == "" for row in rows.values())
-
-
-def test_staggered_constant_regional_index_has_no_correlation(tmp_path):
-    stations = tmp_path / "stations.csv"
-    levels = [800, 900, 1000, 1100, 1000, None]
-    values = []
-    for station in range(6):
-        rotated = [levels[(station - year) % 6] for year in range(6)]
-        values.append(monthly_values(None if x is None else (station + 1) * x for x in rotated))
-    write_matrix(stations, values)
-    rows = read_report(stations, tmp_path / "report.csv")
-    assert all(row["correlation"] == "" for row in rows.values())
+    constant = [monthly_values((100 * scale,) * 12) for scale in (1, 2, 3, 4)]
+    write_matrix(stations, [*constant, monthly_values(LEVELS)])
+    summary, series = run(stations, tmp_path)
+    assert {float(series["5", year]["reference_index"]) for year in range(1981, 1993)} == {1}
+    assert summary["5"]["correlation"] == ""
 
 
 @pytest.mark.parametrize(
@@ -261,8 +454,7 @@ def test_staggered_constant_regional_index_has_no_correlation(tmp_path):
         ({"start_month": 0}, "start year and start months"),
         ({"year_start_month": 13}, "start year and start months"),
         ({"min_months": 13}, "min_months"),
-        ({"ratio_min": 1.5, "ratio_max": 1.2}, "Ratio bounds"),
-        ({"ratio_max": float("inf")}, "Ratio bounds"),
+        ({"significance": 0.02}, "significance"),
         ({"delimiter": ""}, "delimiter"),
     ],
 )

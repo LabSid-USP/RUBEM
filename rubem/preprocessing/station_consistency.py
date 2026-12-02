@@ -1,8 +1,11 @@
-"""Regional rainfall indices and station-by-station double mass diagnostics."""
+"""Rainfall station homogeneity against a regional vector that leaves the station out."""
 
+import contextlib
 import csv
 import logging
 import math
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +21,60 @@ from .stations import (
 progress = logging.getLogger("rubem.progress")
 
 VECTOR_RTOL = 1e-8
+# A ratio series whose spread is below this fraction of its mean is constant:
+# rescaling the convergence error of the vector would otherwise invent a statistic.
+CONSTANT_RTOL = 1e-6
+MIN_TEST_YEARS = 10
+
+# Critical values of Q/sqrt(n) and R/sqrt(n) by significance level, for the
+# sample sizes below and the asymptotic limit (last entry), from Buishand
+# (1982, Table 1) as reproduced in open sources. Wijngaard et al. (2003,
+# Table IV) confirm the R rows at 1% and 5%.
+CRITICAL_SAMPLE_SIZES = (10, 20, 30, 40, 50, 100)
+CRITICAL_VALUES = {
+    0.1: (
+        (1.05, 1.10, 1.12, 1.13, 1.14, 1.17, 1.22),
+        (1.21, 1.34, 1.40, 1.42, 1.44, 1.50, 1.62),
+    ),
+    0.05: (
+        (1.14, 1.22, 1.24, 1.26, 1.27, 1.29, 1.36),
+        (1.28, 1.43, 1.50, 1.53, 1.55, 1.62, 1.75),
+    ),
+    0.01: (
+        (1.29, 1.42, 1.46, 1.50, 1.52, 1.55, 1.63),
+        (1.38, 1.60, 1.70, 1.74, 1.78, 1.86, 2.00),
+    ),
+}
+
+SUMMARY_COLUMNS = (
+    "station",
+    "first_year",
+    "last_year",
+    "years",
+    "coefficient",
+    "correlation",
+    "q",
+    "q_critical",
+    "r",
+    "r_critical",
+    "extreme_year",
+    "shift",
+    "flagged",
+    "note",
+)
+SERIES_COLUMNS = (
+    "station",
+    "year",
+    "months",
+    "annual_total",
+    "reference_index",
+    "reference_stations",
+    "expected",
+    "ratio",
+    "cumulative_observed",
+    "cumulative_expected",
+    "cumulative_deviation",
+)
 
 
 def _annual_totals(values, start_year, start_month, year_start_month, min_months):
@@ -143,80 +200,199 @@ def _varies(series, relative_resolution):
     return np.ptp(series) > relative_resolution * series.max()
 
 
-def _write_report(path, ids, years, months, totals, indices, coefficients, ratio_min, ratio_max):
-    flagged_count = 0
-    compared_count = 0
-    with AtomicOutput(path) as temp, temp.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
+def critical_values(years: int, significance: float = 0.01) -> tuple[float, float] | None:
+    """Return the critical values of ``Q/sqrt(n)`` and ``R/sqrt(n)`` for ``years`` test years.
+
+    The table of Buishand (1982) is interpolated linearly in ``1/sqrt(n)``,
+    with ``1/sqrt(n) = 0`` for the asymptotic row. Below ten years the table
+    gives no value and this returns ``None``.
+    """
+    if significance not in CRITICAL_VALUES:
+        raise PreprocessingError(
+            f"The significance level must be one of {', '.join(map(str, CRITICAL_VALUES))}."
+        )
+    if years < MIN_TEST_YEARS:
+        return None
+    # The finite-sample departure from the asymptotic value shrinks roughly as
+    # 1/sqrt(n); np.interp needs increasing abscissae, hence the reversed rows.
+    knots = [0.0, *(1 / math.sqrt(size) for size in reversed(CRITICAL_SAMPLE_SIZES))]
+    q_row, r_row = CRITICAL_VALUES[significance]
+    return tuple(float(np.interp(1 / math.sqrt(years), knots, row[::-1])) for row in (q_row, r_row))
+
+
+def cumulative_deviations(series: np.ndarray) -> np.ndarray | None:
+    """Return the rescaled adjusted partial sums ``S**_k``, ``k = 1..n``, of a series.
+
+    ``S**_k`` sums the deviations from the series mean up to ``k`` and divides
+    by ``s * sqrt(n)``, where ``s`` is the standard deviation with denominator
+    ``n`` (Leander and Buishand, 2004, p. 7), so ``S**_n`` is zero. A series
+    whose spread does not exceed ``CONSTANT_RTOL`` of its mean has no
+    resolvable deviation and returns ``None``.
+    """
+    series = np.asarray(series, dtype=float)
+    centered = series - series.mean()
+    spread = math.sqrt(np.mean(centered**2))
+    if spread <= CONSTANT_RTOL * abs(series.mean()):
+        return None
+    deviations = np.cumsum(centered) / (spread * math.sqrt(len(series)))
+    deviations[-1] = 0.0
+    return deviations
+
+
+@dataclass
+class _StationTest:
+    """One station compared with the regional vector fitted without it."""
+
+    reference: np.ndarray
+    reference_stations: np.ndarray
+    expected: np.ndarray
+    coefficient: float | None = None
+    correlation: float | None = None
+    tested: np.ndarray | None = None
+    deviations: np.ndarray | None = None
+    q: float | None = None
+    r: float | None = None
+    critical: tuple[float, float] | None = None
+    extreme_year: int | None = None
+    shift: float | None = None
+    note: str = ""
+
+    @property
+    def flagged(self) -> bool | None:
+        if self.critical is None:
+            return None
+        if self.q is None:
+            return False
+        return bool(self.q > self.critical[0] or self.r > self.critical[1])
+
+
+def _correlation(observed, reference):
+    paired = np.isfinite(observed) & np.isfinite(reference)
+    observed, reference = observed[paired], reference[paired]
+    # Iterative estimates carry convergence error in addition to roundoff.
+    if (
+        len(observed) >= 2
+        and _varies(observed, 8 * np.finfo(float).eps)
+        and _varies(reference, 10 * VECTOR_RTOL)
+    ):
+        return float(np.corrcoef(observed / observed.max(), reference / reference.max())[0, 1])
+    return None
+
+
+def _test_station(totals, years, ids, col, significance, excluded=()):
+    """Test one station against the regional vector of the other stations.
+
+    The reference never uses the tested station or the ``excluded`` columns.
+    """
+    others = totals.copy()
+    others[:, [col, *excluded]] = np.nan
+    observed = totals[:, col]
+    blank = np.full(len(years), np.nan)
+    members = np.isfinite(others).sum(axis=1)
+    try:
+        reference, _ = _regional_vector(others, years, ids)
+    except PreprocessingError as error:
+        return _StationTest(
+            blank, members, blank, note=f"No reference without this station: {error}"
+        )
+    result = _StationTest(reference, members, blank, correlation=_correlation(observed, reference))
+    result.tested = np.isfinite(observed) & np.isfinite(reference) & (reference > 0)
+    count = int(result.tested.sum())
+    if count < MIN_TEST_YEARS:
+        result.note = f"{count} years pair the station with a positive reference; the test needs {MIN_TEST_YEARS}."
+        return result
+    ratios = observed[result.tested] / reference[result.tested]
+    try:
+        coefficient = _sample_mode(ratios, f"station {ids[col]}")
+    except PreprocessingError as error:
+        result.note = str(error)
+        return result
+    if coefficient <= 0:
+        result.note = "The station has no positive rainfall to scale against the reference."
+        return result
+    result.coefficient = coefficient
+    result.expected = coefficient * reference
+    result.critical = critical_values(count, significance)
+    ratios = ratios / coefficient
+    result.deviations = cumulative_deviations(ratios)
+    if result.deviations is None:
+        result.note = "The ratio to the reference is constant; there is no break to test."
+        return result
+    absolute = np.abs(result.deviations)
+    result.q = float(absolute.max())
+    result.r = float(result.deviations.max() - result.deviations.min())
+    # In a single-shift model the extreme is the last year before the change.
+    extreme = int(np.argmax(absolute))
+    result.extreme_year = int(years[result.tested][extreme])
+    result.shift = float(ratios[extreme + 1 :].mean() / ratios[: extreme + 1].mean() - 1)
+    return result
+
+
+def _optional(value):
+    return value if value is not None and np.isfinite(value) else None
+
+
+def _write_series(handle, ids, years, months, totals, tests):
+    writer = csv.writer(handle)
+    writer.writerow(SERIES_COLUMNS)
+    for col, (station, test) in enumerate(zip(ids, tests)):
+        observed = totals[:, col]
+        paired = np.isfinite(observed) & np.isfinite(test.expected)
+        deviations = np.full(len(years), np.nan)
+        if test.deviations is not None:
+            deviations[test.tested] = test.deviations
+        cumulative_observed = np.where(paired, np.cumsum(np.where(paired, observed, 0)), np.nan)
+        cumulative_expected = np.where(
+            paired, np.cumsum(np.where(paired, test.expected, 0)), np.nan
+        )
+        for row, year in enumerate(years):
+            expected = test.expected[row]
+            ratio = observed[row] / expected if paired[row] and expected > 0 else None
+            writer.writerow(
+                (
+                    station,
+                    year,
+                    months[row, col],
+                    _optional(observed[row]),
+                    _optional(test.reference[row]),
+                    test.reference_stations[row],
+                    _optional(expected),
+                    ratio,
+                    _optional(cumulative_observed[row]),
+                    _optional(cumulative_expected[row]),
+                    _optional(deviations[row]),
+                )
+            )
+
+
+def _write_summary(handle, ids, years, tests):
+    writer = csv.writer(handle)
+    writer.writerow(SUMMARY_COLUMNS)
+    for station, test in zip(ids, tests):
+        tested_years = years[test.tested] if test.tested is not None else years[:0]
         writer.writerow(
             (
-                "station",
-                "year",
-                "months",
-                "annual_total",
-                "regional_index",
-                "coefficient",
-                "correlation",
-                "ratio",
-                "cumulative_observed",
-                "cumulative_expected",
-                "flagged",
+                station,
+                tested_years.min() if len(tested_years) else None,
+                tested_years.max() if len(tested_years) else None,
+                len(tested_years),
+                test.coefficient,
+                test.correlation,
+                test.q,
+                test.critical[0] if test.critical else None,
+                test.r,
+                test.critical[1] if test.critical else None,
+                test.extreme_year,
+                test.shift,
+                test.flagged,
+                test.note or None,
             )
         )
-        for col, station in enumerate(ids):
-            annual = totals[:, col]
-            coefficient = coefficients[col]
-            paired = np.isfinite(annual) & np.isfinite(indices) & np.isfinite(coefficient)
-            observed, regional = annual[paired], indices[paired]
-            correlation = None
-            # Iterative estimates carry convergence error in addition to roundoff.
-            if (
-                len(observed) >= 2
-                and _varies(observed, 8 * np.finfo(float).eps)
-                and _varies(regional, 10 * VECTOR_RTOL)
-            ):
-                correlation = np.corrcoef(observed / observed.max(), regional / regional.max())[
-                    0, 1
-                ]
-            cumulative_observed = cumulative_expected = 0.0
-            for row, year in enumerate(years):
-                value, index = annual[row], indices[row]
-                ratio = flagged = None
-                if paired[row]:
-                    expected = coefficient * index
-                    cumulative_observed += value
-                    cumulative_expected += expected
-                    if expected > 0:
-                        ratio = value / expected
-                        flagged = (
-                            ratio < ratio_min and not math.isclose(ratio, ratio_min, rel_tol=1e-12)
-                        ) or (
-                            ratio > ratio_max and not math.isclose(ratio, ratio_max, rel_tol=1e-12)
-                        )
-                        compared_count += 1
-                        flagged_count += int(flagged)
-                writer.writerow(
-                    (
-                        station,
-                        year,
-                        months[row, col],
-                        value if np.isfinite(value) else None,
-                        index if np.isfinite(index) else None,
-                        coefficient if np.isfinite(coefficient) else None,
-                        correlation,
-                        ratio,
-                        cumulative_observed if paired[row] else None,
-                        cumulative_expected if paired[row] else None,
-                        flagged,
-                    )
-                )
-    progress.info(
-        "%d stations, %d years: flagged %d of %d station-year ratios (%d unavailable).",
-        len(ids),
-        len(years),
-        flagged_count,
-        compared_count,
-        len(ids) * len(years) - compared_count,
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    return first.resolve() == second.resolve() or (
+        first.exists() and second.exists() and first.samefile(second)
     )
 
 
@@ -225,32 +401,52 @@ def check_stations(
     output: PathInput,
     *,
     start_year: int,
+    series: PathInput | None = None,
     start_month: int = 1,
     year_start_month: int = 1,
     min_months: int = 12,
     stations_format: str = "matrix",
     delimiter: str = ";",
-    ratio_min: float = 0.8,
-    ratio_max: float = 1.2,
+    significance: float = 0.01,
+    exclude_from_reference: Sequence[str] = (),
 ) -> Path:
-    """Write a diagnostic CSV for monthly rainfall from a homogeneous region."""
+    """Test the homogeneity of monthly rainfall stations from one homogeneous region.
+
+    Each station is compared with the regional vector (Hiez, 1977) fitted on
+    the other stations, and the cumulative deviations of its annual ratio to
+    that reference give the statistics Q and R of Buishand (1982). The
+    summary CSV ``output`` has one row per station. The optional ``series``
+    CSV has one row per station and year with the double mass and cumulative
+    deviation columns. Stations in ``exclude_from_reference`` are still tested
+    but take no part in the reference of any station.
+
+    :returns: The path of the summary CSV.
+    :raises PreprocessingError: If the options or the station data are invalid,
+        or if no station can be tested.
+    """
     source, target = as_path(stations), as_path(output)
-    if source.resolve() == target.resolve() or (target.exists() and source.samefile(target)):
-        raise PreprocessingError("The report and station file must be different files.")
+    paths = [source, target] if series is None else [source, target, as_path(series)]
+    if any(_same_file(a, b) for i, a in enumerate(paths) for b in paths[i + 1 :]):
+        raise PreprocessingError(
+            "The summary, the series and the station file must be different files."
+        )
     if not (1 <= start_year <= 9999 and 1 <= start_month <= 12 and 1 <= year_start_month <= 12):
         raise PreprocessingError("Supply a valid start year and start months.")
     if not 1 <= min_months <= 12:
         raise PreprocessingError("min_months must be between 1 and 12.")
-    if not (0 <= ratio_min <= ratio_max and math.isfinite(ratio_max)):
-        raise PreprocessingError(
-            "Ratio bounds must be finite, nonnegative and in increasing order."
-        )
+    critical_values(MIN_TEST_YEARS, significance)
     if len(delimiter) != 1:
         raise PreprocessingError("The delimiter must be a single character.")
     data = read_stations(source, StationsFormat(stations_format), delimiter, allow_missing=True)
     duplicates = duplicate_station_coordinates(data)
     if duplicates:
         raise PreprocessingError(duplicates)
+    unknown = sorted(set(exclude_from_reference) - set(data.ids))
+    if unknown:
+        raise PreprocessingError(
+            f"Unknown stations to exclude from the reference: {', '.join(unknown)}."
+        )
+    excluded = [data.ids.index(station) for station in dict.fromkeys(exclude_from_reference)]
     if (data.values < 0).any():
         raise PreprocessingError(
             "Monthly rainfall must be nonnegative. Use blanks for missing values."
@@ -260,12 +456,41 @@ def check_stations(
             years, months, totals = _annual_totals(
                 data.values, start_year, start_month, year_start_month, min_months
             )
-            indices, coefficients = _regional_vector(totals, years, data.ids)
-            _write_report(
-                target, data.ids, years, months, totals, indices, coefficients, ratio_min, ratio_max
-            )
+            tests = [
+                _test_station(totals, years, data.ids, col, significance, excluded)
+                for col in range(totals.shape[1])
+            ]
     except FloatingPointError as error:
         raise PreprocessingError(
             "Rainfall values exceed the numerical range of the analysis."
         ) from error
+    tested = [test for test in tests if test.critical is not None]
+    if not tested:
+        reasons = "; ".join(f"{station}: {test.note}" for station, test in zip(data.ids, tests))
+        raise PreprocessingError(
+            "No station could be tested. Each test needs a regional vector fitted on at least "
+            f"four other stations and {MIN_TEST_YEARS} years with a positive reference ({reasons})"
+        )
+    with contextlib.ExitStack() as stack:
+        # Both reports replace their destinations only after both are written.
+        summary = stack.enter_context(AtomicOutput(target))
+        if series is not None:
+            series_temp = stack.enter_context(AtomicOutput(series))
+            with series_temp.open("w", newline="", encoding="utf-8") as handle:
+                _write_series(handle, data.ids, years, months, totals, tests)
+        with summary.open("w", newline="", encoding="utf-8") as handle:
+            _write_summary(handle, data.ids, years, tests)
+    flagged = [
+        f"{station} (extreme {test.extreme_year})"
+        for station, test in zip(data.ids, tests)
+        if test.flagged
+    ]
+    progress.info(
+        "Tested %d of %d stations at the %g%% level per statistic; flagged %d%s.",
+        len(tested),
+        len(tests),
+        100 * significance,
+        len(flagged),
+        f": {', '.join(flagged)}" if flagged else "",
+    )
     return target

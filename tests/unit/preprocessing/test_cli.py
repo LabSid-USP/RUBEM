@@ -74,7 +74,13 @@ class TestPreprocessCommand:
     @pytest.mark.unit
     def test_check_stations_reports_and_maps_errors(self, tmp_path, capsys, restore_logging):
         source, report = tmp_path / "stations.csv", tmp_path / "report.csv"
-        source.write_text("".join(f"{i},0" + ",1" * 36 + "\n" for i in range(4)))
+        series = tmp_path / "series.csv"
+        months = [f"{10 + (month * 7) % 5}" for month in range(120)]
+        source.write_text(
+            "".join(
+                f"{i},0," + ",".join(str(i * float(v)) for v in months) + "\n" for i in range(1, 7)
+            )
+        )
         command = [
             "preprocess",
             "check-stations",
@@ -83,14 +89,20 @@ class TestPreprocessCommand:
             "2000",
             "--delimiter",
             ",",
+            "--significance",
+            "0.05",
+            "--exclude-from-reference",
+            "5",
+            "--series",
+            str(series),
             "-o",
         ]
 
         main([*command, str(report)])
         output = capsys.readouterr().out
         assert str(report) in output
-        assert "flagged 0 of 12 station-year ratios" in output
-        assert report.is_file()
+        assert "Tested 6 of 6 stations at the 5% level per statistic; flagged 0." in output
+        assert report.is_file() and series.is_file()
 
         with pytest.raises(SystemExit) as error:
             main([*command, str(source)])

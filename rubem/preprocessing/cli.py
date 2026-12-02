@@ -211,9 +211,17 @@ def check_stations_command(
         Path, typer.Argument(exists=True, dir_okay=False, help="Monthly rainfall station CSV.")
     ],
     output: Annotated[
-        Path, typer.Option("-o", "--output", dir_okay=False, help="Diagnostic CSV to write.")
+        Path,
+        typer.Option("-o", "--output", dir_okay=False, help="Station summary CSV to write."),
     ],
     start_year: Annotated[int, typer.Option(min=1, max=9999, help="Calendar year of step 1.")],
+    series: Annotated[
+        Path | None,
+        typer.Option(
+            dir_okay=False,
+            help="Station-year CSV to write with the double mass and cumulative deviation columns.",
+        ),
+    ] = None,
     start_month: Annotated[int, typer.Option(min=1, max=12, help="Calendar month of step 1.")] = 1,
     year_start_month: Annotated[
         int, typer.Option(min=1, max=12, help="First month of each reporting year.")
@@ -225,14 +233,19 @@ def check_stations_command(
         str, typer.Option(help="Station layout: matrix or long.")
     ] = "matrix",
     delimiter: Annotated[str, typer.Option(help="Station file column delimiter.")] = ";",
-    ratio_min: Annotated[
-        float, typer.Option(min=0, help="Lower bound of the accepted observed/expected ratio.")
-    ] = 0.8,
-    ratio_max: Annotated[
-        float, typer.Option(min=0, help="Upper bound of the accepted observed/expected ratio.")
-    ] = 1.2,
+    significance: Annotated[
+        float,
+        typer.Option(help="Significance level of each statistic: 0.1, 0.05 or 0.01."),
+    ] = 0.01,
+    exclude_from_reference: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--exclude-from-reference",
+            help="Station to test but keep out of every reference (repeatable).",
+        ),
+    ] = None,
 ) -> None:
-    """Check monthly rainfall against a regional vector before kriging."""
+    """Test monthly rainfall stations for breaks against a regional vector before kriging."""
     from .station_consistency import check_stations
 
     print(
@@ -246,8 +259,9 @@ def check_stations_command(
                 min_months=min_months,
                 stations_format=stations_format,
                 delimiter=delimiter,
-                ratio_min=ratio_min,
-                ratio_max=ratio_max,
+                series=series,
+                significance=significance,
+                exclude_from_reference=exclude_from_reference or (),
             )
         )
     )
