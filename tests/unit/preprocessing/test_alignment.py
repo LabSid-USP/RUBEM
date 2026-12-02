@@ -430,14 +430,33 @@ def test_non_positive_and_nan_alpha_are_transparent(tmp_path, transparent):
 def test_each_band_keeps_its_own_no_data_value(tmp_path):
     from osgeo import gdal
 
-    src = _multiband(tmp_path / "bands.tif", [[[-99, 5]], [[-88, -99]]], dtype=gdal.GDT_Int16)
-    with gdal.Open(str(src), gdal.GA_Update) as dataset:
-        dataset.GetRasterBand(1).SetNoDataValue(-99)
-        dataset.GetRasterBand(2).SetNoDataValue(-88)
-    [out] = align(src, src, tmp_path / "out", resampling="nearest", band=2)
+    # A GeoTIFF holds one no-data value for all bands; a VRT holds one per band.
+    first = _raster(tmp_path / "first.tif", np.array([[-99, 5]], dtype=np.int16), nodata=-99)
+    second = _raster(tmp_path / "second.tif", np.array([[-88, -99]], dtype=np.int16), nodata=-88)
+    src = tmp_path / "bands.vrt"
+    gdal.BuildVRT(str(src), [str(first), str(second)], separate=True).Close()
+    with gdal.Open(str(src)) as dataset:
+        assert [dataset.GetRasterBand(n).GetNoDataValue() for n in (1, 2)] == [-99, -88]
+    clone = _raster(tmp_path / "clone.tif", np.ones((1, 2)))
+    [out] = align(src, clone, tmp_path / "out", resampling="nearest", band=2)
     result = read_raster(out)
     np.testing.assert_array_equal(result.mask(), [[False, True]])
     assert result.array[0, 1] == -99
+
+
+def test_wide_integer_band_without_no_data_is_warped_in_place(tmp_path):
+    from osgeo import gdal
+
+    from rubem.preprocessing.alignment import _warp_source
+
+    plain = _raster(tmp_path / "plain.tif", np.array([[2147483600, 7]], dtype=np.int32))
+    marked = _raster(tmp_path / "marked.tif", np.array([[2147483600, 7]], dtype=np.int32), nodata=7)
+    with gdal.Open(str(plain)) as dataset:
+        prepared, labels = _warp_source(dataset, "nearest", 1)
+        assert prepared is dataset and labels is None
+    with gdal.Open(str(marked)) as dataset:
+        prepared, _ = _warp_source(dataset, "nearest", 1)
+        assert prepared is not dataset
 
 
 def test_output_cannot_replace_a_file_that_a_vrt_input_reads(tmp_path):

@@ -32,13 +32,15 @@ logger = logging.getLogger(__name__)
 # Methods that compute an aligned cell from several source cells' values.
 _INTERPOLATING = ("bilinear", "cubic", "average")
 
-# Bands GDAL can warp unchanged. Wider integers can lose their no-data match in
-# GDAL's comparison, and floating bands can hold NaN that GDAL does not mask.
+# Bands GDAL can warp unchanged. GDAL cannot separate 32-bit integers next to
+# a no-data value from it, so those bands go unchanged only without one.
+# Floating bands always need a copy, because GDAL does not mask NaN.
 _DIRECT_TYPES = tuple(
     getattr(gdal, name)
     for name in ("GDT_Byte", "GDT_Int8", "GDT_UInt16", "GDT_Int16")
     if hasattr(gdal, name)
 )
+_DIRECT_WITHOUT_NODATA = (gdal.GDT_Int32, gdal.GDT_UInt32)
 
 
 class AlignmentArgumentError(PreprocessingError):
@@ -199,7 +201,10 @@ def _warp_source(source, method: str, band_number: int):
         source.RasterCount == 1
         and not encode
         and not explicit_mask
-        and band.DataType in _DIRECT_TYPES
+        and (
+            band.DataType in _DIRECT_TYPES
+            or (band.DataType in _DIRECT_WITHOUT_NODATA and band.GetNoDataValue() is None)
+        )
     ):
         return source, None
 
