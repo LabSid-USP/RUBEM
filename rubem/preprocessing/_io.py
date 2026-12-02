@@ -299,10 +299,11 @@ def write_geotiff(
     if (
         nodata is not None
         and type_code in (gdal.GDT_Int64, gdal.GDT_UInt64)
-        and not _is_integral(nodata)
+        and not _fits_64_bit_integer(nodata, type_code == gdal.GDT_UInt64)
     ):
         raise PreprocessingError(
-            f"A 64-bit integer GeoTIFF needs an integer no-data value, not {nodata}."
+            f"A 64-bit integer GeoTIFF needs an integer no-data value within its range, "
+            f"not {nodata}."
         )
     with AtomicOutput(destination) as temporary:
         # GDAL derives the driver from the extension of the final name; the
@@ -326,11 +327,13 @@ def write_geotiff(
     return as_path(destination)
 
 
-def _is_integral(value) -> bool:
+def _fits_64_bit_integer(value, unsigned: bool) -> bool:
     try:
-        return int(value) == value
+        integral = int(value)
     except (OverflowError, ValueError):
         return False
+    low, high = (0, 2**64 - 1) if unsigned else (-(2**63), 2**63 - 1)
+    return integral == value and low <= integral <= high
 
 
 def write_pcraster_map(

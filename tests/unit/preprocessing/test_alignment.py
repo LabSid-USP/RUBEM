@@ -474,6 +474,38 @@ def test_output_cannot_replace_a_file_that_a_vrt_input_reads(tmp_path):
     assert second.read_bytes() == before
 
 
+def test_output_cannot_replace_a_file_that_a_nested_vrt_reads(tmp_path):
+    from osgeo import gdal
+
+    data = tmp_path / "stackdata"
+    first = _raster(data / "first.tif", [[1, 2], [3, 4]])
+    second = _raster(data / "outer_band2.tif", [[10, 20], [30, 40]])
+    before = second.read_bytes()
+    inner = tmp_path / "inner.vrt"
+    gdal.BuildVRT(str(inner), [str(second)]).Close()
+    outer = tmp_path / "outer.vrt"
+    gdal.BuildVRT(str(outer), [str(first), str(inner)], separate=True).Close()
+    clone = _raster(tmp_path / "clone.tif", [[0]], (0, 1000, 0, 1500, 0, -1000))
+    with pytest.raises(PreprocessingError, match="overwrite an input"):
+        align(outer, clone, data, band=2)
+    assert second.read_bytes() == before
+
+
+def test_manifest_cannot_replace_a_file_that_the_clone_reads(tmp_path):
+    from osgeo import gdal
+
+    out = tmp_path / "out"
+    backing = _raster(out / "manifest.csv", [[0]], (0, 1000, 0, 1500, 0, -1000))
+    before = backing.read_bytes()
+    clone = tmp_path / "clone.vrt"
+    gdal.BuildVRT(str(clone), [str(backing)]).Close()
+    src_dir = tmp_path / "series"
+    _raster(src_dir / "a.tif", np.ones((2, 2)))
+    with pytest.raises(PreprocessingError, match="overwrite an input or the clone"):
+        align(src_dir, clone, out)
+    assert backing.read_bytes() == before
+
+
 @pytest.mark.parametrize("sidecar", [".msk", ".MSK", ".ovr", ".OVR", ".aux.xml"])
 def test_stale_sidecars_of_the_output_are_refused(tmp_path, sidecar):
     src = _raster(tmp_path / "source.tif", np.ones((2, 2)))

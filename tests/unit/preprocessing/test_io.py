@@ -38,12 +38,21 @@ def sample(nodata=-9999.0):
 
 class TestReadWrite:
     @pytest.mark.unit
-    @pytest.mark.parametrize("nodata", [1.9, float("nan"), float("inf")])
-    def test_64_bit_geotiff_refuses_a_fractional_no_data_value(self, tmp_path, nodata):
+    @pytest.mark.parametrize(
+        "dtype, nodata",
+        [
+            (np.int64, 1.9),
+            (np.int64, float("nan")),
+            (np.int64, float("inf")),
+            (np.int64, 2**63),
+            (np.uint64, -1),
+        ],
+    )
+    def test_64_bit_geotiff_refuses_a_no_data_value_it_cannot_store(self, tmp_path, dtype, nodata):
         ensure_gdal_drivers()
         target = tmp_path / "ids.tif"
         with pytest.raises(PreprocessingError, match="integer no-data"):
-            write_geotiff(target, np.array([[1, 2]], dtype=np.int64), TRANSFORM, nodata=nodata)
+            write_geotiff(target, np.array([[1, 2]], dtype=dtype), TRANSFORM, nodata=nodata)
         assert not target.exists()
 
     @pytest.mark.unit

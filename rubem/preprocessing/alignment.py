@@ -13,6 +13,7 @@ from osgeo import gdal, osr
 from .._paths import PathInput, as_path
 from ..configuration.output_raster_base import same_crs
 from ._io import (
+    MANIFEST_NAME,
     PreprocessingError,
     RasterData,
     ValueScale,
@@ -133,15 +134,25 @@ def _report_band(dataset, file: Path, band_number: int) -> None:
 
 
 def _backing_files(path: Path) -> set[Path]:
-    """Return the files GDAL reads for a raster, such as the sources of a VRT."""
-    if not path.is_file():
-        return set()
-    try:
-        with _gdal().OpenEx(str(path), gdal.OF_RASTER) as dataset:
-            return {Path(name).resolve() for name in dataset.GetFileList() or ()}
-    except RuntimeError:
-        # The raster is reported when it is read.
-        return set()
+    """Return the files GDAL reads for a raster, following VRTs that read other VRTs."""
+    found, pending = {path.resolve()}, [path]
+    while pending:
+        current = pending.pop()
+        if not current.is_file():
+            continue
+        try:
+            with _gdal().OpenEx(str(current), gdal.OF_RASTER) as dataset:
+                names = dataset.GetFileList() or ()
+        except RuntimeError:
+            # Sidecars are not rasters, and an unreadable input is reported
+            # when it is aligned.
+            continue
+        for name in names:
+            member = Path(name).resolve()
+            if member not in found:
+                found.add(member)
+                pending.append(member)
+    return found
 
 
 def _check_coverage(source, clone: RasterData, projection: str) -> None:
@@ -339,7 +350,9 @@ def align(
     protected = {p.resolve() for p in [*files, reference_path]}
     for p in [*files, reference_path]:
         protected |= _backing_files(p)
-    if any(target.resolve() in protected for _, target in targets):
+    if any(target.resolve() in protected for _, target in targets) or (
+        directory and (destination / MANIFEST_NAME).resolve() in protected
+    ):
         raise PreprocessingError(
             "An output would overwrite an input or the clone. Choose another directory."
         )
