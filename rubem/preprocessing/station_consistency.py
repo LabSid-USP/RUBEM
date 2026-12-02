@@ -25,6 +25,8 @@ VECTOR_RTOL = 1e-8
 # rescaling the convergence error of the vector would otherwise invent a statistic.
 CONSTANT_RTOL = 1e-6
 MIN_TEST_YEARS = 10
+# The same minimum the regional vector applies to each fitted station.
+MIN_SCALE_YEARS = 3
 
 # Critical values of Q/sqrt(n) and R/sqrt(n) by significance level, for the
 # sample sizes below and the asymptotic limit (last entry), from Buishand
@@ -288,18 +290,26 @@ def _test_station(totals, years, ids, col, significance, excluded=()):
     others[:, [col, *excluded]] = np.nan
     observed = totals[:, col]
     blank = np.full(len(years), np.nan)
-    members = np.isfinite(others).sum(axis=1)
     try:
-        reference, _ = _regional_vector(others, years, ids)
+        reference, scales = _regional_vector(others, years, ids)
     except PreprocessingError as error:
         return _StationTest(
-            blank, members, blank, note=f"No reference without this station: {error}"
+            blank,
+            np.isfinite(others).sum(axis=1),
+            blank,
+            note=f"No reference without this station: {error}",
         )
+    # Count only the stations the fit kept: a record too short to enter it
+    # leaves the reference unchanged.
+    members = np.isfinite(others[:, np.isfinite(scales)]).sum(axis=1)
     result = _StationTest(reference, members, blank, correlation=_correlation(observed, reference))
     result.tested = np.isfinite(observed) & np.isfinite(reference) & (reference > 0)
     count = int(result.tested.sum())
-    if count < MIN_TEST_YEARS:
-        result.note = f"{count} years pair the station with a positive reference; the test needs {MIN_TEST_YEARS}."
+    shortfall = (
+        f"{count} years pair the station with a positive reference; the test needs {MIN_TEST_YEARS}"
+    )
+    if count < MIN_SCALE_YEARS:
+        result.note = f"{shortfall} and the station scale {MIN_SCALE_YEARS}."
         return result
     ratios = observed[result.tested] / reference[result.tested]
     try:
@@ -310,8 +320,12 @@ def _test_station(totals, years, ids, col, significance, excluded=()):
     if coefficient <= 0:
         result.note = "The station has no positive rainfall to scale against the reference."
         return result
+    # A record too short for the test still gets its double mass curve.
     result.coefficient = coefficient
     result.expected = coefficient * reference
+    if count < MIN_TEST_YEARS:
+        result.note = f"{shortfall}."
+        return result
     result.critical = critical_values(count, significance)
     ratios = ratios / coefficient
     result.deviations = cumulative_deviations(ratios)
@@ -324,7 +338,11 @@ def _test_station(totals, years, ids, col, significance, excluded=()):
     # In a single-shift model the extreme is the last year before the change.
     extreme = int(np.argmax(absolute))
     result.extreme_year = int(years[result.tested][extreme])
-    result.shift = float(ratios[extreme + 1 :].mean() / ratios[: extreme + 1].mean() - 1)
+    before = ratios[: extreme + 1].mean()
+    if before > 0:
+        result.shift = float(ratios[extreme + 1 :].mean() / before - 1)
+    else:
+        result.note = "The station recorded no rainfall up to the extreme year; the relative shift is undefined."
     return result
 
 
@@ -390,9 +408,14 @@ def _write_summary(handle, ids, years, tests):
         )
 
 
-def _same_file(first: Path, second: Path) -> bool:
-    return first.resolve() == second.resolve() or (
-        first.exists() and second.exists() and first.samefile(second)
+def _overlap(first: Path, second: Path) -> bool:
+    """Whether two paths name the same file or one would have to contain the other."""
+    first_resolved, second_resolved = first.resolve(), second.resolve()
+    return (
+        first_resolved == second_resolved
+        or first_resolved in second_resolved.parents
+        or second_resolved in first_resolved.parents
+        or (first.exists() and second.exists() and first.samefile(second))
     )
 
 
@@ -425,11 +448,16 @@ def check_stations(
         or if no station can be tested.
     """
     source, target = as_path(stations), as_path(output)
-    paths = [source, target] if series is None else [source, target, as_path(series)]
-    if any(_same_file(a, b) for i, a in enumerate(paths) for b in paths[i + 1 :]):
+    reports = [target] if series is None else [target, as_path(series)]
+    paths = [source, *reports]
+    if any(_overlap(a, b) for i, a in enumerate(paths) for b in paths[i + 1 :]):
         raise PreprocessingError(
-            "The summary, the series and the station file must be different files."
+            "The summary, the series and the station file must be different files, "
+            "and neither report may be inside another of them."
         )
+    directories = [str(report) for report in reports if report.is_dir()]
+    if directories:
+        raise PreprocessingError(f"A report cannot replace a directory: {', '.join(directories)}.")
     if not (1 <= start_year <= 9999 and 1 <= start_month <= 12 and 1 <= year_start_month <= 12):
         raise PreprocessingError("Supply a valid start year and start months.")
     if not 1 <= min_months <= 12:

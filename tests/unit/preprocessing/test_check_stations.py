@@ -143,7 +143,50 @@ def test_one_anomalous_year_flags_no_other_station(tmp_path):
 
     summary, _ = run(stations, tmp_path)
 
-    assert not any(flagged(row) for row in summary.values())
+    assert [flagged(row) for row in summary.values()] == [False] * 8
+
+
+def test_a_shift_at_several_stations_flags_the_whole_network():
+    annual = noisy_network(stations=7)
+    annual[15:, :3] *= 0.8
+    years = np.arange(FIRST_YEAR, FIRST_YEAR + 30)
+    ids = list("ABCDEFG")
+
+    tests = [_test_station(annual, years, ids, col, 0.01) for col in range(7)]
+
+    # Each unchanged station's reference holds three of the changed ones.
+    assert [test.flagged for test in tests] == [True] * 7
+    assert {test.extreme_year for test in tests} == {FIRST_YEAR + 14}
+
+
+def test_a_dry_first_segment_keeps_the_statistics_without_a_shift(tmp_path):
+    stations = tmp_path / "stations.csv"
+    annual = np.full((20, 6), 1200.0)
+    annual[:10, 0] = 0
+    write_annual(stations, annual)
+
+    summary, _ = run(stations, tmp_path)
+
+    dry = summary["1"]
+    assert float(dry["q"]) == pytest.approx(math.sqrt(5))
+    assert int(dry["extreme_year"]) == FIRST_YEAR + 9
+    assert flagged(dry) is True
+    assert dry["shift"] == ""
+    assert "shift is undefined" in dry["note"]
+    assert all(flagged(summary[str(station)]) is not None for station in range(2, 7))
+
+
+def test_reference_stations_counts_only_the_stations_in_the_fit():
+    annual = noisy_network(stations=6, years=20)
+    annual[2:, 5] = np.nan
+    years = np.arange(FIRST_YEAR, FIRST_YEAR + 20)
+    ids = list("ABCDEF")
+
+    test = _test_station(annual, years, ids, 0, 0.01)
+    without = _test_station(annual[:, :5], years, ids[:5], 0, 0.01)
+
+    np.testing.assert_array_equal(test.reference, without.reference)
+    np.testing.assert_array_equal(test.reference_stations, np.full(20, 4))
 
 
 def test_the_tested_station_is_not_part_of_its_reference():
@@ -336,11 +379,22 @@ def test_reports_cannot_overwrite_the_input_or_each_other(tmp_path):
         (stations, None),
         (tmp_path / "summary.csv", stations),
         (tmp_path / "same.csv", tmp_path / "same.csv"),
+        (tmp_path / "reports.csv", tmp_path / "reports.csv" / "series.csv"),
+        (tmp_path / "series.csv" / "summary.csv", tmp_path / "series.csv"),
+        (stations / "summary.csv", None),
     ]:
         with pytest.raises(PreprocessingError, match="different files"):
             check_stations(stations, output, series=series, start_year=FIRST_YEAR)
+    (tmp_path / "folder").mkdir()
+    for output, series in [
+        (tmp_path / "folder", None),
+        (tmp_path / "summary.csv", tmp_path / "folder"),
+    ]:
+        with pytest.raises(PreprocessingError, match="cannot replace a directory"):
+            check_stations(stations, output, series=series, start_year=FIRST_YEAR)
     assert stations.read_bytes() == original
-    assert not (tmp_path / "summary.csv").exists()
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["folder", "stations.csv"]
+    assert not any((tmp_path / "folder").iterdir())
 
 
 def test_series_is_optional(tmp_path):
@@ -366,13 +420,31 @@ def test_station_with_too_few_years_is_reported_untested(tmp_path):
         ],
     )
 
-    summary, _ = run(stations, tmp_path)
+    summary, series = run(stations, tmp_path)
 
     untested = summary["1"]
     assert int(untested["years"]) == 8
     assert untested["q"] == untested["q_critical"] == untested["flagged"] == ""
     assert "needs 10" in untested["note"]
+    assert float(untested["coefficient"]) > 0
     assert all(flagged(summary[str(station)]) is not None for station in range(2, 9))
+    # The station still gets its double mass curve.
+    last = series["1", FIRST_YEAR + 13]
+    assert float(last["cumulative_observed"]) == pytest.approx(np.nansum(annual[:, 0]))
+    assert float(last["cumulative_expected"]) > 0
+    assert last["cumulative_deviation"] == ""
+
+
+def test_a_station_too_short_to_scale_has_no_double_mass_curve():
+    annual = noisy_network(stations=6, years=14)
+    annual[2:, 0] = np.nan
+    years = np.arange(FIRST_YEAR, FIRST_YEAR + 14)
+
+    test = _test_station(annual, years, list("ABCDEF"), 0, 0.01)
+
+    assert test.coefficient is None and test.flagged is None
+    assert not np.isfinite(test.expected).any()
+    assert "station scale 3" in test.note
 
 
 @pytest.mark.parametrize("stations_count, years", [(4, 12), (5, 9)])
