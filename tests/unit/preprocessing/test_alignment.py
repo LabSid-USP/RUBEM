@@ -372,3 +372,69 @@ def test_source_without_an_affine_transform_is_refused(tmp_path):
     clone = _raster(tmp_path / "clone.tif", [[0]])
     with pytest.raises(PreprocessingError, match="has no affine transform"):
         align(src, clone, tmp_path / "out")
+
+
+def _extract_band(source, band, path):
+    from osgeo import gdal
+
+    with gdal.Open(str(source)) as dataset:
+        gdal.Translate(str(path), dataset, bandList=[band]).Close()
+    return path
+
+
+@pytest.mark.parametrize("dtype_name", ["GDT_Int32", "GDT_Float16"])
+def test_extracting_a_band_first_matches_band_selection(tmp_path, dtype_name):
+    from osgeo import gdal
+
+    dtype = getattr(gdal, dtype_name, None)
+    if dtype is None:
+        pytest.skip(f"GDAL {gdal.__version__} has no {dtype_name}")
+    if dtype_name == "GDT_Int32":
+        # Identifiers next to the sentinel stay valid in an identity alignment.
+        values, nodata = [[2147483600, 2147483601], [2147483602, 2147483603]], 2147483601
+        clone, method, expected = None, "nearest", [[True, False], [True, True]]
+    else:
+        # NaN is missing data, so the average keeps the three valid cells.
+        values, nodata = [[10, 10], [10, float("nan")]], None
+        clone = _raster(tmp_path / "clone.tif", [[0]], (0, 1000, 0, 1500, 0, -1000))
+        method, expected = "average", [[True]]
+    src = _multiband(tmp_path / "stack.tif", [np.zeros((2, 2)), values], dtype=dtype)
+    if nodata is not None:
+        with gdal.Open(str(src), gdal.GA_Update) as dataset:
+            dataset.GetRasterBand(2).SetNoDataValue(nodata)
+    extracted = _extract_band(src, 2, tmp_path / "extracted.tif")
+    clone = clone or extracted
+    [selected] = align(src, clone, tmp_path / "selected", resampling=method, band=2)
+    [single] = align(extracted, clone, tmp_path / "single", resampling=method)
+    selected, single = read_raster(selected), read_raster(single)
+    np.testing.assert_array_equal(selected.mask(), expected)
+    np.testing.assert_array_equal(single.mask(), expected)
+    np.testing.assert_array_equal(single.array[single.mask()], selected.array[selected.mask()])
+
+
+@pytest.mark.parametrize("transparent", [float("nan"), -1.0, 0.0])
+def test_non_positive_and_nan_alpha_are_transparent(tmp_path, transparent):
+    from osgeo import gdal
+
+    src = _multiband(
+        tmp_path / "alpha.tif",
+        [[[100.0, 10.0], [10.0, 10.0]], [[transparent, 255.0], [255.0, 255.0]]],
+        dtype=gdal.GDT_Float32,
+        alpha=True,
+    )
+    clone = _raster(tmp_path / "clone.tif", np.ones((1, 1)), (0, 1000, 0, 1500, 0, -1000))
+    [out] = align(src, clone, tmp_path / "out", resampling="average", band=1)
+    assert read_raster(out).array.item() == 10
+
+
+def test_each_band_keeps_its_own_no_data_value(tmp_path):
+    from osgeo import gdal
+
+    src = _multiband(tmp_path / "bands.tif", [[[-99, 5]], [[-88, -99]]], dtype=gdal.GDT_Int16)
+    with gdal.Open(str(src), gdal.GA_Update) as dataset:
+        dataset.GetRasterBand(1).SetNoDataValue(-99)
+        dataset.GetRasterBand(2).SetNoDataValue(-88)
+    [out] = align(src, src, tmp_path / "out", resampling="nearest", band=2)
+    result = read_raster(out)
+    np.testing.assert_array_equal(result.mask(), [[False, True]])
+    assert result.array[0, 1] == -99

@@ -32,6 +32,14 @@ logger = logging.getLogger(__name__)
 # Methods that compute an aligned cell from several source cells' values.
 _INTERPOLATING = ("bilinear", "cubic", "average")
 
+# Bands GDAL can warp unchanged. Wider integers can lose their no-data match in
+# GDAL's comparison, and floating bands can hold NaN that GDAL does not mask.
+_DIRECT_TYPES = tuple(
+    getattr(gdal, name)
+    for name in ("GDT_Byte", "GDT_Int8", "GDT_UInt16", "GDT_Int16")
+    if hasattr(gdal, name)
+)
+
 
 class AlignmentArgumentError(PreprocessingError):
     """An alignment argument is missing or conflicts with raster metadata."""
@@ -174,8 +182,7 @@ def _warp_source(source, method: str, band_number: int):
         source.RasterCount == 1
         and not encode
         and not explicit_mask
-        and band.DataType
-        not in (gdal.GDT_Float32, gdal.GDT_Float64, gdal.GDT_Int64, gdal.GDT_UInt64)
+        and band.DataType in _DIRECT_TYPES
     ):
         return source, None
 
@@ -187,9 +194,10 @@ def _warp_source(source, method: str, band_number: int):
         valid &= band.GetMaskBand().ReadAsArray() != 0
     # As in gdalwarp, a last alpha band masks the others. The band mask does not
     # report it for every band count, nor when the band has a no-data value.
+    # Zero, negative and NaN alpha are transparent.
     last = source.GetRasterBand(source.RasterCount)
     if band_number != source.RasterCount and last.GetColorInterpretation() == gdal.GCI_AlphaBand:
-        valid &= last.ReadAsArray() != 0
+        valid &= last.ReadAsArray() > 0
     if encode:
         labels, indices = np.unique(values[valid], return_inverse=True)
         if labels.size > 2**24 and method == "mode":
