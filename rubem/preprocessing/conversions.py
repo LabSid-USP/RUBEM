@@ -118,6 +118,15 @@ def _quoted(path: str) -> str:
     return f'"{path}"' if os.name == "nt" else shlex.quote(path)
 
 
+def _declare_instead(source: str) -> str:
+    """How to mark the missing cells of ``source`` when ``--nodata`` cannot."""
+    return (
+        "Declare the no-data value in the header of each input instead (for example, "
+        f"gdal_edit.py -a_nodata VALUE {_quoted(source)}) and run the conversion again "
+        "without --nodata."
+    )
+
+
 def _band_nodata(value: float | Decimal, band: BandType, source: str) -> int | float | None:
     """Convert a ``--nodata`` override to the band's no-data value.
 
@@ -129,7 +138,9 @@ def _band_nodata(value: float | Decimal, band: BandType, source: str) -> int | f
     """
     kind = band.dtype.kind
     if kind not in "iuf" or (kind == "f" and not _float_bits_supported(band)):
-        raise PreprocessingError(f"{source}: --nodata does not support its {band} data type.")
+        raise PreprocessingError(
+            f"{source}: --nodata does not support its {band} data type. " + _declare_instead(source)
+        )
     marker = _exact(value)
     if kind == "f" and not marker.is_finite():
         return None
@@ -137,9 +148,7 @@ def _band_nodata(value: float | Decimal, band: BandType, source: str) -> int | f
     if stored is None:
         raise PreprocessingError(
             f"{source}: --nodata {value} does not fit in its {band} data type, so it cannot "
-            "mark the missing cells of this layer. Declare the no-data value in the header of "
-            f"each input instead (for example, gdal_edit.py -a_nodata VALUE {_quoted(source)}) "
-            "and run the conversion again without --nodata."
+            "mark the missing cells of this layer. " + _declare_instead(source)
         )
     return stored
 

@@ -283,6 +283,8 @@ class TestTif2Map:
         np.testing.assert_array_equal(read_raster(target).array, [[-10000, 5]])
 
     @pytest.mark.unit
+    # The PCRaster writer keeps the real part of each cell.
+    @pytest.mark.filterwarnings("ignore:Casting complex values to real")
     def test_a_complex_band_reports_minus_9999_cells(self, tmp_path):
         from osgeo import gdal
 
@@ -295,7 +297,16 @@ class TestTif2Map:
 
         with pytest.raises(PreprocessingError, match="-9999 is invalid for a boolean map"):
             tif2map([src], value_scale=ValueScale.BOOLEAN)
+        # --nodata does not support the band, so its error points to the header instead.
+        with pytest.raises(PreprocessingError, match=r"CFloat32 data type\. Declare the no-data"):
+            tif2map([src], value_scale=ValueScale.BOOLEAN, nodata=-9999)
         assert not src.with_suffix(".map").exists()
+
+        dataset = gdal.Open(str(src), gdal.GA_Update)
+        dataset.GetRasterBand(1).SetNoDataValue(-9999)
+        dataset = None
+        (target,) = tif2map([src], value_scale=ValueScale.BOOLEAN)
+        np.testing.assert_array_equal(read_raster(target).mask(), [[False, True]])
 
     @pytest.mark.unit
     def test_an_unknown_float_bit_depth_rejects_the_override(self):
