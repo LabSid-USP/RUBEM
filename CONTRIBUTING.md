@@ -42,6 +42,7 @@ pip install -e '.[dev]'
   they run ruff, codespell and the file checks the CI lint job runs.
 - Follow the existing code style. `ruff check .` and `ruff format .` must be
   clean; CI enforces both at a pinned version;
+- Keep command parsing, terminal output and process exit codes in the CLI modules. Put calculations, file processing and validation in functions that Python callers can use directly. Test those functions directly and use CLI tests for argument mapping, output and exit behavior.
 - Add or update tests for every change. Markers: `unit`, `integration`,
   `slow`, `exact` (the byte-exact golden reproduction, CI-only). Run the
   suite with `pytest`;

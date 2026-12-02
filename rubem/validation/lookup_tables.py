@@ -95,6 +95,17 @@ def _in_interval(value: float, interval: str) -> bool:
     return low_ok and high_ok
 
 
+def missing_lookup_keys(keys: Iterable[str], classes: set[int]) -> list[int]:
+    """Return class IDs not covered by a numeric key or a PCRaster interval."""
+    covered = set()
+    for key in keys:
+        if _NUMBER.match(key):
+            covered.add(float(key))
+        elif _INTERVAL.match(key):
+            covered.update(value for value in classes if _in_interval(value, key))
+    return sorted(classes - covered)
+
+
 def _canonical(key: str) -> str:
     """Canonical spelling of a key, so that ``1``, ``01`` and ``1.0`` are one class.
 
@@ -200,17 +211,7 @@ def check_lookup_tables(tables, *, lai_max_from_table: bool = True) -> list[Prob
 
     rainy_days = _check_positive("Rainy days", tables.rainy_days, problems)
     if rainy_days is not None:
-        months = set(range(1, 13))
-        covered: set[float] = set()
-        for key in rainy_days:
-            if len(key) != 1:
-                continue
-            (item,) = key
-            if _NUMBER.match(item):
-                covered.add(float(item))
-            elif _INTERVAL.match(item):
-                covered.update(month for month in months if _in_interval(month, item))
-        missing = sorted(months - covered)
+        missing = missing_lookup_keys((key for (key,) in rainy_days), set(range(1, 13)))
         if missing:
             problems.append(
                 _problem(

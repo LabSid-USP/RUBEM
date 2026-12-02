@@ -297,3 +297,47 @@ To use this command, the following conditions must be met:
   back as missing;
 - ``map`` members are written on a north-up grid with square cells, the only
   geometry the PCRaster map format expresses.
+
+
+Project land cover from a soil loss tolerance
+---------------------------------------------
+
+Use ``rubem preprocess project-land-cover`` to produce one land cover and NDVI pair for the period represented by the projected rainfall erosivity. Supply the erosivity rasters directly, using consistent USLE units in which soil loss is measured in tonnes per hectare per year. Run the command again in a different directory for another period or scenario. All raster inputs must already share the clone grid. Cells with missing clone values are outside the study area.
+
+.. code-block:: console
+
+    rubem preprocess project-land-cover --clone clone.map --base-ndvi ndvi.map \
+      --base-cover cover.map --base-erosivity r_base.map --projected-erosivity r_future.map \
+      --erodibility k.map --ls ls.map --samples historical.csv --percent-change -20 \
+      --fixed-class 24 --fixed-class 33 --protected-mask app.map \
+      --lookup-table a_v.tbl --lookup-table kc_max.tbl --output-dir conservation
+
+Python callers can run a scenario with :func:`rubem.preprocessing.land_cover.project_land_cover`. Pass paths and numeric values directly. The return value is the path to the completed manifest. For example, to project one period with a basin-wide absolute tolerance:
+
+.. code-block:: python
+
+    from pathlib import Path
+
+    from rubem.preprocessing.land_cover import project_land_cover
+
+    manifest = project_land_cover(
+        clone=Path("clone.map"),
+        base_cover=Path("cover.map"),
+        projected_erosivity=Path("r_future.map"),
+        erodibility=Path("k.map"),
+        ls=Path("ls.map"),
+        samples=Path("historical.csv"),
+        absolute_tolerance=5,
+        lookup_tables=[Path("a_v.tbl"), Path("kc_max.tbl")],
+        output_dir=Path("absolute_5"),
+    )
+
+**Tolerance.** With support practice factor P = 1, the base cover factor is C = (1 − NDVI) / 2 and the base soil loss is W = R_base × K × LS × C. Choose exactly one tolerance. For example, ``--percent-change -20`` sets T = 0.8 × W separately for each cell. With ``--absolute-tolerance 5``, every cell receives the same T of 5 tonnes per hectare per year. In both cases CP = T / (R_projected × K × LS) and NDVI_CP = 1 − 2 × CP. The percentage mode requires valid base NDVI and nonnegative base erosivity. The absolute mode needs only the projected R, K and LS rasters for this calculation. In both modes, missing or nonpositive denominator factors and CP outside [0, 1] yield a missing projected NDVI. A valid negative NDVI participates in classification.
+
+**Historical samples.** Provide a CSV with header ``class_id,ndvi`` and one observation per row, or repeat ``--history-ndvi`` and ``--history-cover`` once per historical period, in matching order. For example, pair two years with ``--history-ndvi ndvi_2020.map --history-cover cover_2020.map --history-ndvi ndvi_2021.map --history-cover cover_2021.map``. Scale NDVI to [−1, 1] before use. Use nonnegative Int32 class IDs from the land use lookup tables. CSV rows with invalid values are rejected. A historical raster cell contributes only when the clone, NDVI and cover all carry data and the values meet these ranges. Each eligible class receives a triangle with lower endpoint a = min − population standard deviation, peak b = mean and upper endpoint c = min(1, max + population standard deviation). A constant sample has unit membership at its peak.
+
+**Classification.** For each cell the method evaluates the triangular memberships μ and computes the weighted mean Σμ² / Σμ (equations 7, 10 and 11). Following the paper's worked example, it selects the class whose peak b is closest to this mean across all candidate classes, including those with zero membership at the projected NDVI. For NDVI = 0.65 and all 24 triangles in Table 1, the rounded vertices give 18 positive memberships and a weighted mean of about 0.805. The closest peak belongs to class 9 (forestry). Equal distances select the lowest class ID. A cell outside every triangle receives a missing class. Fixed classes are excluded from the candidate triangles and retain their original locations. If all historical observations belong to fixed classes, the triangle table is empty and only fixed or protected base cover can be assigned. Protected cells (1) also retain their base cover, including where projected NDVI is missing. Use 0 for unprotected cells. Missing protection information leaves the cover unknown unless the base class is fixed. At a gap in base cover, the projected class is unknown if fixed classes were requested or the cell is protected. Otherwise the NDVI classifier can still assign a class. These overrides affect only the land cover map.
+
+**Outputs.** The output directory contains the scalar :file:`ndvi_cp.map`, nominal :file:`projected_cover.map`, :file:`triangles.csv` with columns ``class_id,a,b,c``, and :file:`provenance.json` with input paths, tolerance, fixed classes, missing NDVI count and any projected class IDs missing from each supplied lookup table. Repeat ``--lookup-table`` for each land use table needed by the model. An uncovered ID generates a warning so the analyst can complete that table. The command writes :file:`manifest.csv` after all four outputs are complete.
+
+Méllo Júnior et al. (2023), `Projeção da cobertura do solo por meio da análise difusa do NDVI e da USLE <https://anais.abrhidro.org.br/job.php?Job=14898>`__, XXV Simpósio Brasileiro de Recursos Hídricos, paper XXV-SBRH0231, pp. 3–7.

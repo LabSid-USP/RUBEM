@@ -13,6 +13,8 @@ The format follows `Keep a Changelog <https://keepachangelog.com/en/1.1.0/>`__.
 Added
 `````
 
+- Added ``rubem preprocess project-land-cover`` to generate scenario NDVI and nominal land cover maps from a soil loss tolerance and historical NDVI samples (`#378 <https://github.com/LabSid-USP/RUBEM/issues/378>`__).
+
 - Added ``rubem calibrate``: a differential evolution (SciPy) over the free
   calibration parameters, with ``w3`` derived from the other two weights,
   minimizing ``1000 (100 (1 - NSE))^2`` on the station series of one output

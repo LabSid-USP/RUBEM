@@ -61,6 +61,15 @@ class AllNoDataPolicy(StrEnum):
 
 
 @dataclass(frozen=True)
+class RasterStatistics:
+    """Cell count and extremes within the valid footprint of a raster."""
+
+    count: int
+    minimum: float | int | complex | None
+    maximum: float | int | complex | None
+
+
+@dataclass(frozen=True)
 class RasterData:
     """The content and geometry of one single-band raster."""
 
@@ -105,6 +114,13 @@ class RasterData:
             valid &= self.array != self.nodata
         return valid
 
+    def statistics(self) -> RasterStatistics:
+        """Summarize the valid cells, leaving both extremes absent for an empty footprint."""
+        values = self.array[self.mask()]
+        if not values.size:
+            return RasterStatistics(0, None, None)
+        return RasterStatistics(values.size, values.min().item(), values.max().item())
+
     def all_nodata(self) -> bool:
         return not self.mask().any()
 
@@ -117,9 +133,37 @@ def _gdal():
     return gdal
 
 
-def read_raster(path: PathInput, band: int = 1) -> RasterData:
+def _check_source_files(dataset, source: Path, outputs: frozenset[Path]) -> None:
+    """Protect backing rasters on reruns, including sources behind nested GDAL VRTs."""
+    gdal = _gdal()
+    seen = {source.resolve()}
+
+    def check(current):
+        virtual = current.GetDriver().ShortName == "VRT"
+        for name in current.GetFileList() or ():
+            path = Path(name).resolve()
+            if path in outputs:
+                raise PreprocessingError(
+                    f"Input {source} depends on {name}, which would be overwritten."
+                )
+            if path in seen:
+                continue
+            seen.add(path)
+            # A VRT lists its immediate sources. Open child datasets to discover
+            # their own backing files. Ancillary files need only the path check.
+            if virtual and gdal.IdentifyDriverEx(name, gdal.OF_RASTER) is not None:
+                child = gdal.OpenEx(name, gdal.OF_RASTER)
+                check(child)
+
+    check(dataset)
+
+
+def read_raster(
+    path: PathInput, band: int = 1, *, output_paths: frozenset[Path] = frozenset()
+) -> RasterData:
     """Read one band of a GDAL-readable raster and close it.
 
+    :param output_paths: Resolved destinations that must not back this input (including VRT sources).
     :raises FileNotFoundError: If the file does not exist.
     :raises PreprocessingError: If the raster cannot be opened or has no such band.
     """
@@ -132,6 +176,8 @@ def read_raster(path: PathInput, band: int = 1) -> RasterData:
     except RuntimeError as e:
         raise PreprocessingError(f"{file} cannot be opened as a raster: {e}") from e
     try:
+        if output_paths:
+            _check_source_files(dataset, file, output_paths)
         if band < 1 or band > dataset.RasterCount:
             raise PreprocessingError(
                 f"{file} has {dataset.RasterCount} band(s); band {band} does not exist."

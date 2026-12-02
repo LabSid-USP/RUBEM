@@ -56,6 +56,37 @@ class TestPreprocessCommand:
         assert error.value.code == 2
 
     @pytest.mark.unit
+    def test_krige_reports_missing_optional_packages(self, tmp_path, monkeypatch, restore_logging):
+        monkeypatch.setattr("rubem._deps.missing_runtime_deps", lambda: [])
+        monkeypatch.setattr(
+            "rubem._deps.missing_preprocessing_deps", lambda: ["pykrige", "skgstat"]
+        )
+        stations = tmp_path / "stations.csv"
+        clone = tmp_path / "clone.map"
+        stations.touch()
+        clone.touch()
+        output = tmp_path / "out"
+
+        with pytest.raises(SystemExit) as error:
+            main(
+                [
+                    "preprocess",
+                    "krige",
+                    str(stations),
+                    "--clone",
+                    str(clone),
+                    "-o",
+                    str(output),
+                    "--prefix",
+                    "rain",
+                ]
+            )
+
+        assert "pykrige, skgstat" in str(error.value)
+        assert 'pip install "rubem[preprocessing]"' in str(error.value)
+        assert not output.exists()
+
+    @pytest.mark.unit
     def test_info_reports_an_unreadable_raster_without_a_traceback(
         self, tmp_path, capsys, restore_logging
     ):
