@@ -104,6 +104,16 @@ def test_unknown_pcraster_value_scale_needs_an_explicit_one(tmp_path, tag):
     np.testing.assert_array_equal(read_raster(out).array, [[1, 2]])
 
 
+def test_clone_without_georeferencing_is_refused(tmp_path):
+    from osgeo import gdal
+
+    src = _raster(tmp_path / "source.tif", np.ones((2, 2)))
+    clone = tmp_path / "bare.tif"
+    gdal.GetDriverByName("GTiff").Create(str(clone), 2, 2, 1, gdal.GDT_Byte).Close()
+    with pytest.raises(PreprocessingError, match="georeferenced north-up clone"):
+        align(src, clone, tmp_path / "out")
+
+
 def test_ldd_tag_is_honored_without_an_explicit_scale(tmp_path):
     ldd = write_pcraster_map(tmp_path / "ldd.map", np.array([[5]]), ValueScale.LDD, TRANSFORM)
     with pytest.raises(PreprocessingError, match="LDD"):

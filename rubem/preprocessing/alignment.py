@@ -441,7 +441,8 @@ def align(
             )
     reference = read_raster(reference_path)
     if reference.is_rotated or reference.cell_size <= 0 or reference.geotransform[5] >= 0:
-        raise PreprocessingError("Alignment requires a north-up clone.")
+        # GDAL gives a clone without georeferencing a south-up identity transform.
+        raise PreprocessingError("Alignment requires a georeferenced north-up clone.")
     reference = replace(reference, projection=_projection(reference.projection, clone_crs, "clone"))
     if directory:
         check_not_manifest(reference_path, destination, "The clone")
