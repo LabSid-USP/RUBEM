@@ -1,4 +1,5 @@
 import csv
+import sys
 from html import escape
 
 import numpy as np
@@ -685,6 +686,8 @@ def test_vrt_spellings_that_gdal_accepts_keep_their_mask_source_protected(tmp_pa
     before = mask.read_bytes()
     vrt = _variant_vrt(data, variant)
     if variant == "symbolic-link":
+        if sys.platform == "win32":
+            pytest.skip("GDAL follows a symbolic link to a VRT only where readlink exists")
         link = tmp_path / "links" / "stack.vrt"
         link.parent.mkdir()
         try:
@@ -699,6 +702,11 @@ def test_vrt_spellings_that_gdal_accepts_keep_their_mask_source_protected(tmp_pa
     with pytest.raises(PreprocessingError, match="overwrite an input"):
         align(vrt, clone, data, resampling="nearest")
     assert mask.read_bytes() == before
+    if variant == "symbolic-link":
+        from rubem.preprocessing.alignment import _backing_files
+
+        # Without readlink, GDAL would read the mask next to the link instead.
+        assert (vrt.parent / "stack.tif").resolve() in _backing_files(vrt)
 
 
 def test_vrt_metadata_naming_an_output_does_not_protect_it(tmp_path):

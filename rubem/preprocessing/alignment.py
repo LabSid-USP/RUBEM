@@ -147,9 +147,9 @@ def _backing_files(path: Path) -> set[Path]:
     Plain paths, subdataset names, and nested and inline VRTs are traced.
     Other GDAL connection strings, such as ``vrt://`` or ``/vsisubfile/``, are not.
     """
-    # GDAL takes the relative sources of a symbolic link to a VRT from its target.
-    start = path.resolve()
-    found, pending = {start}, [start]
+    # Where readlink exists, GDAL takes the relative sources of a symbolic link
+    # to a VRT from its target; elsewhere from the link. Both are protected.
+    found, pending = {path.resolve()}, [path.absolute(), path.resolve()]
     while pending:
         current = pending.pop()
         try:
