@@ -408,7 +408,13 @@ Model failures
    record at the next checkpoint. The error for a wholly failed population
    names the evaluation table or, if the final checkpoint
    failed, the worker records in :file:`evaluations/`. RUBEM also saves any
-   earlier usable candidate as described in `An interrupted run`_.
+   earlier usable candidate as described in `An interrupted run`_. The
+   population checkpoint still records a wholly failed generation, which counts
+   toward ``--maxiter`` but not toward the stall window. After fixing the
+   cause, continue with ``--resume`` if :file:`population.json` exists, and
+   raise ``--maxiter`` if that was the last generation. Without
+   :file:`population.json`, as after a failed initial population, start again
+   in an empty run directory.
 
 Polishing
 `````````

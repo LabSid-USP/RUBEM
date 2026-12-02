@@ -476,7 +476,8 @@ class _Progress:
             now - self.previous_line,
         )
         self.previous_line = now
-        if self.stall_generations and best is not None:
+        # A generation whose every evaluation failed is no evidence of a stall.
+        if self.stall_generations and best is not None and first is None:
             if len(self.nse_history) == self.stall_generations:
                 previous = self.nse_history.popleft()
                 gain = best - previous

@@ -2462,6 +2462,42 @@ class TestPopulationCheckpoint:
         }
 
     @pytest.mark.unit
+    def test_a_wholly_failed_generation_is_checkpointed_outside_the_stall_window(
+        self, tmp_path, progress_log
+    ):
+        directory = tmp_path / "evaluations"
+        directory.mkdir()
+        progress = _Progress(
+            directory,
+            tmp_path / "evaluations.csv",
+            stall_generations=2,
+            checkpoint_header={},
+            batch_size=1,
+        )
+        progress.initial_population([objective(0.5)])
+
+        def generation(nit, name, error):
+            (directory / f"{name}.json").write_text(json.dumps({"id": name, "error": error}))
+            return progress(
+                scipy_optimize.OptimizeResult(
+                    nit=nit,
+                    fun=objective(0.5004),
+                    population=INIT,
+                    population_energies=np.ones(len(INIT)),
+                )
+            )
+
+        assert not generation(1, "usable", None)
+        # The best NSE cannot move when every evaluation fails, and a generation
+        # without a successful model run is no evidence of a stall.
+        with pytest.raises(CalibrationError, match="Every evaluation of generation 2 failed"):
+            generation(2, "failed", "model failed")
+        assert "Stopping after" not in progress_log.text
+        checkpoint = json.loads((tmp_path / "population.json").read_bytes())
+        assert checkpoint["generation"] == 2
+        assert checkpoint["nse_history"] == pytest.approx([0.5, 0.5004])
+
+    @pytest.mark.unit
     def test_malformed_later_record_is_refused_before_dispatch(self, interrupted_run, no_pool):
         dataset, _, _ = interrupted_run
         directory = dataset.run_dir / "evaluations"
