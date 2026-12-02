@@ -11,7 +11,7 @@ from rubem.preprocessing._io import (
     write_geotiff,
     write_pcraster_map,
 )
-from rubem.preprocessing.alignment import align
+from rubem.preprocessing.alignment import AlignmentArgumentError, align
 
 pytestmark = pytest.mark.unit
 TRANSFORM = (0.0, 500.0, 0.0, 1500.0, 0.0, -500.0)
@@ -210,6 +210,25 @@ def test_continuous_warp_masks_int64_sentinel_before_float_conversion(tmp_path):
     assert result.array[0, 0] == value
 
 
+def _multiband(path, bands, descriptions=(), dtype=None, alpha=False):
+    from osgeo import gdal
+
+    bands = [np.asarray(values) for values in bands]
+    rows, cols = bands[0].shape
+    dataset = gdal.GetDriverByName("GTiff").Create(
+        str(path), cols, rows, len(bands), gdal.GDT_Byte if dtype is None else dtype
+    )
+    dataset.SetGeoTransform(TRANSFORM)
+    if alpha:
+        dataset.GetRasterBand(len(bands)).SetColorInterpretation(gdal.GCI_AlphaBand)
+    for number, values in enumerate(bands, start=1):
+        dataset.GetRasterBand(number).WriteArray(values)
+        if descriptions:
+            dataset.GetRasterBand(number).SetDescription(descriptions[number - 1])
+    dataset = None
+    return path
+
+
 def _mixing_warnings(caplog):
     return [r.getMessage() for r in caplog.records if "resampling mixes" in r.getMessage()]
 
@@ -256,3 +275,100 @@ def test_selecting_methods_do_not_warn_about_mixing(tmp_path, caplog, method):
     with caplog.at_level("WARNING"):
         align(src, src, tmp_path / "out", resampling=method)
     assert not _mixing_warnings(caplog)
+
+
+def test_multiband_source_needs_a_band(tmp_path):
+    src = _multiband(tmp_path / "months.tif", [[[1]], [[2]], [[3]]])
+    with pytest.raises(AlignmentArgumentError, match=r"has 3 bands.*gdal_translate -b") as error:
+        align(src, src, tmp_path / "out")
+    assert error.value.parameter == "band"
+    assert str(src) in str(error.value)
+
+
+@pytest.mark.parametrize("band", [0, 4])
+def test_band_outside_the_source_is_refused(tmp_path, band):
+    src = _multiband(tmp_path / "months.tif", [[[1]], [[2]], [[3]]])
+    with pytest.raises(
+        AlignmentArgumentError, match=f"3 band.*band {band} does not exist"
+    ) as error:
+        align(src, src, tmp_path / "out", band=band)
+    assert error.value.parameter == "band"
+
+
+def test_selected_bands_are_reported_and_kept_apart(tmp_path, caplog):
+    from osgeo import gdal
+
+    src = _multiband(
+        tmp_path / "months.tif",
+        [[[1, 2]], [[300, 400]], [[5, 6]]],
+        descriptions=("2020_01", "2020_02", "2020_03"),
+        dtype=gdal.GDT_Int16,
+    )
+    clone = _raster(tmp_path / "clone.tif", np.ones((1, 2)))
+    with caplog.at_level("WARNING"):
+        [second] = align(src, clone, tmp_path / "out", resampling="nearest", band=2)
+    assert caplog.messages == [
+        f"Using only band 2 (2020_02) of {src}; the other 2 band(s) are left out."
+    ]
+    [third] = align(src, clone, tmp_path / "out", resampling="nearest", band=3)
+    assert [second.name, third.name] == ["months_band2.tif", "months_band3.tif"]
+    np.testing.assert_array_equal(read_raster(second).array, [[300, 400]])
+    np.testing.assert_array_equal(read_raster(third).array, [[5, 6]])
+
+
+def test_band_of_a_single_band_source_names_the_output_without_a_warning(tmp_path, caplog):
+    src = _raster(tmp_path / "source.tif", [[7]])
+    with caplog.at_level("WARNING"):
+        [out] = align(src, src, tmp_path / "out", resampling="nearest", band=1)
+    assert out.name == "source_band1.tif"
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("count, nodata", [(2, None), (3, None), (2, 99)])
+def test_alpha_excludes_samples_of_the_selected_band(tmp_path, count, nodata):
+    from osgeo import gdal
+
+    data = [[[20, 10], [10, 10]]] * (count - 1)
+    src = _multiband(tmp_path / "alpha.tif", [*data, [[0, 255], [255, 255]]], alpha=True)
+    with gdal.Open(str(src), gdal.GA_Update) as dataset:
+        if nodata is not None:
+            for number in range(1, count + 1):
+                dataset.GetRasterBand(number).SetNoDataValue(nodata)
+    with gdal.Open(str(src)) as dataset:
+        assert dataset.GetRasterBand(count).GetColorInterpretation() == gdal.GCI_AlphaBand
+        flags = dataset.GetRasterBand(1).GetMaskFlags()
+        # GDAL's own band mask reports the alpha band only in the first case.
+        if nodata is not None:
+            assert flags == gdal.GMF_NODATA
+        elif count == 2:
+            assert flags & gdal.GMF_ALPHA
+        else:
+            assert flags == gdal.GMF_ALL_VALID
+    clone = _raster(tmp_path / "clone.tif", np.ones((1, 1)), (0, 1000, 0, 1500, 0, -1000))
+    [out] = align(src, clone, tmp_path / "out", resampling="average", band=count - 1)
+    assert read_raster(out).array.item() == 10
+
+
+def test_dataset_mask_excludes_samples_of_the_selected_band(tmp_path):
+    from osgeo import gdal
+
+    src = _multiband(tmp_path / "masked.tif", [[[1, 1], [1, 1]], [[20, 10], [10, 10]]])
+    with gdal.Open(str(src), gdal.GA_Update) as dataset:
+        dataset.CreateMaskBand(gdal.GMF_PER_DATASET)
+        dataset.GetRasterBand(1).GetMaskBand().WriteArray(
+            np.array([[0, 255], [255, 255]], dtype=np.uint8)
+        )
+    clone = _raster(tmp_path / "clone.tif", np.ones((1, 1)), (0, 1000, 0, 1500, 0, -1000))
+    [out] = align(src, clone, tmp_path / "out", resampling="average", band=2)
+    assert read_raster(out).array.item() == 10
+
+
+def test_source_without_an_affine_transform_is_refused(tmp_path):
+    from osgeo import gdal
+
+    src = tmp_path / "bare.tif"
+    # The returned dataset is dropped at once, which closes the file.
+    gdal.GetDriverByName("GTiff").Create(str(src), 1, 1, 1, gdal.GDT_Byte)
+    clone = _raster(tmp_path / "clone.tif", [[0]])
+    with pytest.raises(PreprocessingError, match="has no affine transform"):
+        align(src, clone, tmp_path / "out")

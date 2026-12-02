@@ -116,3 +116,25 @@ class TestPreprocessCommand:
         captured = capsys.readouterr()
         assert "Bilinear resampling mixes neighboring source cells" in captured.err
         assert "mixes" not in captured.out
+
+    @pytest.mark.unit
+    def test_align_asks_for_and_selects_a_band(self, tmp_path, capsys, restore_logging):
+        from osgeo import gdal
+
+        src = tmp_path / "months.tif"
+        dataset = gdal.GetDriverByName("GTiff").Create(str(src), 1, 1, 2, gdal.GDT_Byte)
+        dataset.SetGeoTransform((0, 1, 0, 1, 0, -1))
+        dataset = None
+        out = tmp_path / "out"
+        arguments = ["preprocess", "align", str(src), "--clone", str(src), "-o", str(out)]
+        with pytest.raises(SystemExit) as error:
+            main(arguments)
+        assert error.value.code == 1
+        message = capsys.readouterr().err
+        assert "has 2 bands" in message
+        assert "Check --band." in message
+
+        main([*arguments, "--band", "2"])
+        captured = capsys.readouterr()
+        assert captured.out.strip() == str(out / "months_band2.tif")
+        assert "Using only band 2 of" in captured.err

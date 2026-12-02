@@ -412,6 +412,14 @@ def align_command(
     clone_crs: Annotated[
         str | None, typer.Option("--clone-crs", help="Supply a missing clone CRS.")
     ] = None,
+    band: Annotated[
+        int | None,
+        typer.Option(
+            "--band",
+            min=1,
+            help="Band to align, required for multi-band rasters. Adds _bandN to the output names.",
+        ),
+    ] = None,
 ) -> None:
     """Reproject and resample rasters onto the clone grid."""
     from .._deps import require_runtime_deps
@@ -430,6 +438,7 @@ def align_command(
                 resampling=resampling,
                 source_crs=source_crs,
                 clone_crs=clone_crs,
+                band=band,
             )
         except AlignmentArgumentError as error:
             option = "--" + error.parameter.replace("_", "-")

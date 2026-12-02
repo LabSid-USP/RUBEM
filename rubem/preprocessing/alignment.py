@@ -1,4 +1,4 @@
-"""Warp single-band rasters onto the affine grid of a model clone."""
+"""Warp one band of each raster onto the affine grid of a model clone."""
 
 from __future__ import annotations
 
@@ -88,6 +88,35 @@ def _resampling(dataset, scale: ValueScale | None, method: str | None) -> str:
     return method
 
 
+def _band_number(dataset, file: Path, band: int | None) -> int:
+    """Return the 1-based band to align, reporting the ones that are left out."""
+    count = dataset.RasterCount
+    if count == 0:
+        raise PreprocessingError(f"{file} has no raster band.")
+    if band is None:
+        if count > 1:
+            raise AlignmentArgumentError(
+                "band",
+                f"{file} has {count} bands. Alignment uses one band at a time: choose the "
+                "band to align, or extract it first with gdal_translate -b N.",
+            )
+        return 1
+    if not 1 <= band <= count:
+        raise AlignmentArgumentError(
+            "band", f"{file} has {count} band(s), so band {band} does not exist."
+        )
+    if count > 1:
+        description = dataset.GetRasterBand(band).GetDescription()
+        logger.warning(
+            "Using only band %d%s of %s; the other %d band(s) are left out.",
+            band,
+            f" ({description})" if description else "",
+            file,
+            count - 1,
+        )
+    return band
+
+
 def _check_coverage(source, clone: RasterData, projection: str) -> None:
     # In a different CRS the clone edges can curve in source pixel space.
     # Test every boundary pixel vertex, independently of the band's no-data mask.
@@ -125,9 +154,9 @@ def _check_coverage(source, clone: RasterData, projection: str) -> None:
             raise PreprocessingError(f"{source.GetDescription()} does not cover the clone extent.")
 
 
-def _warp_source(source, method: str):
-    """Normalize missing samples and encode labels that GDAL would round."""
-    band = source.GetRasterBand(1)
+def _warp_source(source, method: str, band_number: int):
+    """Isolate the band, normalize missing samples and encode labels GDAL would round."""
+    band = source.GetRasterBand(band_number)
     if gdal.DataTypeIsComplex(band.DataType):
         raise PreprocessingError("Alignment requires real-valued raster data.")
     if band.GetScale() not in (None, 1) or band.GetOffset() not in (None, 0):
@@ -139,8 +168,11 @@ def _warp_source(source, method: str):
         method == "nearest" and band.DataType in (gdal.GDT_Int64, gdal.GDT_UInt64)
     )
     explicit_mask = band.GetMaskFlags() not in (gdal.GMF_ALL_VALID, gdal.GMF_NODATA)
+    # gdal.Warp takes every band of a dataset, so a multi-band source is
+    # always copied into a single-band one.
     if (
-        not encode
+        source.RasterCount == 1
+        and not encode
         and not explicit_mask
         and band.DataType
         not in (gdal.GDT_Float32, gdal.GDT_Float64, gdal.GDT_Int64, gdal.GDT_UInt64)
@@ -153,6 +185,11 @@ def _warp_source(source, method: str):
         valid &= values != sentinel
     if explicit_mask:
         valid &= band.GetMaskBand().ReadAsArray() != 0
+    # As in gdalwarp, a last alpha band masks the others. The band mask does not
+    # report it for every band count, nor when the band has a no-data value.
+    last = source.GetRasterBand(source.RasterCount)
+    if band_number != source.RasterCount and last.GetColorInterpretation() == gdal.GCI_AlphaBand:
+        valid &= last.ReadAsArray() != 0
     if encode:
         labels, indices = np.unique(values[valid], return_inverse=True)
         if labels.size > 2**24 and method == "mode":
@@ -174,9 +211,9 @@ def _warp_source(source, method: str):
     return prepared, labels
 
 
-def _warp(source, clone: RasterData, method: str, projection: str) -> RasterData:
-    nodata = source.GetRasterBand(1).GetNoDataValue()
-    prepared, labels = _warp_source(source, method)
+def _warp(source, clone: RasterData, method: str, projection: str, band_number: int) -> RasterData:
+    nodata = source.GetRasterBand(band_number).GetNoDataValue()
+    prepared, labels = _warp_source(source, method, band_number)
     # A pre-created target keeps even non-round origins and pixel sizes exact.
     # NaN distinguishes gaps from valid interpolated values equal to the old sentinel.
     warped = gdal.GetDriverByName("MEM").Create("", clone.cols, clone.rows, 1, gdal.GDT_Float64)
@@ -245,8 +282,14 @@ def align(
     resampling: str | None = None,
     source_crs: str | None = None,
     clone_crs: str | None = None,
+    band: int | None = None,
 ) -> list[Path]:
-    """Align a raster or directory of rasters to a north-up clone and write GeoTIFFs."""
+    """Align a raster or directory of rasters to a north-up clone and write GeoTIFFs.
+
+    :param band: 1-based band to align from each source. Required for a
+        multi-band source. When given, the outputs are named ``{stem}_band{N}.tif``.
+    :return: The GeoTIFF files written, in input order.
+    """
     path, reference_path, destination = map(as_path, (input_path, clone, output_dir))
     directory = path.is_dir()
     files = (
@@ -260,7 +303,8 @@ def align(
     )
     if not files:
         raise PreprocessingError(f"No raster files in {path}.")
-    targets = [(p, destination / f"{p.stem}.tif") for p in files]
+    suffix = "" if band is None else f"_band{band}"
+    targets = [(p, destination / f"{p.stem}{suffix}.tif") for p in files]
     check_no_collisions(targets)
     protected = {p.resolve() for p in [*files, reference_path]}
     if any(target.resolve() in protected for _, target in targets):
@@ -288,13 +332,9 @@ def align(
             raise FileNotFoundError(f"Raster not found: {file}")
         try:
             with _gdal().OpenEx(str(file), gdal.OF_RASTER) as dataset:
-                if (
-                    dataset.RasterCount != 1
-                    or dataset.GetGeoTransform(can_return_null=True) is None
-                ):
-                    raise PreprocessingError(
-                        f"{file} must be a single-band raster with an affine transform."
-                    )
+                if dataset.GetGeoTransform(can_return_null=True) is None:
+                    raise PreprocessingError(f"{file} has no affine transform.")
+                band_number = _band_number(dataset, file, band)
                 method = _resampling(dataset, value_scale, resampling)
                 projection = _projection(dataset.GetProjection(), source_crs, "source")
                 if bool(projection) != bool(reference.projection):
@@ -321,7 +361,7 @@ def align(
                         method.capitalize(),
                     )
                     warned_methods.add(method)
-                result = _warp(dataset, reference, method, projection)
+                result = _warp(dataset, reference, method, projection, band_number)
             check_same_geometry(reference, result, "align")
             write_geotiff(
                 target, result.array, reference.geotransform, reference.projection, result.nodata
