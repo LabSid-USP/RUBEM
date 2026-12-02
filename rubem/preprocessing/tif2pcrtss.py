@@ -67,8 +67,8 @@ class Tif2pcrTss(DynamicModel):
         """Prepare the set of input variables to run the timestep 1"""
 
         # files
-        self.Raster_files = glob.glob(os.path.join(self.Raster_path, "*.tif"))
-        os.chdir(self.Raster_path)
+        self._raster_dir = os.path.abspath(self.Raster_path)
+        self.Raster_files = glob.glob(os.path.join(self._raster_dir, "*.tif"))
 
     def dynamic(self):
         """Return PCRaster MAP Series files from .tif format files
@@ -77,7 +77,7 @@ class Tif2pcrTss(DynamicModel):
         :rtype: PCRaster MAP Series
         """
         # Run raster list to generate Tss
-        t = int(self.currentStep)
+        t = self.currentTimeStep()
 
         # Read as array
         file = gdal.Open(self.Raster_files[t - 1])
@@ -85,7 +85,7 @@ class Tif2pcrTss(DynamicModel):
 
         pcr_file = numpy2pcr(Scalar, file_array, -999)
 
-        self.report(pcr_file, self.file_name)
+        self.report(pcr_file, os.path.join(self._raster_dir, self.file_name))
 
 
 if __name__ == "__main__":

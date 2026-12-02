@@ -98,7 +98,7 @@ if __name__ == "__main__":
     dataset = np.asarray([readfile(x) for x in Raster_files])
 
     # length of list has to be the number of files on the given path
-    print(len(dataset))
+    print(len(dataset))  # noqa: T201 (script output)
 
     # converts the input (list) to an array before finding the minimum along that axis 0
     min_data = dataset.min(0)
