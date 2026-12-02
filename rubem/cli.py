@@ -23,13 +23,20 @@ import typer
 from pydantic import ValidationError
 
 from . import __release__
-from ._deps import MissingDependencyError, require_calibration_deps, require_runtime_deps
+from ._deps import require_calibration_deps, require_runtime_deps
 from .configuration._problems import ConfigurationError
 from .configuration.app_settings import AppSettings
 from .preprocessing.cli import app as preprocess_app
-from .validation.config_path import validate_config_path
+from .validation.cli_validators import file_path_cli_arg_validator
 
 logger = logging.getLogger(__name__)
+
+# Serilog Like {Level:u3}
+logging.addLevelName(logging.DEBUG, "DBG")
+logging.addLevelName(logging.INFO, "INF")
+logging.addLevelName(logging.WARNING, "WRN")
+logging.addLevelName(logging.ERROR, "ERR")
+logging.addLevelName(logging.FATAL, "FTL")
 
 EPILOG = (
     f"RUBEM {__release__} Copyright (C) 2020-2024 - LabSid/PHA/EPUSP - "
@@ -189,8 +196,8 @@ def _version_callback(value: bool) -> None:
 
 def _configfile_callback(value: Path) -> Path:
     try:
-        validate_config_path(value)
-    except (ValueError, OSError) as e:
+        file_path_cli_arg_validator(str(value))
+    except Exception as e:  # argparse.ArgumentTypeError carries the message
         raise typer.BadParameter(str(e)) from e
     return value
 
@@ -508,7 +515,7 @@ def config_migrate(
     try:
         written = migrate_legacy_file(configfile, output, force=force)
     except FileExistsError as e:
-        logger.critical("%s; pass --force to overwrite it.", e)
+        logger.critical("%s", e)
         raise typer.Exit(code=1) from e
     except (ValidationError, ValueError) as e:
         logger.critical("Invalid configuration: %s", e)
@@ -518,12 +525,6 @@ def config_migrate(
 
 def _configure_process() -> None:
     """Set up logging and the language from the application settings."""
-    # Serilog-style abbreviated level names.
-    logging.addLevelName(logging.DEBUG, "DBG")
-    logging.addLevelName(logging.INFO, "INF")
-    logging.addLevelName(logging.WARNING, "WRN")
-    logging.addLevelName(logging.ERROR, "ERR")
-    logging.addLevelName(logging.FATAL, "FTL")
     setup_logging()
     app_settings = AppSettings.default()
     custom_logging_config = app_settings.get_setting("logging")
@@ -586,7 +587,6 @@ def main(argv: Sequence[str] | None = None) -> None:
     :raises SystemExit(1): If the simulation fails or the configuration is invalid.
     :raises SystemExit(2): If the arguments are invalid or the program is
         interrupted by the user.
-    :raises SystemExit: With installation guidance if a dependency is missing.
     """
     arguments = _legacy_arguments(sys.argv[1:] if argv is None else argv)
     try:
@@ -594,8 +594,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         # a failed run) comes back as its exit code; a command that returns
         # normally yields ``None``.
         code = app(args=arguments, prog_name="rubem", standalone_mode=False)
-    except MissingDependencyError as e:
-        raise SystemExit(str(e)) from e
     except typer.Abort as e:
         logger.critical("RUBEM was interrupted by the user.")
         raise SystemExit(2) from e

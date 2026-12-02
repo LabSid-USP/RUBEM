@@ -44,7 +44,7 @@ def migrate_legacy_file(
         else source_path.with_name(f"{source_path.stem}-v1.json")
     )
     if target.exists() and not force:
-        raise FileExistsError(f"{target} already exists")
+        raise FileExistsError(f"{target} already exists; pass --force to overwrite it.")
 
     duplicates: list[str] = []
     data = read_json(source_path, on_duplicate=duplicates.extend)

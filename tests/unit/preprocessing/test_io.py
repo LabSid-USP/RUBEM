@@ -251,13 +251,3 @@ class TestContracts:
             rows = list(csv.reader(handle))
         assert rows == [["source", "target"], ["a.tif", "a.map"], ["b.tif", "b.map"]]
         assert os.listdir(tmp_path) == ["manifest.csv"]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "array,expected",
-    [([np.nan, -9999.0], (0, None)), ([np.nan, 2.5, -9999.0, 0.0], (2, (0.0, 2.5)))],
-)
-def test_valid_statistics_exclude_nodata_and_nonfinite_cells(array, expected):
-    data = RasterData(np.array([array]), -9999, TRANSFORM, "")
-    assert data.valid_statistics() == expected

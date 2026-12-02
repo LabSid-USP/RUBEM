@@ -18,7 +18,7 @@ import numpy as np
 import pydantic
 import pytest
 
-from rubem import api
+from rubem import _deps, api
 from rubem.api import ConfigurationError, Model, RunResult
 from rubem.configuration._problems import Problem
 from rubem.configuration.model_configuration import ModelConfiguration
@@ -652,6 +652,22 @@ class TestWithoutTheNativeDependencies:
         assert "pcraster, osgeo" in completed.stdout
         assert "conda-forge" in completed.stdout
         assert "environment.yml" in completed.stdout
+
+    @pytest.mark.unit
+    def test_the_command_line_still_exits_where_the_api_raises(self, monkeypatch):
+        """The two front ends share the text, not the exception."""
+        assert _deps.missing_runtime_deps() == [], "this environment has the native dependencies"
+        # The API imported the function by name, so both bindings are replaced.
+        monkeypatch.setattr(_deps, "missing_runtime_deps", lambda: ["pcraster"])
+        monkeypatch.setattr(api, "missing_runtime_deps", lambda: ["pcraster"])
+
+        with pytest.raises(SystemExit) as exit_:
+            _deps.require_runtime_deps()
+        with pytest.raises(ImportError) as imported:
+            Model.from_config({})
+
+        assert str(exit_.value) == _deps.runtime_deps_message(["pcraster"])
+        assert str(imported.value) == str(exit_.value)
 
 
 class TestTheCallerStaysFreeOfTheNativeState:

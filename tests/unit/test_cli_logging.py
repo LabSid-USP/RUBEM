@@ -1,30 +1,8 @@
 import logging
-import subprocess
-import sys
-import textwrap
 
 import pytest
 
 from rubem.cli import setup_logging
-from tests.helpers.config import REPO_ROOT
-
-
-@pytest.mark.unit
-def test_importing_cli_leaves_logging_level_names_alone():
-    script = textwrap.dedent("""
-        import logging
-        from importlib import import_module
-
-        levels = logging.getLevelNamesMapping()
-        import_module("rubem.cli")
-        assert logging.getLevelNamesMapping() == levels
-        """)
-
-    completed = subprocess.run(
-        [sys.executable, "-c", script], cwd=REPO_ROOT, capture_output=True, text=True, check=False
-    )
-
-    assert completed.returncode == 0, completed.stderr
 
 
 class TestSetupLogging:

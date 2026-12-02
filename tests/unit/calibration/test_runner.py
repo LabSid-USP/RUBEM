@@ -1181,7 +1181,7 @@ class TestInterruptedSearch:
             _record_then_raise(BrokenProcessPool("A process in the process pool was terminated")),
         )
 
-        with pytest.raises(CalibrationError, match="fewer workers") as failure:
+        with pytest.raises(CalibrationError, match="--workers") as failure:
             dataset.calibrate()
 
         message = str(failure.value)

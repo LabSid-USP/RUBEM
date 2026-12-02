@@ -573,8 +573,8 @@ def calibrate(
             raise CalibrationError(
                 "A worker process died before finishing its evaluation, most often "
                 "because the system killed it for lack of memory: every worker holds "
-                "the rasters of one model run. Run the calibration again with fewer "
-                f"workers. The evaluations made so far are in {evaluations_csv}."
+                "the rasters of one model run. Run the calibration again with a lower "
+                f"--workers. The evaluations made so far are in {evaluations_csv}."
             ) from error
         raise
 

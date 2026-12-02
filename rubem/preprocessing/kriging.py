@@ -32,7 +32,6 @@ warnings.warn(
     stacklevel=2,
 )
 
-import errno
 import os
 import time
 
@@ -76,9 +75,7 @@ class Krige_Interpolation(DynamicModel):
         lry = uly + (ds.RasterYSize * yres)
         self.gridx = np.arange(ulx + (xres / 2), lrx, xres)
         self.gridy = np.arange(lry + (-yres / 2), uly, -yres)
-        self._output_path = os.path.realpath(self.Files_path, strict=True)
-        if not os.path.isdir(self._output_path):
-            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), self.Files_path)
+        os.chdir(self.Files_path)
 
         # User must define Number of lags (depends on the number of stations)
         self.n_lags = 25
@@ -90,10 +87,8 @@ class Krige_Interpolation(DynamicModel):
         :rtype:PCRaster MAP Series"""
 
         t = scalar(self.currentStep)
-        x = int(np.unique(pcr2numpy(t + 1, -999)).item())
-        # Relative CSV paths were resolved from the output directory.
-        rain_file = os.path.join(self._output_path, self.rain_file)
-        rain_data = np.genfromtxt(rain_file, delimiter=";")
+        x = int(np.unique(pcr2numpy(t + 1, -999)))
+        rain_data = np.genfromtxt(self.rain_file, delimiter=";")
         values = rain_data[:, x]
         result = np.all(values == values[0])
         if result:
@@ -127,7 +122,7 @@ class Krige_Interpolation(DynamicModel):
         self.rain = numpy2pcr(Scalar, self.z1, -999)
 
         # Second argument correspond to files prefix (e.g. 'prec','etp','kp')
-        self.report(self.rain, os.path.join(self._output_path, "prec"))
+        self.report(self.rain, "prec")
 
 
 if __name__ == "__main__":

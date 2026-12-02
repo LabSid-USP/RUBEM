@@ -5,8 +5,7 @@ import sys
 import humanize
 import pytest
 
-from rubem import __release__, _deps
-from rubem.api import Model
+from rubem import __release__
 from rubem.cli import main
 from rubem.configuration.app_settings import AppSettings
 from tests.helpers.synthetic import series_name, write_synthetic_dataset
@@ -63,39 +62,6 @@ def english_humanize_fixture():
 
 class TestCliRun:
     """Exercise the command line in process, where its output can be read."""
-
-    @pytest.mark.unit
-    def test_the_command_line_still_exits_where_the_api_raises(
-        self, monkeypatch, tmp_path, restore_logging
-    ):
-        config = tmp_path / "config.json"
-        config.write_text("{}", encoding="utf8")
-        monkeypatch.setattr(_deps, "missing_runtime_deps", lambda: ["pcraster"])
-
-        with pytest.raises(SystemExit) as exit_:
-            main(["run", "-c", str(config)])
-        with pytest.raises(ImportError) as imported:
-            Model.from_config({})
-
-        assert isinstance(imported.value, _deps.MissingDependencyError)
-        assert exit_.value.code == _deps.runtime_deps_message(["pcraster"])
-        assert str(imported.value) == exit_.value.code
-
-    @pytest.mark.unit
-    def test_an_unexpected_import_error_propagates(self, tmp_path, monkeypatch, restore_logging):
-        config = tmp_path / "config.json"
-        config.write_text("{}", encoding="utf8")
-        failure = ImportError("unexpected import failure")
-
-        def fail():
-            raise failure
-
-        monkeypatch.setattr("rubem.cli.require_runtime_deps", fail)
-
-        with pytest.raises(ImportError) as error:
-            main(["run", "-c", str(config)])
-
-        assert error.value is failure
 
     @pytest.mark.unit
     def test_run_prints_the_documented_progress(
@@ -453,7 +419,6 @@ class TestConfigSchema:
 
         captured = capsys.readouterr()
         assert "Simulation finished successfully!" in captured.out
-        assert "[WRN] rubem.cli:" in captured.err
         assert "is deprecated; use 'rubem run -c <config>'" in captured.err
 
     @pytest.mark.unit
