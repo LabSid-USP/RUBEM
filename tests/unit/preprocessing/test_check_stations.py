@@ -67,6 +67,13 @@ def flagged(row):
     return {"True": True, "False": False, "": None}[row["flagged"]]
 
 
+def proportional_network(factors, stations=6):
+    """Noise-free annual totals of 12 years; ``factors`` multiplies the first station."""
+    annual = np.outer(np.array(LEVELS, dtype=float) * 12, np.linspace(1.0, 1.5, stations))
+    annual[:, 0] *= factors
+    return annual
+
+
 def test_proportional_network_has_no_break_to_test(tmp_path):
     stations = tmp_path / "stations.csv"
     scales = (1, 2, 3, 4, 5)
@@ -174,6 +181,56 @@ def test_a_dry_first_segment_keeps_the_statistics_without_a_shift(tmp_path):
     assert dry["shift"] == ""
     assert "shift is undefined" in dry["note"]
     assert all(flagged(summary[str(station)]) is not None for station in range(2, 7))
+
+
+def test_two_opposite_shifts_flag_the_station_through_r_alone():
+    annual = proportional_network([1] * 4 + [1.3] * 4 + [1] * 4)
+    years = np.arange(FIRST_YEAR, FIRST_YEAR + 12)
+
+    test = _test_station(annual, years, list("ABCDEF"), 0, 0.01)
+
+    # In blocks of four years the ratios deviate by -0.1, +0.2 and -0.1 from
+    # their mean, so S** falls to -sqrt(2/3) and then climbs to +sqrt(2/3).
+    q_critical, r_critical = critical_values(12, 0.01)
+    assert test.critical == (q_critical, r_critical)
+    assert test.q == pytest.approx(math.sqrt(2 / 3))
+    assert test.r == pytest.approx(2 * math.sqrt(2 / 3))
+    assert test.q < q_critical < r_critical < test.r
+    assert test.flagged is True
+
+
+def test_a_noise_free_step_gives_the_exact_shift_and_year():
+    ratios = np.array([1] * 5 + [1.1] + [0.85] * 6)
+    annual = proportional_network(ratios)
+    years = np.arange(FIRST_YEAR, FIRST_YEAR + 12)
+
+    test = _test_station(annual, years, list("ABCDEF"), 0, 0.01)
+
+    centered = ratios - ratios.mean()
+    assert test.q == pytest.approx(centered[:6].sum() / (centered.std() * math.sqrt(12)))
+    assert test.extreme_year == FIRST_YEAR + 5
+    # The mean up to the extreme year includes it; the mean after it does not.
+    assert test.shift == pytest.approx(0.85 / ratios[:6].mean() - 1, abs=1e-12)
+    assert test.flagged is True
+
+
+@pytest.mark.parametrize("significance, expected", [(0.1, True), (0.01, False)])
+def test_the_significance_level_sets_the_critical_values_and_the_flag(
+    tmp_path, significance, expected
+):
+    stations = tmp_path / "stations.csv"
+    write_annual(stations, proportional_network([1] * 2 + [0.85] * 10))
+
+    summary, _ = run(stations, tmp_path, significance=significance)
+
+    row = summary["1"]
+    q_critical, r_critical = critical_values(12, significance)
+    assert float(row["q_critical"]) == pytest.approx(q_critical)
+    assert float(row["r_critical"]) == pytest.approx(r_critical)
+    # A step after two of twelve years gives Q = R = sqrt(12 * 2/12 * 10/12).
+    assert float(row["q"]) == pytest.approx(math.sqrt(12 * 2 / 12 * 10 / 12))
+    assert float(row["r"]) == pytest.approx(float(row["q"]))
+    assert flagged(row) is expected
 
 
 def test_reference_stations_counts_only_the_stations_in_the_fit():
