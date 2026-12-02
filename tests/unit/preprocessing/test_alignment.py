@@ -185,7 +185,17 @@ def test_reprojection_detects_interior_gap_at_pole(tmp_path):
         align(src, clone, tmp_path / "out")
 
 
-def test_reprojection_detects_a_gap_at_a_pole_where_four_cells_meet(tmp_path):
+@pytest.mark.parametrize("unit", ["degree", "grad"])
+def test_reprojection_detects_a_gap_at_a_pole_where_four_cells_meet(tmp_path, unit):
+    import math
+
+    from osgeo import osr
+
+    polar = osr.SpatialReference()
+    polar.ImportFromEPSG(3413)
+    if unit == "grad":
+        # The geographic CRS then places the pole at 100 grads.
+        polar.SetAngularUnits("grad", math.pi / 200)
     # The cell centers lie near 89.37 N, inside the source; only the pole is not.
     src = _raster(
         tmp_path / "latitude.tif", np.ones((179, 360)), (-180, 1, 0, 89.4, 0, -1), "EPSG:4326"
@@ -194,7 +204,7 @@ def test_reprojection_detects_a_gap_at_a_pole_where_four_cells_meet(tmp_path):
         tmp_path / "polar.tif",
         np.ones((2, 2)),
         (-100000, 100000, 0, 100000, 0, -100000),
-        "EPSG:3413",
+        polar.ExportToWkt(),
     )
     with pytest.raises(PreprocessingError, match="cover"):
         align(src, clone, tmp_path / "out", resampling="average")

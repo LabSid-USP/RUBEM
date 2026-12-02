@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import replace
 from itertools import batched, chain
 from pathlib import Path
@@ -275,8 +276,10 @@ def _poles_inside(clone: RasterData) -> list[tuple[float, float]]:
         crs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
     west, dx, _, north, _, dy = clone.geotransform
     east, south = west + clone.cols * dx, north + clone.rows * dy
+    # Latitudes are in the angular unit of the geographic CRS, e.g. 100 grads.
+    quarter_turn = math.pi / 2 / geographic.GetAngularUnits()
     poles = []
-    for latitude in (90.0, -90.0):
+    for latitude in (quarter_turn, -quarter_turn):
         try:
             x, y, _ = osr.CoordinateTransformation(geographic, srs).TransformPoint(0.0, latitude)
         except RuntimeError:
