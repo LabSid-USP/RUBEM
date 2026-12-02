@@ -565,6 +565,8 @@ def calibrate(
         the seed is negative, or the decision space is invalid (an unknown or
         derived parameter, a fixed value or an overridden bound outside the
         range of the application settings, every parameter fixed).
+    :raises TypeError: If ``argv`` is a string, or if the seed or the generation
+        target is not an integer.
     :raises ImportError: If PCRaster or GDAL are not installed.
     :raises FileNotFoundError: If the configuration or the observed series is
         not there.
@@ -762,6 +764,7 @@ def _calibrate(
     if target is None:
         assert checkpoint is not None  # Fresh settings resolve their default in __post_init__.
         target = checkpoint.settings["maxiter"]
+    target = operator.index(target)
     settings = replace(settings, seed=operator.index(seed), maxiter=target)
     resolved_settings = _settings_document(settings, space, workers, temp_dir)
     inputs = {

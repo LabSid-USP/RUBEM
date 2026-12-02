@@ -2344,9 +2344,32 @@ class TestPopulationCheckpoint:
             dataset.calibrate(**_checkpoint_overrides(resume=True))
         assert no_pool == []
 
+    @pytest.mark.integration
+    def test_the_remaining_budget_uses_the_integer_target(self, interrupted_run):
+        dataset, calls, _results = interrupted_run
+
+        class Target:
+            def __index__(self):
+                return 3
+
+        result = dataset.calibrate(**_checkpoint_overrides(maxiter=Target(), resume=True))
+
+        assert result.generations == 3
+        assert type(calls[1]["maxiter"]) is int
+        assert calls[1]["maxiter"] == 2
+
     @pytest.mark.unit
-    @pytest.mark.parametrize("target", [None, 1])
-    def test_exhausted_budget_preserves_artifacts(self, dataset, monkeypatch, target):
+    @pytest.mark.parametrize(
+        ("target", "error", "message"),
+        [
+            (None, CalibrationError, "increase.*maxiter"),
+            (1, CalibrationError, "increase.*maxiter"),
+            (1.5, TypeError, "integer"),
+        ],
+    )
+    def test_an_exhausted_or_fractional_budget_preserves_artifacts(
+        self, dataset, monkeypatch, target, error, message
+    ):
         _install_cheap_evaluations(monkeypatch)
         dataset.calibrate(**_checkpoint_overrides(maxiter=1))
         monkeypatch.setattr(runner, "_pool", _forbid_search)
@@ -2355,7 +2378,7 @@ class TestPopulationCheckpoint:
             return {p: p.read_bytes() for p in dataset.run_dir.rglob("*") if p.is_file()}
 
         before = artifacts()
-        with pytest.raises(CalibrationError, match="increase.*maxiter"):
+        with pytest.raises(error, match=message):
             dataset.calibrate(**_checkpoint_overrides(resume=True, maxiter=target))
         assert artifacts() == before
 
@@ -2453,7 +2476,17 @@ class TestPopulationCheckpoint:
     @pytest.mark.unit
     @pytest.mark.parametrize(
         "case",
-        ["missing", "seed", "bounds", "energies", "records", "maxiter", "occupied", "checkpoint"],
+        [
+            "missing",
+            "seed",
+            "bounds",
+            "setting",
+            "energies",
+            "records",
+            "maxiter",
+            "occupied",
+            "checkpoint",
+        ],
     )
     def test_a_resume_is_refused_when_the_checkpoint_is_missing_or_does_not_match(
         self, interrupted_run, tmp_path, monkeypatch, case
@@ -2476,6 +2509,12 @@ class TestPopulationCheckpoint:
         elif case == "bounds":
             overrides["bounds"] = {"rcd": (2.0, 5.0)}
             message = "bounds differs"
+        elif case == "setting":
+            # A search option this version does not know cannot be reproduced.
+            document = json.loads(population.read_text(encoding="utf-8"))
+            document["settings"]["future_option"] = True
+            population.write_text(json.dumps(document), encoding="utf-8")
+            message = "future_option differs"
         elif case == "energies":
             document = json.loads(population.read_text(encoding="utf-8"))
             document["energies"].pop()

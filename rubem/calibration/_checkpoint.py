@@ -74,9 +74,12 @@ class PopulationCheckpoint:
 
     def check_settings(self, settings: dict[str, Any], inputs: dict[str, Any]) -> None:
         """Validate search settings and input contents independently of their location."""
-        for name, value in settings.items():
+        # A setting only the checkpoint holds is an option this version cannot reproduce.
+        for name in [*settings, *(self.settings.keys() - settings.keys())]:
             if name not in ("maxiter", "workers", "temp_dir") and (
-                name not in self.settings or self.settings[name] != value
+                name not in self.settings
+                or name not in settings
+                or self.settings[name] != settings[name]
             ):
                 raise ValueError(f"Cannot resume: {name} differs from the population checkpoint.")
         if not isinstance(self.inputs, dict) or any(
