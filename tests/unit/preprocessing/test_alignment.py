@@ -562,12 +562,25 @@ def test_manifest_cannot_replace_the_mask_band_source_of_the_clone(tmp_path):
     assert backing.read_bytes() == before
 
 
-@pytest.mark.parametrize("sidecar", [".msk", ".MSK", ".ovr", ".OVR", ".aux.xml"])
+@pytest.mark.parametrize(
+    "sidecar",
+    [
+        "source.tif.msk",
+        "source.tif.MSK",
+        "source.tif.ovr",
+        "source.tif.OVR",
+        "source.tif.aux.xml",
+        "source.tif.aux",
+        "source.tif.AUX",
+        "source.aux",
+        "source.AUX",
+    ],
+)
 def test_stale_sidecars_of_the_output_are_refused(tmp_path, sidecar):
     src = _raster(tmp_path / "source.tif", np.ones((2, 2)))
     out = tmp_path / "out"
     out.mkdir()
-    (out / f"source.tif{sidecar}").write_bytes(b"stale")
+    (out / sidecar).write_bytes(b"stale")
     with pytest.raises(PreprocessingError, match="sidecar"):
         align(src, src, out)
     assert not (out / "source.tif").exists()

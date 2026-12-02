@@ -389,9 +389,14 @@ def align(
             "An output would overwrite an input or the clone. Choose another directory."
         )
     for _, target in targets:
-        if any(
-            Path(f"{target}{ext}").exists() for ext in (".msk", ".MSK", ".ovr", ".OVR", ".aux.xml")
-        ):
+        # GDAL reads these files next to a GeoTIFF; .aux.xml and .aux even
+        # replace its transform and no-data value.
+        sidecars = [
+            Path(f"{target}{ext}")
+            for ext in (".msk", ".MSK", ".ovr", ".OVR", ".aux.xml", ".aux", ".AUX")
+        ]
+        sidecars += [target.with_suffix(".aux"), target.with_suffix(".AUX")]
+        if any(sidecar.exists() for sidecar in sidecars):
             raise PreprocessingError(
                 f"{target} has GDAL sidecar files. Choose a clean output path."
             )
