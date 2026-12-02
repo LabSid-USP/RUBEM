@@ -118,6 +118,7 @@ select = [
   "I",               # isort
   "PTH",             # pathlib instead of os.path
   "UP",              # pyupgrade (Python 3.12 idioms)
+  "TID251",          # keep command-line imports in CLI adapters
   "W",               # pycodestyle warnings
 ]
 
@@ -129,6 +130,23 @@ select = [
 "rubem/preprocessing/*" = ["E402", "F401", "F403", "F405", "PTH", "UP"]
 "tests/**" = ["PTH", "UP"]
 "doc/**" = ["PTH", "UP"]
+
+# The import rule applies to RUBEM library modules. CLI adapters and the
+# executable entry point may import each other and their argument parsers.
+"!rubem/**" = ["TID251"]
+"rubem/**/cli.py" = ["TID251"]
+"rubem/**/*_cli.py" = ["TID251"]
+"rubem/**/cli_*.py" = ["TID251"]
+"rubem/__main__.py" = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typer".msg = "Keep command declarations and argument parsing in a CLI adapter."
+"click".msg = "Keep command declarations and argument parsing in a CLI adapter."
+"argparse".msg = "Keep argument parsing in a CLI adapter."
+"rubem.__main__".msg = "Call the underlying library operation directly."
+"rubem.cli".msg = "Call the underlying library operation directly."
+"rubem.preprocessing.cli".msg = "Call the preprocessing operation directly."
+"rubem.validation.cli_validators".msg = "Use library validation for Python inputs."
 
 [tool.ruff.lint.isort]
 known-first-party = ["rubem", "tests"]

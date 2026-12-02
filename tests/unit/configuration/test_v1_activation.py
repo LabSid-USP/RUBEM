@@ -369,7 +369,11 @@ class TestMigrateCommand:
         with pytest.raises(SystemExit) as error:
             main(["config", "migrate", "-c", legacy_path])
         assert error.value.code == 1
-        assert "already exists" in capsys.readouterr().err
+        message = capsys.readouterr().err
+        assert "already exists" in message and "--force" in message
+        with pytest.raises(FileExistsError) as conflict:
+            migrate_legacy_file(legacy_path)
+        assert str(conflict.value) == f"{target} already exists."
         main(["config", "migrate", "-c", legacy_path, "--force"])
 
     @pytest.mark.unit
