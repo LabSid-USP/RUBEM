@@ -125,6 +125,18 @@ def _band_number(dataset, file: Path, band: int | None) -> int:
     return band
 
 
+def _backing_files(path: Path) -> set[Path]:
+    """Return the files GDAL reads for a raster, such as the sources of a VRT."""
+    if not path.is_file():
+        return set()
+    try:
+        with _gdal().OpenEx(str(path), gdal.OF_RASTER) as dataset:
+            return {Path(name).resolve() for name in dataset.GetFileList() or ()}
+    except RuntimeError:
+        # The raster is reported when it is read.
+        return set()
+
+
 def _check_coverage(source, clone: RasterData, projection: str) -> None:
     # In a different CRS the clone edges can curve in source pixel space.
     # Test every boundary pixel vertex, independently of the band's no-data mask.
@@ -315,12 +327,16 @@ def align(
     targets = [(p, destination / f"{p.stem}{suffix}.tif") for p in files]
     check_no_collisions(targets)
     protected = {p.resolve() for p in [*files, reference_path]}
+    for p in [*files, reference_path]:
+        protected |= _backing_files(p)
     if any(target.resolve() in protected for _, target in targets):
         raise PreprocessingError(
             "An output would overwrite an input or the clone. Choose another directory."
         )
     for _, target in targets:
-        if any(Path(f"{target}{ext}").exists() for ext in (".msk", ".ovr", ".aux.xml")):
+        if any(
+            Path(f"{target}{ext}").exists() for ext in (".msk", ".MSK", ".ovr", ".OVR", ".aux.xml")
+        ):
             raise PreprocessingError(
                 f"{target} has GDAL sidecar files. Choose a clean output path."
             )

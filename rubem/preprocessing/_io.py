@@ -296,6 +296,14 @@ def write_geotiff(
     )
     if not type_code:
         raise PreprocessingError(f"Unsupported data type for GeoTIFF: {gdal_type or array.dtype}")
+    if (
+        nodata is not None
+        and type_code in (gdal.GDT_Int64, gdal.GDT_UInt64)
+        and not _is_integral(nodata)
+    ):
+        raise PreprocessingError(
+            f"A 64-bit integer GeoTIFF needs an integer no-data value, not {nodata}."
+        )
     with AtomicOutput(destination) as temporary:
         # GDAL derives the driver from the extension of the final name; the
         # temporary file keeps it after the destination name.
@@ -316,6 +324,13 @@ def write_geotiff(
         finally:
             dataset = None
     return as_path(destination)
+
+
+def _is_integral(value) -> bool:
+    try:
+        return int(value) == value
+    except (OverflowError, ValueError):
+        return False
 
 
 def write_pcraster_map(
