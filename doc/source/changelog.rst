@@ -167,6 +167,7 @@ Added
 Changed
 ```````
 
+- Library code no longer ends or reconfigures the calling process: the dependency checks raise ``ImportError`` (``rubem._deps.MissingDependencyError``) with the installation guidance, which the command line still turns into an exit with that message; importing ``rubem.cli`` no longer renames the logging levels; and the legacy ``tif2map``, ``tif2pcrtss`` and ``kriging`` scripts keep the caller's working directory, while ``tif2map`` and ``pcrtss2tif`` report progress through ``logging`` instead of ``print`` (`#407 <https://github.com/LabSid-USP/RUBEM/issues/407>`__).
 - The model overview states, next to the equations they modify, the six rules the model applies
   beyond the published formulation and confirmed by the model authors: the zero floor of the
   root zone storage, the saturated root zone of open water cells, the saturation-excess runoff

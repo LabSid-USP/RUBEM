@@ -105,6 +105,13 @@ class RasterData:
             valid &= self.array != self.nodata
         return valid
 
+    def valid_statistics(self) -> tuple[int, tuple[np.number, np.number] | None]:
+        """Count observed cells and return their range in the raster's native dtype."""
+        values = self.array[self.mask()]
+        if not values.size:
+            return 0, None
+        return values.size, (values.min(), values.max())
+
     def all_nodata(self) -> bool:
         return not self.mask().any()
 
