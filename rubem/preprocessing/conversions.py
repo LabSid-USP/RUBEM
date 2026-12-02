@@ -24,7 +24,9 @@ from ._io import (
     check_not_manifest,
     check_same_geometry,
     dtype_for_nodata,
+    gdal_type_name,
     natural_sorted,
+    read_band_dtype,
     read_raster,
     remove_stale_manifest,
     write_geotiff,
@@ -55,17 +57,51 @@ def _tiff_files(inputs: Sequence[PathInput]) -> list[Path]:
     return files
 
 
-def _band_nodata(value: float | Decimal, dtype: np.dtype) -> int | float | None:
-    """Keep integer markers exact, including Int64 and UInt64 values above 2**53."""
-    marker = Decimal(value)
+def _fits(marker: Decimal, dtype: np.dtype) -> bool:
+    """Whether a band of ``dtype`` can hold ``marker`` as a value its cells can equal."""
+    if dtype.kind in "iu":
+        limits = np.iinfo(dtype)
+        return (
+            marker.is_finite()
+            and marker == marker.to_integral_value()
+            and limits.min <= marker <= limits.max
+        )
     if not marker.is_finite():
-        return None  # Non-finite cells are always missing.
-    if dtype.kind not in "iu":
-        return float(marker)
-    limits = np.iinfo(dtype)
-    if limits.min <= marker <= limits.max and marker == marker.to_integral_value():
-        return int(marker)
-    return None
+        return True  # Non-finite cells of a floating band are always missing.
+    with np.errstate(over="ignore", under="ignore"):
+        stored = dtype.type(float(marker))
+    # Overflow would compare with infinity and underflow with zero, missing the intended cells.
+    return bool(np.isfinite(stored)) and bool(stored != 0) == (marker != 0)
+
+
+def _band_nodata(value: float | Decimal, dtype: np.dtype, source: str) -> int | float | None:
+    """Convert a ``--nodata`` override to the band's no-data value.
+
+    Integer markers stay exact, including Int64 and UInt64 values above 2**53. A
+    non-finite marker on a floating band leaves only its non-finite cells missing.
+
+    :raises PreprocessingError: If the band's data type cannot hold ``value``, so
+        that it never replaces the declared no-data value with none.
+    """
+    marker = Decimal(value)
+    if not _fits(marker, dtype):
+        raise PreprocessingError(
+            f"{source}: --nodata {value} does not fit in its {gdal_type_name(dtype)} data type, "
+            "so it cannot mark the missing cells of this layer. Declare the no-data value "
+            "in the header of each input instead (for example, "
+            f"gdal_edit.py -a_nodata VALUE {source}) and run the conversion again without "
+            "--nodata."
+        )
+    if not marker.is_finite():
+        return None
+    return int(marker) if dtype.kind in "iu" else float(marker)
+
+
+def _check_nodata_fits(files: Sequence[Path], nodata: float | Decimal | None) -> None:
+    """Reject a ``--nodata`` override that an input cannot hold before writing any output."""
+    if nodata is not None:
+        for file in files:
+            _band_nodata(nodata, read_band_dtype(file), str(file))
 
 
 def _kept_cells(data: RasterData, marker: float | None) -> int:
@@ -89,7 +125,7 @@ def _convert_map(
     data = (
         source
         if nodata is None
-        else replace(source, nodata=_band_nodata(nodata, source.array.dtype))
+        else replace(source, nodata=_band_nodata(nodata, source.array.dtype, source.source))
     )
     if not apply_all_nodata_policy(data, all_nodata, label):
         return False
@@ -132,7 +168,8 @@ def tif2map(
 
     Each output is named after its input with the ``.map`` suffix, in
     ``output_dir`` (default: next to the input). The value scale decides the
-    PCRaster type. Supplying ``nodata`` replaces each source's no-data value.
+    PCRaster type. Supplying ``nodata`` replaces each source's no-data value;
+    every source must be able to hold it, or nothing is written.
 
     :return: The maps written, in order.
     """
@@ -145,6 +182,7 @@ def tif2map(
         for file in files
     ]
     check_no_collisions(targets)
+    _check_nodata_fits(files, nodata)
     written: list[Path] = []
     for source, target in targets:
         data = read_raster(source)
@@ -171,7 +209,8 @@ def tif2mapseries(
     all-no-data raster still consumes its step, so the numbering follows the
     file order, but no map is left at its target. ``manifest.csv`` is written
     last, after removing any leftover from an earlier run, so its presence
-    means the run completed. Supplying ``nodata`` replaces each source's no-data value.
+    means the run completed. Supplying ``nodata`` replaces each source's no-data
+    value; every source must be able to hold it, or nothing is written.
 
     :return: The maps written, in order.
     """
@@ -185,6 +224,7 @@ def tif2mapseries(
     check_no_collisions(targets)
     check_not_manifest(input_dir, destination, "The input")
     check_not_manifest(clone, destination, "The clone")
+    _check_nodata_fits(files, nodata)
     remove_stale_manifest(destination)
     written: list[Path] = []
     manifest: list[tuple[str, str]] = []

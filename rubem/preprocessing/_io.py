@@ -117,8 +117,8 @@ def _gdal():
     return gdal
 
 
-def read_raster(path: PathInput, band: int = 1) -> RasterData:
-    """Read one band of a GDAL-readable raster and close it.
+def _open_raster(path: PathInput, band: int):
+    """Open a raster read-only after checking that it has ``band``; the caller closes it.
 
     :raises FileNotFoundError: If the file does not exist.
     :raises PreprocessingError: If the raster cannot be opened or has no such band.
@@ -131,11 +131,43 @@ def read_raster(path: PathInput, band: int = 1) -> RasterData:
         dataset = gdal.OpenEx(str(file), gdal.GA_ReadOnly)
     except RuntimeError as e:
         raise PreprocessingError(f"{file} cannot be opened as a raster: {e}") from e
+    count = dataset.RasterCount
+    if band < 1 or band > count:
+        dataset = None  # Close it before the traceback can keep the file open.
+        raise PreprocessingError(f"{file} has {count} band(s); band {band} does not exist.")
+    return file, dataset
+
+
+def read_band_dtype(path: PathInput, band: int = 1) -> np.dtype:
+    """Return the NumPy data type that :func:`read_raster` gives one band, reading one cell.
+
+    :raises FileNotFoundError: If the file does not exist.
+    :raises PreprocessingError: If the raster cannot be opened or has no such band.
+    """
+    _, dataset = _open_raster(path, band)
     try:
-        if band < 1 or band > dataset.RasterCount:
-            raise PreprocessingError(
-                f"{file} has {dataset.RasterCount} band(s); band {band} does not exist."
-            )
+        return dataset.GetRasterBand(band).ReadAsArray(0, 0, 1, 1).dtype
+    finally:
+        dataset = None
+
+
+def gdal_type_name(dtype: np.dtype) -> str:
+    """The GDAL name of a NumPy data type (``Byte``, ``Float32``, ...), as ``gdalinfo`` shows it."""
+    gdal = _gdal()
+    from osgeo import gdal_array
+
+    code = gdal_array.NumericTypeCodeToGDALTypeCode(dtype)
+    return gdal.GetDataTypeName(code) if code else str(dtype)
+
+
+def read_raster(path: PathInput, band: int = 1) -> RasterData:
+    """Read one band of a GDAL-readable raster and close it.
+
+    :raises FileNotFoundError: If the file does not exist.
+    :raises PreprocessingError: If the raster cannot be opened or has no such band.
+    """
+    file, dataset = _open_raster(path, band)
+    try:
         raster_band = dataset.GetRasterBand(band)
         return RasterData(
             array=raster_band.ReadAsArray(),

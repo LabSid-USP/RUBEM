@@ -1,6 +1,7 @@
 import importlib
 import os
 import sys
+from decimal import Decimal
 
 import numpy as np
 import pytest
@@ -94,6 +95,38 @@ class TestTif2Map:
                 tmp_path / "empty.map"
             ]
         assert "every cell" in caplog.text
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "dtype, marker",
+        [
+            (np.uint8, Decimal("nan")),
+            (np.uint8, -9999.0),
+            (np.int32, Decimal("2.5")),
+            (np.uint16, Decimal("70000")),
+            (np.float32, Decimal("-1e39")),
+            (np.float32, Decimal("1e-50")),
+        ],
+    )
+    def test_override_that_does_not_fit_the_data_type_is_rejected(self, tmp_path, dtype, marker):
+        ensure_gdal_drivers()
+        src = write_geotiff(tmp_path / "grid.tif", np.array([[1, 0]], dtype), TRANSFORM, nodata=1)
+
+        with pytest.raises(PreprocessingError, match="does not fit"):
+            tif2map([src], nodata=marker)
+        assert not src.with_suffix(".map").exists()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "dtype, marker", [(np.uint8, "255"), (np.int16, "-32768"), (np.float32, "-3e38")]
+    )
+    def test_override_at_the_data_type_limit_is_applied(self, tmp_path, dtype, marker):
+        ensure_gdal_drivers()
+        array = np.array([[float(marker), 1]]).astype(dtype)
+        src = write_geotiff(tmp_path / "grid.tif", array, TRANSFORM, nodata=1)
+
+        (target,) = tif2map([src], nodata=Decimal(marker))
+        np.testing.assert_array_equal(read_raster(target).mask(), [[False, True]])
 
 
 class TestTif2MapSeries:
@@ -545,6 +578,51 @@ class TestCommands:
         assert not src.with_suffix(".map").exists()
         main([*args, "--nodata", "-9999"])
         np.testing.assert_array_equal(read_raster(src.with_suffix(".map")).mask(), [[True, False]])
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("command", ["tif2map", "tif2mapseries"])
+    def test_override_that_does_not_fit_an_input_stops_before_writing(
+        self, tmp_path, capsys, restore_logging, command
+    ):
+        from osgeo import gdal
+
+        ensure_gdal_drivers()
+        inputs, output = tmp_path / "in", tmp_path / "out"
+        area = np.array([[-9999, 3, 4], [1, 2, 5]], np.float32)
+        write_geotiff(inputs / "area.tif", area, TRANSFORM)
+        land_use = write_geotiff(
+            inputs / "uso.tif",
+            np.array([[255, 3, 4], [1, 2, 255]], np.uint8),
+            TRANSFORM,
+            nodata=255,
+        )
+        output.mkdir()
+        manifest = output / "manifest.csv"
+        manifest.write_text("source,target\n", encoding="utf-8")
+        args = ["preprocess", command, str(inputs), "-o", str(output), "--value-scale", "nominal"]
+        if command == "tif2mapseries":
+            args.extend(["--prefix", "grid"])
+
+        with pytest.raises(SystemExit) as error:
+            main([*args, "--nodata", "-9999"])
+
+        assert error.value.code == 1
+        message = capsys.readouterr().err
+        byte = gdal.GetDataTypeName(gdal.GDT_Byte)
+        assert f"{land_use}: --nodata -9999 does not fit in its {byte} data type" in message
+        assert f"gdal_edit.py -a_nodata VALUE {land_use}" in message
+        assert "run the conversion again without --nodata" in message
+        assert [path.name for path in output.iterdir()] == ["manifest.csv"]
+        assert manifest.read_text(encoding="utf-8") == "source,target\n"
+
+        # Following the advice: declare the marker in the header and drop --nodata.
+        write_geotiff(inputs / "area.tif", area, TRANSFORM, nodata=-9999)
+        main(args)
+
+        first, second = (read_raster(path) for path in capsys.readouterr().out.splitlines())
+        np.testing.assert_array_equal(first.mask(), [[False, True, True], [True, True, True]])
+        np.testing.assert_array_equal(second.mask(), [[False, True, True], [True, True, False]])
+        np.testing.assert_array_equal(second.array[second.mask()], [3, 4, 1, 2])
 
     @pytest.mark.unit
     def test_tif2map_prints_the_maps_written(self, tmp_path, capsys, restore_logging):
