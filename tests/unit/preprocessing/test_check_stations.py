@@ -610,6 +610,22 @@ def test_a_station_without_a_modal_scale_is_still_tested(tmp_path):
     assert all(flagged(summary[str(station)]) is False for station in range(2, 7))
 
 
+@pytest.mark.parametrize("depth", [1e-170, 1e170])
+def test_a_station_without_a_modal_scale_keeps_its_statistics_at_extreme_depths(depth):
+    annual = np.full((20, 6), 1200.0)
+    annual[3:, 0] = 0
+    years = np.arange(FIRST_YEAR, FIRST_YEAR + 20)
+
+    with np.errstate(over="raise", divide="raise", invalid="raise"):
+        plain = _test_station(annual, years, list("ABCDEF"), 0, 0.01)
+        scaled = _test_station(annual * depth, years, list("ABCDEF"), 0, 0.01)
+
+    assert plain.coefficient is None and scaled.coefficient is None
+    assert scaled.q == pytest.approx(plain.q)
+    assert scaled.extreme_year == plain.extreme_year
+    assert scaled.flagged is plain.flagged is True
+
+
 def test_a_station_too_short_to_scale_has_no_double_mass_curve():
     annual = noisy_network(stations=6, years=14)
     annual[2:, 0] = np.nan

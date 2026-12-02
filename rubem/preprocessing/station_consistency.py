@@ -328,8 +328,10 @@ def _test_station(totals, years, ids, col, significance, excluded=()):
         coefficient = _sample_mode(ratios, f"station {ids[col]}")
     except PreprocessingError as error:
         # A record with a large break can skew its ratios until the modal
-        # scale is not positive; the statistics do not depend on that scale.
+        # scale is not positive; the statistics do not depend on that scale,
+        # and the largest ratio keeps extreme depths within the float range.
         notes.append(str(error))
+        ratios = ratios / ratios.max()
     else:
         if coefficient <= 0:
             result.note = "The station has no positive rainfall to scale against the reference."
