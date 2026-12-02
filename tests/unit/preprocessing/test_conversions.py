@@ -106,9 +106,16 @@ class TestTif2Map:
             (np.uint16, Decimal("70000")),
             (np.float32, Decimal("-1e39")),
             (np.float32, Decimal("1e-50")),
+            (np.float16, Decimal("-9999")),
+            (np.float32, Decimal("16777217")),
+            (np.float64, Decimal("9007199254740993")),
         ],
     )
     def test_override_that_does_not_fit_the_data_type_is_rejected(self, tmp_path, dtype, marker):
+        from osgeo import gdal
+
+        if dtype is np.float16 and not hasattr(gdal, "GDT_Float16"):
+            pytest.skip("Float16 bands need GDAL 3.11 or later.")
         ensure_gdal_drivers()
         src = write_geotiff(tmp_path / "grid.tif", np.array([[1, 0]], dtype), TRANSFORM, nodata=1)
 
@@ -118,15 +125,68 @@ class TestTif2Map:
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
-        "dtype, marker", [(np.uint8, "255"), (np.int16, "-32768"), (np.float32, "-3e38")]
+        "dtype, value, marker",
+        [
+            (np.uint8, 255, Decimal("255")),
+            (np.int16, -32768, Decimal("-32768")),
+            (np.float32, -3e38, Decimal("-3e38")),
+            (np.float32, 0.1, Decimal("0.1")),
+            (np.float32, 0.1, 0.1),
+        ],
     )
-    def test_override_at_the_data_type_limit_is_applied(self, tmp_path, dtype, marker):
+    def test_override_at_the_data_type_limit_is_applied(self, tmp_path, dtype, value, marker):
         ensure_gdal_drivers()
-        array = np.array([[float(marker), 1]]).astype(dtype)
+        array = np.array([[value, 1]]).astype(dtype)
         src = write_geotiff(tmp_path / "grid.tif", array, TRANSFORM, nodata=1)
 
-        (target,) = tif2map([src], nodata=Decimal(marker))
+        (target,) = tif2map([src], nodata=marker)
         np.testing.assert_array_equal(read_raster(target).mask(), [[False, True]])
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "gdal_type, options, unfit, message, fitting",
+        [
+            ("Byte", ["NBITS=1"], "255", "does not fit in its 1-bit Byte data type", "1"),
+            ("UInt16", ["NBITS=12"], "65535", "does not fit in its 12-bit UInt16 data type", "1"),
+            ("CInt16", [], "1", "does not support its CInt16 data type", None),
+        ],
+    )
+    def test_override_must_fit_the_band_storage(
+        self, tmp_path, gdal_type, options, unfit, message, fitting
+    ):
+        from osgeo import gdal
+
+        ensure_gdal_drivers()
+        src = tmp_path / "grid.tif"
+        dataset = gdal.GetDriverByName("GTiff").Create(
+            str(src), 3, 1, 1, gdal.GetDataTypeByName(gdal_type), options=options
+        )
+        band = dataset.GetRasterBand(1)
+        band.SetNoDataValue(0)
+        band.WriteArray(np.array([[0, 1, 0]]))
+        dataset.SetGeoTransform(TRANSFORM)
+        dataset = band = None
+
+        with pytest.raises(PreprocessingError, match=message):
+            tif2map([src], nodata=Decimal(unfit))
+        assert not src.with_suffix(".map").exists()
+        if fitting is not None:
+            (target,) = tif2map([src], nodata=Decimal(fitting))
+            np.testing.assert_array_equal(read_raster(target).mask(), [[True, False, True]])
+
+    @pytest.mark.unit
+    def test_a_float16_band_reports_no_minus_9999_cells(self, tmp_path, caplog):
+        from osgeo import gdal
+
+        if not hasattr(gdal, "GDT_Float16"):
+            pytest.skip("Float16 bands need GDAL 3.11 or later.")
+        ensure_gdal_drivers()
+        src = write_geotiff(tmp_path / "half.tif", np.array([[-10000, 5]], np.float16), TRANSFORM)
+
+        with caplog.at_level("WARNING"):
+            (target,) = tif2map([src])
+        assert "-9999" not in caplog.text
+        np.testing.assert_array_equal(read_raster(target).array, [[-10000, 5]])
 
 
 class TestTif2MapSeries:
@@ -610,7 +670,7 @@ class TestCommands:
         message = capsys.readouterr().err
         byte = gdal.GetDataTypeName(gdal.GDT_Byte)
         assert f"{land_use}: --nodata -9999 does not fit in its {byte} data type" in message
-        assert f"gdal_edit.py -a_nodata VALUE {land_use}" in message
+        assert f'gdal_edit.py -a_nodata VALUE "{land_use}"' in message
         assert "run the conversion again without --nodata" in message
         assert [path.name for path in output.iterdir()] == ["manifest.csv"]
         assert manifest.read_text(encoding="utf-8") == "source,target\n"

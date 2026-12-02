@@ -138,26 +138,49 @@ def _open_raster(path: PathInput, band: int):
     return file, dataset
 
 
-def read_band_dtype(path: PathInput, band: int = 1) -> np.dtype:
-    """Return the NumPy data type that :func:`read_raster` gives one band, reading one cell.
+@dataclass(frozen=True)
+class BandType:
+    """How one raster band stores its cells."""
+
+    dtype: np.dtype
+    """The NumPy data type that :func:`read_raster` returns for the band."""
+    name: str
+    """The GDAL data type name (``Byte``, ``Float32``, ...), as ``gdalinfo`` shows it."""
+    bits: int | None = None
+    """The bit depth of a packed band (GeoTIFF ``NBITS``), if the band declares one."""
+
+    @classmethod
+    def of(cls, dtype: np.dtype) -> BandType:
+        """The type of an unpacked band whose cells read as ``dtype``."""
+        gdal = _gdal()
+        from osgeo import gdal_array
+
+        code = gdal_array.NumericTypeCodeToGDALTypeCode(dtype)
+        return cls(np.dtype(dtype), gdal.GetDataTypeName(code) if code else str(dtype))
+
+    def __str__(self) -> str:
+        return f"{self.bits}-bit {self.name}" if self.bits is not None else self.name
+
+
+def read_band_type(path: PathInput, band: int = 1) -> BandType:
+    """Read how one band stores its cells, reading a single cell rather than the whole band.
 
     :raises FileNotFoundError: If the file does not exist.
     :raises PreprocessingError: If the raster cannot be opened or has no such band.
     """
+    gdal = _gdal()
     _, dataset = _open_raster(path, band)
     try:
-        return dataset.GetRasterBand(band).ReadAsArray(0, 0, 1, 1).dtype
+        raster_band = dataset.GetRasterBand(band)
+        bits = raster_band.GetMetadataItem("NBITS", "IMAGE_STRUCTURE")
+        return BandType(
+            # A one-cell read gives the NumPy type that ReadAsArray uses for the whole band.
+            dtype=raster_band.ReadAsArray(0, 0, 1, 1).dtype,
+            name=gdal.GetDataTypeName(raster_band.DataType),
+            bits=int(bits) if bits else None,
+        )
     finally:
         dataset = None
-
-
-def gdal_type_name(dtype: np.dtype) -> str:
-    """The GDAL name of a NumPy data type (``Byte``, ``Float32``, ...), as ``gdalinfo`` shows it."""
-    gdal = _gdal()
-    from osgeo import gdal_array
-
-    code = gdal_array.NumericTypeCodeToGDALTypeCode(dtype)
-    return gdal.GetDataTypeName(code) if code else str(dtype)
 
 
 def read_raster(path: PathInput, band: int = 1) -> RasterData:
