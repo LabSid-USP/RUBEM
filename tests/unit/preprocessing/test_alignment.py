@@ -160,6 +160,35 @@ def test_reprojection_detects_interior_gap_at_pole(tmp_path):
         align(src, clone, tmp_path / "out")
 
 
+def test_reprojection_detects_a_gap_at_a_pole_where_four_cells_meet(tmp_path):
+    # The cell centers lie near 89.37 N, inside the source; only the pole is not.
+    src = _raster(
+        tmp_path / "latitude.tif", np.ones((179, 360)), (-180, 1, 0, 89.4, 0, -1), "EPSG:4326"
+    )
+    clone = _raster(
+        tmp_path / "polar.tif",
+        np.ones((2, 2)),
+        (-100000, 100000, 0, 100000, 0, -100000),
+        "EPSG:3413",
+    )
+    with pytest.raises(PreprocessingError, match="cover"):
+        align(src, clone, tmp_path / "out", resampling="average")
+
+
+def test_a_source_that_reaches_the_pole_covers_a_polar_clone(tmp_path):
+    src = _raster(
+        tmp_path / "latitude.tif", np.ones((180, 360)), (-180, 1, 0, 90, 0, -1), "EPSG:4326"
+    )
+    clone = _raster(
+        tmp_path / "polar.tif",
+        np.ones((2, 2)),
+        (-100000, 100000, 0, 100000, 0, -100000),
+        "EPSG:3413",
+    )
+    [out] = align(src, clone, tmp_path / "out", resampling="average")
+    assert read_raster(out).mask().all()
+
+
 @pytest.mark.unit
 def test_interpolated_sentinel_remains_a_valid_value(tmp_path):
     src = _raster(tmp_path / "source.tif", np.array([[-1, 1, 0, 0]], dtype=np.int16), nodata=0)

@@ -208,7 +208,7 @@ def _check_coverage(source, clone: RasterData, projection: str) -> None:
             for row in range(clone.rows)
             for col in range(clone.cols)
         )
-        boundary = chain(boundary, centers)
+        boundary = chain(boundary, centers, _poles_inside(clone))
     # Inverse CRS and affine round trips may place an edge a fraction of a
     # millionth of a source pixel outside an otherwise coincident boundary.
     tolerance = 1e-7
@@ -222,6 +222,35 @@ def _check_coverage(source, clone: RasterData, projection: str) -> None:
             for x, y, _ in pixels
         ):
             raise PreprocessingError(f"{source.GetDescription()} does not cover the clone extent.")
+
+
+def _poles_inside(clone: RasterData) -> list[tuple[float, float]]:
+    """Return the clone coordinates of each geographic pole within the clone extent.
+
+    A pole can lie between the cell centers, for example where four cells meet.
+    """
+    srs = osr.SpatialReference(wkt=clone.projection)
+    try:
+        geographic = srs.CloneGeogCS()
+    except RuntimeError:
+        geographic = None
+    if geographic is None:
+        # A local coordinate system has no poles.
+        return []
+    for crs in (srs, geographic):
+        crs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    west, dx, _, north, _, dy = clone.geotransform
+    east, south = west + clone.cols * dx, north + clone.rows * dy
+    poles = []
+    for latitude in (90.0, -90.0):
+        try:
+            x, y, _ = osr.CoordinateTransformation(geographic, srs).TransformPoint(0.0, latitude)
+        except RuntimeError:
+            # Projections such as Mercator cannot place a pole.
+            continue
+        if west <= x <= east and south <= y <= north:
+            poles.append((x, y))
+    return poles
 
 
 def _warp_source(source, method: str, band_number: int):
