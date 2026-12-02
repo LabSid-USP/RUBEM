@@ -412,6 +412,20 @@ def test_extracting_a_band_first_matches_band_selection(tmp_path, dtype_name):
     np.testing.assert_array_equal(single.array[single.mask()], selected.array[selected.mask()])
 
 
+def test_extracting_an_alpha_band_first_matches_band_selection(tmp_path):
+    from osgeo import gdal
+
+    opacity = [[0, 25], [100, 255]]
+    src = _multiband(tmp_path / "rgba.tif", [[[1, 1], [1, 1]], opacity], alpha=True)
+    extracted = _extract_band(src, 2, tmp_path / "opacity.tif")
+    with gdal.Open(str(extracted)) as dataset:
+        assert dataset.GetRasterBand(1).GetColorInterpretation() == gdal.GCI_AlphaBand
+    [selected] = align(src, src, tmp_path / "selected", resampling="nearest", band=2)
+    [single] = align(extracted, src, tmp_path / "single", resampling="nearest")
+    np.testing.assert_array_equal(read_raster(selected).array, opacity)
+    np.testing.assert_array_equal(read_raster(single).array, opacity)
+
+
 @pytest.mark.parametrize("transparent", [float("nan"), -1.0, 0.0])
 def test_non_positive_and_nan_alpha_are_transparent(tmp_path, transparent):
     from osgeo import gdal

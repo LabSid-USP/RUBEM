@@ -239,11 +239,13 @@ def _warp_source(source, method: str, band_number: int):
     )
     explicit_mask = band.GetMaskFlags() not in (gdal.GMF_ALL_VALID, gdal.GMF_NODATA)
     # gdal.Warp takes every band of a dataset, so a multi-band source is
-    # always copied into a single-band one.
+    # always copied into a single-band one. It also weights a band tagged as
+    # alpha by its own opacity, so such a band is copied as plain data.
     if (
         source.RasterCount == 1
         and not encode
         and not explicit_mask
+        and band.GetColorInterpretation() != gdal.GCI_AlphaBand
         and (
             band.DataType in _DIRECT_TYPES
             or (band.DataType in _DIRECT_WITHOUT_NODATA and band.GetNoDataValue() is None)
