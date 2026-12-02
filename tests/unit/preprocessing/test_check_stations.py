@@ -649,6 +649,42 @@ def test_disconnected_rainfall_networks_cannot_share_a_scale():
         _regional_vector(totals, np.arange(6), list("ABCDEFGH"))
 
 
+def test_a_diverging_reference_fails_only_its_station(tmp_path):
+    stations = tmp_path / "stations.csv"
+    # Gauge 1 starts after 25 years, gauge 2 stops after 35, and the other
+    # four record zeros for 25 years: the reference of gauge 1 cannot settle.
+    annual = np.full((60, 6), 1000.0)
+    annual[:25, 0] = np.nan
+    annual[35:, 1] = np.nan
+    annual[:25, 2:] = 0
+    write_matrix(
+        stations,
+        [
+            [None if math.isnan(value) else value for value in monthly_values(column / 12)]
+            for column in annual.T
+        ],
+    )
+
+    summary, _ = run(stations, tmp_path)
+
+    assert summary["1"]["note"].startswith("No reference without this station:")
+    assert flagged(summary["1"]) is None
+    assert flagged(summary["2"]) is False
+
+
+def test_a_dry_year_leaves_the_unit_mode_of_the_wet_years_unchanged():
+    # A skewed vector whose mode is barely positive without the dry year.
+    wet = np.outer([50.0] * 20 + [1000.0] * 3, np.linspace(0.8, 1.2, 6))
+    with_dry = np.vstack([wet, np.zeros(6)])
+
+    index, coefficient = _regional_vector(wet, np.arange(23), list("ABCDEF"))
+    dry_index, dry_coefficient = _regional_vector(with_dry, np.arange(24), list("ABCDEF"))
+
+    np.testing.assert_array_equal(dry_index[:23], index)
+    assert dry_index[23] == 0
+    np.testing.assert_array_equal(dry_coefficient, coefficient)
+
+
 def test_both_axes_need_enough_observations_for_the_mode():
     with pytest.raises(PreprocessingError, match="four stations"):
         _regional_vector(np.ones((6, 3)), np.arange(6), list("ABC"))

@@ -193,8 +193,10 @@ def _regional_vector(totals, years, station_ids):
     observed = totals[:, cols]
     dry = (np.isfinite(observed).sum(axis=1) >= 3) & ~(observed > 0).any(axis=1)
     indices[dry] = 0
-    # Hiez normalizes the regional indices to unit mode (p. 158).
-    scale = _sample_mode(indices, "the regional vector")
+    # Hiez normalizes the regional indices to unit mode (p. 158). The zero of
+    # a dry year carries no scale; leaving it out keeps a few such years from
+    # driving the mode of a skewed vector to zero or below.
+    scale = _sample_mode(indices[indices > 0], "the regional vector")
     return indices / scale, coefficients * scale
 
 
@@ -294,12 +296,18 @@ def _test_station(totals, years, ids, col, significance, excluded=()):
     blank = np.full(len(years), np.nan)
     try:
         reference, scales = _regional_vector(others, years, ids)
-    except PreprocessingError as error:
+    except (PreprocessingError, FloatingPointError) as error:
+        # A fit that diverges past the float range fails this station only.
+        reason = (
+            error
+            if isinstance(error, PreprocessingError)
+            else "Regional vector diverged; review the station grouping."
+        )
         return _StationTest(
             blank,
             np.isfinite(others).sum(axis=1),
             blank,
-            note=f"No reference without this station: {error}",
+            note=f"No reference without this station: {reason}",
         )
     # Count only the stations the fit kept: a record too short to enter it
     # leaves the reference unchanged.
