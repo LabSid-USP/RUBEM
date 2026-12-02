@@ -223,6 +223,21 @@ def test_a_station_excluded_from_the_reference_is_still_tested(tmp_path):
         check_stations(stations, tmp_path / "x.csv", start_year=1981, exclude_from_reference=["9"])
 
 
+def test_a_single_station_id_excludes_that_station_only(tmp_path):
+    stations = tmp_path / "stations.csv"
+    write_annual(stations, noisy_network(stations=12))
+    (tmp_path / "list").mkdir()
+    (tmp_path / "id").mkdir()
+
+    by_list = run(stations, tmp_path / "list", exclude_from_reference=["12"])
+    by_id = run(stations, tmp_path / "id", exclude_from_reference="12")
+
+    assert by_id == by_list
+    # Station 3 keeps stations 1 and 2 in its reference: 12 minus itself and 12.
+    series = by_id[1]
+    assert {int(series["3", year]["reference_stations"]) for year in range(1981, 2011)} == {10}
+
+
 def test_station_coefficient_does_not_change_the_statistics(tmp_path):
     annual = noisy_network()
     annual[15:, 3] *= 0.85

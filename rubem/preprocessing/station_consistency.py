@@ -452,7 +452,7 @@ def check_stations(
     stations_format: str = "matrix",
     delimiter: str = ";",
     significance: float = 0.01,
-    exclude_from_reference: Sequence[str] = (),
+    exclude_from_reference: str | Sequence[str] = (),
 ) -> Path:
     """Test the homogeneity of monthly rainfall stations from one homogeneous region.
 
@@ -461,8 +461,9 @@ def check_stations(
     that reference give the statistics Q and R of Buishand (1982). The
     summary CSV ``output`` has one row per station. The optional ``series``
     CSV has one row per station and year with the double mass and cumulative
-    deviation columns. Stations in ``exclude_from_reference`` are still tested
-    but take no part in the reference of any station.
+    deviation columns. Stations in ``exclude_from_reference``, one station ID
+    or a sequence of them, are still tested but take no part in the reference
+    of any station.
 
     :returns: The path of the summary CSV.
     :raises PreprocessingError: If the options or the station data are invalid,
@@ -492,6 +493,9 @@ def check_stations(
     duplicates = duplicate_station_coordinates(data)
     if duplicates:
         raise PreprocessingError(duplicates)
+    if isinstance(exclude_from_reference, str):
+        # A bare ID would otherwise be read as one station per character.
+        exclude_from_reference = (exclude_from_reference,)
     unknown = sorted(set(exclude_from_reference) - set(data.ids))
     if unknown:
         raise PreprocessingError(
