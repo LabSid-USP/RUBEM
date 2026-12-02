@@ -479,6 +479,22 @@ def test_station_with_too_few_years_is_reported_untested(tmp_path):
     assert last["cumulative_deviation"] == ""
 
 
+@pytest.mark.parametrize(
+    "ratios, note",
+    [([0] * 8, "no positive rainfall"), ([0] * 7 + [1], "Nonpositive modal rainfall estimate")],
+)
+def test_a_station_without_a_positive_scale_is_reported_untested(ratios, note):
+    annual = np.full((15, 6), 1200.0)
+    annual[:, 0] = np.nan
+    annual[: len(ratios), 0] = 1200.0 * np.array(ratios)
+
+    test = _test_station(annual, np.arange(FIRST_YEAR, FIRST_YEAR + 15), list("ABCDEF"), 0, 0.01)
+
+    assert test.coefficient is None and test.flagged is None
+    assert not np.isfinite(test.expected).any()
+    assert note in test.note
+
+
 def test_a_station_too_short_to_scale_has_no_double_mass_curve():
     annual = noisy_network(stations=6, years=14)
     annual[2:, 0] = np.nan
@@ -562,6 +578,51 @@ def test_constant_reference_has_no_correlation(tmp_path):
     summary, series = run(stations, tmp_path)
     assert {float(series["5", year]["reference_index"]) for year in range(1981, 1993)} == {1}
     assert summary["5"]["correlation"] == ""
+
+
+def _negative(annual):
+    annual[3, 0] = -12.0
+
+
+def _shared_coordinates(annual):
+    return [(-46, -23.1)] * 2
+
+
+@pytest.mark.parametrize(
+    "change, start_year, message",
+    [
+        (_negative, FIRST_YEAR, "nonnegative"),
+        (_shared_coordinates, FIRST_YEAR, "share coordinate"),
+        (None, 9990, "within 1 to 9999"),
+    ],
+)
+def test_invalid_station_data_writes_no_report(tmp_path, change, start_year, message):
+    stations = tmp_path / "stations.csv"
+    annual = noisy_network(stations=6, years=12)
+    coordinates = [(-46, -23 + station / 10) for station in range(1, 7)]
+    moved = change(annual) if change else None
+    if moved:
+        coordinates[: len(moved)] = moved
+    with stations.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, delimiter=";")
+        for (x, y), column in zip(coordinates, annual.T):
+            writer.writerow([x, y, *monthly_values(column / 12)])
+    output = tmp_path / "summary.csv"
+
+    with pytest.raises(PreprocessingError, match=message):
+        check_stations(stations, output, start_year=start_year)
+    assert not output.exists()
+
+
+def test_rainfall_beyond_the_float_range_writes_no_report(tmp_path):
+    stations = tmp_path / "stations.csv"
+    gauges = [monthly_values(scale * level for level in LEVELS) for scale in (1, 2, 3, 4)]
+    write_matrix(stations, [*gauges, [1e308] * 144])
+    output = tmp_path / "summary.csv"
+
+    with pytest.raises(PreprocessingError, match="numerical range"):
+        check_stations(stations, output, start_year=FIRST_YEAR)
+    assert not output.exists()
 
 
 @pytest.mark.parametrize(
