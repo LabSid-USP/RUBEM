@@ -1,5 +1,6 @@
 import importlib
 import os
+import shlex
 import sys
 from decimal import Decimal
 
@@ -753,7 +754,8 @@ class TestCommands:
         message = capsys.readouterr().err
         byte = gdal.GetDataTypeName(gdal.GDT_Byte)
         assert f"{land_use}: --nodata -9999 does not fit in its {byte} data type" in message
-        assert f"gdal_edit.py -a_nodata VALUE {land_use}) and run" in message
+        quoted = f'"{land_use}"' if os.name == "nt" else shlex.quote(str(land_use))
+        assert f"gdal_edit.py -a_nodata VALUE {quoted}) and run" in message
         assert "run the conversion again without --nodata" in message
         assert sorted(path.name for path in output.iterdir()) == sorted(
             ["manifest.csv", stale.name]
