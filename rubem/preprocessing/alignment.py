@@ -97,7 +97,7 @@ def _resampling(dataset, scale: ValueScale | None, method: str | None) -> str:
 
 
 def _band_number(dataset, file: Path, band: int | None) -> int:
-    """Return the 1-based band to align, reporting the ones that are left out."""
+    """Return the 1-based band to align."""
     count = dataset.RasterCount
     if count == 0:
         raise PreprocessingError(f"{file} has no raster band.")
@@ -113,16 +113,21 @@ def _band_number(dataset, file: Path, band: int | None) -> int:
         raise AlignmentArgumentError(
             "band", f"{file} has {count} band(s), so band {band} does not exist."
         )
+    return band
+
+
+def _report_band(dataset, file: Path, band_number: int) -> None:
+    """Name the aligned band of a multi-band source and count the others."""
+    count = dataset.RasterCount
     if count > 1:
-        description = dataset.GetRasterBand(band).GetDescription()
+        description = dataset.GetRasterBand(band_number).GetDescription()
         logger.warning(
             "Using only band %d%s of %s; the other %d band(s) are left out.",
-            band,
+            band_number,
             f" ({description})" if description else "",
             file,
             count - 1,
         )
-    return band
 
 
 def _backing_files(path: Path) -> set[Path]:
@@ -376,6 +381,8 @@ def align(
                 if grid not in covered_grids:
                     _check_coverage(dataset, reference, projection)
                     covered_grids.add(grid)
+                result = _warp(dataset, reference, method, projection, band_number)
+                _report_band(dataset, file, band_number)
                 if method in _INTERPOLATING and method not in warned_methods:
                     logger.warning(
                         "%s resampling mixes neighboring source cells into each aligned cell. "
@@ -385,7 +392,6 @@ def align(
                         method.capitalize(),
                     )
                     warned_methods.add(method)
-                result = _warp(dataset, reference, method, projection, band_number)
             check_same_geometry(reference, result, "align")
             write_geotiff(
                 target, result.array, reference.geotransform, reference.projection, result.nodata

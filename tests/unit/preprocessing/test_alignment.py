@@ -464,3 +464,29 @@ def test_stale_sidecars_of_the_output_are_refused(tmp_path, sidecar):
     with pytest.raises(PreprocessingError, match="sidecar"):
         align(src, src, out)
     assert not (out / "source.tif").exists()
+
+
+def test_warnings_wait_until_the_band_is_aligned(tmp_path, caplog):
+    from osgeo import gdal
+
+    src = _multiband(tmp_path / "packed.tif", [[[1]], [[2]]], dtype=gdal.GDT_Int16)
+    with gdal.Open(str(src), gdal.GA_Update) as dataset:
+        dataset.GetRasterBand(2).SetScale(0.01)
+    with caplog.at_level("WARNING"), pytest.raises(PreprocessingError, match="scale and offset"):
+        align(src, src, tmp_path / "out", band=2)
+    assert not caplog.records
+
+
+def test_directory_of_multiband_sources_lists_band_outputs(tmp_path):
+    src_dir, out = tmp_path / "months", tmp_path / "out"
+    src_dir.mkdir()
+    for name in ("rh2.tif", "rh10.tif"):
+        _multiband(src_dir / name, [[[1, 2]], [[3, 4]]])
+    clone = _raster(tmp_path / "clone.tif", np.ones((1, 2)))
+    written = align(src_dir, clone, out, resampling="nearest", band=2)
+    assert written == [out / "rh2_band2.tif", out / "rh10_band2.tif"]
+    with (out / "manifest.csv").open(newline="") as f:
+        assert list(csv.reader(f))[1:] == [
+            [str(src_dir / "rh2.tif"), str(out / "rh2_band2.tif")],
+            [str(src_dir / "rh10.tif"), str(out / "rh10_band2.tif")],
+        ]

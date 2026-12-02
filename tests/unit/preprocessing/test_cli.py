@@ -134,6 +134,17 @@ class TestPreprocessCommand:
         assert "has 2 bands" in message
         assert "Check --band." in message
 
+        with pytest.raises(SystemExit) as error:
+            main([*arguments, "--band", "3"])
+        assert error.value.code == 1
+        message = capsys.readouterr().err
+        assert "band 3 does not exist" in message
+        assert "Check --band." in message
+        with pytest.raises(SystemExit) as error:
+            main([*arguments, "--band", "0"])
+        assert error.value.code == 2
+        capsys.readouterr()
+
         main([*arguments, "--band", "2"])
         captured = capsys.readouterr()
         assert captured.out.strip() == str(out / "months_band2.tif")
