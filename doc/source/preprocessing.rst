@@ -159,9 +159,9 @@ coordinates, and a finite observation at every step. Use the coordinate
 system of the clone for the station coordinates (longitude and latitude
 for a geographic CRS). The clone must be a north-up raster with square
 cells and eastward-increasing column coordinates. The command interpolates
-at every cell center on that grid. In ``auto`` mode it uses Euclidean distances
-for a projected CRS and great-circle distances for a geographic CRS or a
-clone without a CRS.
+at every cell center on that grid. The variogram fit and the interpolation
+use the same distance metric. In ``auto`` mode it is Euclidean for a
+projected CRS and great-circle for a geographic CRS or a clone without a CRS.
 Use ``--coordinates-type euclidean`` for projected station coordinates when
 the clone has no CRS.
 
@@ -170,9 +170,12 @@ The command writes one scalar PCRaster map per step, such as
 Use ``--steps`` to take the first *N* steps, up to the number available, and
 ``--first-step`` to change the starting number in the output names. The
 supported variogram models are ``spherical`` (the default), ``exponential``,
-and ``gaussian``. The default negative-value policy clamps negative results
-to zero. After applying the policy, the command rejects any valid output
-cell that equals the requested no-data value.
+and ``gaussian``. For a Gaussian model, RUBEM passes seven eighths of the
+range fitted by scikit-gstat to PyKrige so interpolation uses the fitted
+curve. The two libraries use the same range for spherical and exponential
+models. The default negative-value policy clamps negative results to zero.
+After applying the policy, the command rejects any valid output cell that
+equals the requested no-data value.
 
 Class A Pan Coefficient (Kp) Series
 -----------------------------------
