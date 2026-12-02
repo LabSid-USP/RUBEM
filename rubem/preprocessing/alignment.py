@@ -19,7 +19,6 @@ from ._io import (
     ValueScale,
     _gdal,
     check_no_collisions,
-    check_not_manifest,
     check_same_geometry,
     natural_sorted,
     read_raster,
@@ -445,7 +444,6 @@ def align(
         raise PreprocessingError("Alignment requires a georeferenced north-up clone.")
     reference = replace(reference, projection=_projection(reference.projection, clone_crs, "clone"))
     if directory:
-        check_not_manifest(reference_path, destination, "The clone")
         remove_stale_manifest(destination)
     # Series members commonly share an affine grid. Coverage depends only on
     # that geometry and the effective CRS, so check each source grid once.
