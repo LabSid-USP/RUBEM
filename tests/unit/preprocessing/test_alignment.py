@@ -1,4 +1,5 @@
 import csv
+from html import escape
 
 import numpy as np
 import pytest
@@ -593,6 +594,15 @@ def _vrt(path, band_source, mask_source=None):
     return path
 
 
+def _parses_subdataset_names():
+    from osgeo import gdal
+
+    return hasattr(gdal, "GetSubdatasetInfo")
+
+
+@pytest.mark.skipif(
+    not _parses_subdataset_names(), reason="GDAL before 3.8 cannot parse subdataset names"
+)
 def test_output_cannot_replace_a_tiff_that_a_vrt_reads_as_a_subdataset(tmp_path):
     out = tmp_path / "out"
     backing = _raster(out / "source.tif", [[1, 2], [3, 4]])
@@ -614,6 +624,89 @@ def test_output_cannot_replace_the_mask_band_source_of_a_vrt(tmp_path):
     with pytest.raises(PreprocessingError, match="overwrite an input"):
         align(vrt, clone, data)
     assert mask.read_bytes() == before
+
+
+def _variant_vrt(data, variant):
+    """Write data/stack.vrt, whose mask band reads data/stack.tif, in a spelling GDAL accepts."""
+    element, attribute, flag, reference = "SourceFilename", "relativeToVRT", "1", "stack.tif"
+    prolog, title = "", "precipitation"
+    if variant == "latin-1":
+        prolog, title = '<?xml version="1.0" encoding="ISO-8859-1"?>', "precipitação"
+    elif variant == "attribute-case":
+        attribute = "relativetovrt"
+    elif variant == "attribute-01":
+        flag = "01"
+    elif variant == "element-case":
+        element = "sourcefilename"
+    elif variant == "inline":
+        # A long line makes the inline XML an impossible file name.
+        inline = (
+            '<VRTDataset rasterXSize="2" rasterYSize="2">'
+            f'<Metadata><MDI key="note">{"no slash in this text " * 20}</MDI></Metadata>'
+            '<VRTRasterBand dataType="Byte" band="1"><SimpleSource>'
+            f'<SourceFilename relativeToVRT="0">{data / "stack.tif"}</SourceFilename>'
+            "<SourceBand>1</SourceBand></SimpleSource></VRTRasterBand></VRTDataset>"
+        )
+        flag, reference = "0", escape(inline)
+    text = (
+        f'{prolog}<VRTDataset rasterXSize="2" rasterYSize="2">'
+        f'<Metadata><MDI key="title">{title}</MDI></Metadata>'
+        "<GeoTransform>0, 500, 0, 1500, 0, -500</GeoTransform>"
+        '<VRTRasterBand dataType="Float64" band="1"><SimpleSource>'
+        '<SourceFilename relativeToVRT="1">values.tif</SourceFilename>'
+        "<SourceBand>1</SourceBand></SimpleSource></VRTRasterBand>"
+        '<MaskBand><VRTRasterBand dataType="Byte"><SimpleSource>'
+        f'<{element} {attribute}="{flag}">{reference}</{element}>'
+        "<SourceBand>1</SourceBand></SimpleSource></VRTRasterBand></MaskBand></VRTDataset>"
+    )
+    vrt = data / "stack.vrt"
+    vrt.write_bytes(text.encode("latin-1" if variant == "latin-1" else "utf-8"))
+    return vrt
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["latin-1", "attribute-case", "attribute-01", "element-case", "inline", "symbolic-link"],
+)
+def test_vrt_spellings_that_gdal_accepts_keep_their_mask_source_protected(tmp_path, variant):
+    data = tmp_path / "data"
+    _raster(data / "values.tif", [[1, 2], [3, 4]])
+    mask = _raster(data / "stack.tif", np.array([[0, 255], [255, 255]], dtype=np.uint8))
+    before = mask.read_bytes()
+    vrt = _variant_vrt(data, variant)
+    if variant == "symbolic-link":
+        link = tmp_path / "links" / "stack.vrt"
+        link.parent.mkdir()
+        try:
+            link.symlink_to(vrt)
+        except OSError:
+            pytest.skip("Creating symbolic links needs a privilege on this system")
+        vrt = link
+    clone = _raster(tmp_path / "clone.tif", np.zeros((2, 2)))
+    # GDAL reads the mask through this spelling.
+    [aligned] = align(vrt, clone, tmp_path / "clean", resampling="nearest")
+    np.testing.assert_array_equal(read_raster(aligned).mask(), [[False, True], [True, True]])
+    with pytest.raises(PreprocessingError, match="overwrite an input"):
+        align(vrt, clone, data, resampling="nearest")
+    assert mask.read_bytes() == before
+
+
+def test_vrt_metadata_naming_an_output_does_not_protect_it(tmp_path):
+    data = tmp_path / "data"
+    _raster(data / "values.tif", [[1, 2], [3, 4]])
+    vrt = data / "stack.vrt"
+    vrt.write_text(
+        '<VRTDataset rasterXSize="2" rasterYSize="2">'
+        '<Metadata domain="xml:provenance" format="xml"><history>'
+        '<SourceFilename relativeToVRT="1">stack.tif</SourceFilename></history></Metadata>'
+        "<GeoTransform>0, 500, 0, 1500, 0, -500</GeoTransform>"
+        '<VRTRasterBand dataType="Float64" band="1"><SimpleSource>'
+        '<SourceFilename relativeToVRT="1">values.tif</SourceFilename>'
+        "<SourceBand>1</SourceBand></SimpleSource></VRTRasterBand></VRTDataset>",
+        encoding="utf-8",
+    )
+    clone = _raster(tmp_path / "clone.tif", np.zeros((2, 2)))
+    assert align(vrt, clone, data, resampling="nearest") == [data / "stack.tif"]
 
 
 def test_manifest_cannot_replace_the_mask_band_source_of_the_clone(tmp_path):

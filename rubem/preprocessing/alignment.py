@@ -141,23 +141,33 @@ def _report_band(dataset, file: Path, band_number: int) -> None:
 
 
 def _backing_files(path: Path) -> set[Path]:
-    """Return the files GDAL reads for a raster, following VRTs that read other VRTs."""
-    found, pending = {path.resolve()}, [path]
+    """Return the files GDAL reads for a raster, following VRTs that read other VRTs.
+
+    Plain paths, subdataset names, and nested and inline VRTs are traced.
+    Other GDAL connection strings, such as ``vrt://`` or ``/vsisubfile/``, are not.
+    """
+    # GDAL takes the relative sources of a symbolic link to a VRT from its target.
+    start = path.resolve()
+    found, pending = {start}, [start]
     while pending:
         current = pending.pop()
-        if not current.is_file():
-            continue
         try:
+            if not current.is_file():
+                continue
             with _gdal().OpenEx(str(current), gdal.OF_RASTER) as dataset:
                 names = [_file_of(name) for name in dataset.GetFileList() or ()]
                 if dataset.GetDriver().ShortName == "VRT":
                     names.extend(_vrt_sources(current))
-        except RuntimeError:
+        except (OSError, RuntimeError):
             # Sidecars are not rasters, and an unreadable input is reported
             # when it is aligned.
             continue
         for name in names:
-            member = name.resolve()
+            try:
+                member = name.resolve()
+            except (OSError, ValueError):
+                # Not a file name, e.g. an untraced connection string.
+                continue
             if member not in found:
                 found.add(member)
                 pending.append(member)
@@ -173,23 +183,40 @@ def _file_of(name: str) -> Path:
 
 def _vrt_sources(vrt: Path) -> list[Path]:
     """Return every source a VRT names; GetFileList leaves out mask band sources."""
-    # GDAL's parser reads the file as the VRT driver does, without expanding entities.
     try:
-        pending = [gdal.ParseXMLString(vrt.read_text(encoding="utf-8"))]
-    except (OSError, UnicodeError, RuntimeError):
+        # GDAL reads the bytes of the file whatever its encoding; file names
+        # are ASCII in practice.
+        text = vrt.read_bytes().decode("utf-8", errors="replace")
+    except OSError:
         return []
-    relative = [gdal.CXT_Attribute, "relativeToVRT", [gdal.CXT_Text, "1"]]
+    return _xml_sources(text, vrt.parent)
+
+
+def _xml_sources(text: str, directory: Path) -> list[Path]:
+    # GDAL's parser reads the XML as the VRT driver does, without expanding
+    # entities, and the driver matches element names in any case.
+    try:
+        pending = [gdal.ParseXMLString(text)]
+    except RuntimeError:
+        return []
     sources = []
     while pending:
         node = pending.pop()
-        if not node or node[0] != gdal.CXT_Element:
+        # Metadata, such as a processing history, names no source.
+        if not node or node[0] != gdal.CXT_Element or node[1].lower() == "metadata":
             continue
         _, name, *children = node
-        if name in ("SourceFilename", "SourceDataset"):
-            text = "".join(child[1] for child in children if child[0] == gdal.CXT_Text).strip()
-            if text:
-                source = _file_of(text)
-                sources.append(vrt.parent / source if relative in children else source)
+        if name.lower() in ("sourcefilename", "sourcedataset"):
+            value = "".join(child[1] for child in children if child[0] == gdal.CXT_Text).strip()
+            if value.startswith("<"):
+                # An inline VRT, such as the source a warped VRT embeds.
+                sources.extend(_xml_sources(value, directory))
+            elif value:
+                # GDAL reads a relative name from the VRT directory when
+                # relativeToVRT is nonzero and from the working directory
+                # otherwise. Both are protected rather than parsing the flag.
+                source = _file_of(value)
+                sources.extend([directory / source, source])
         pending.extend(children)
     return sources
 
