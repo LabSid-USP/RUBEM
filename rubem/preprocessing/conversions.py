@@ -7,7 +7,7 @@ import os
 import shlex
 from collections.abc import Sequence
 from dataclasses import replace
-from decimal import Decimal
+from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal
 from pathlib import Path
 
 import numpy as np
@@ -59,6 +59,10 @@ def _tiff_files(inputs: Sequence[PathInput]) -> list[Path]:
     return files
 
 
+# Wide enough that no decimal built from a binary float is ever rounded.
+_UNROUNDED = Context(prec=MAX_PREC, Emax=MAX_EMAX, Emin=MIN_EMIN)
+
+
 def _exact(value: float | Decimal) -> Decimal:
     """``value`` as an exact decimal, never through ``str`` or a narrower float."""
     if isinstance(value, Decimal):
@@ -67,10 +71,11 @@ def _exact(value: float | Decimal) -> Decimal:
         return Decimal(int(value))
     if not np.isfinite(value):
         return Decimal(repr(float(value)))  # nan, inf or -inf
-    # Exact for every binary float, including a long double wider than a Python float.
+    # Exact for every binary float, including a long double wider than a Python float. The
+    # integer is never formatted, so Python's limit on int-to-str digits does not apply.
     numerator, denominator = value.as_integer_ratio()
     exponent = denominator.bit_length() - 1  # The denominator is a power of two.
-    return Decimal(f"{numerator * 5**exponent}E-{exponent}")
+    return Decimal(numerator * 5**exponent).scaleb(-exponent, _UNROUNDED)
 
 
 def _stored(marker: Decimal, dtype: np.dtype, bits: int | None = None) -> int | float | None:
@@ -173,9 +178,9 @@ def _convert_map(
     )
     if not apply_all_nodata_policy(data, all_nodata, label):
         return False
-    # A band that cannot store -9999 (Float16 rounds it to -10000) has no such cells.
-    holds = _stored(Decimal(-9999), data.array.dtype) is not None
-    kept = _kept_cells(data, -9999) if holds else 0
+    # Compare as a double, so that a Float16 band does not round -9999 to its -10000 cells
+    # and a complex band still counts its -9999 + 0j cells.
+    kept = _kept_cells(data, np.float64(-9999))
     if kept and value_scale in (ValueScale.BOOLEAN, ValueScale.LDD):
         raise PreprocessingError(
             f"{source.source}: -9999 is invalid for a {value_scale} map. "

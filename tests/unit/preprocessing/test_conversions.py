@@ -10,13 +10,14 @@ import pytest
 from rubem.cli import main
 from rubem.preprocessing._io import (
     AllNoDataPolicy,
+    BandType,
     PreprocessingError,
     ValueScale,
     read_raster,
     write_geotiff,
     write_pcraster_map,
 )
-from rubem.preprocessing.conversions import mapseries2tif, tif2map, tif2mapseries
+from rubem.preprocessing.conversions import _band_nodata, mapseries2tif, tif2map, tif2mapseries
 from tests.helpers.compare import ensure_gdal_drivers
 from tests.helpers.synthetic import series_name, write_synthetic_dataset
 
@@ -133,6 +134,17 @@ class TestTif2Map:
             (np.float64, Decimal("1e309")),
             (np.int16, Decimal("inf")),
             (np.uint64, Decimal(2**64)),
+            # Their exact values have more digits than Python formats from an int.
+            *(
+                pytest.param(
+                    np.float64,
+                    extreme,
+                    marks=pytest.mark.skipif(
+                        np.finfo(np.longdouble).nmant <= 52, reason="long double is a double here"
+                    ),
+                )
+                for extreme in (np.finfo(np.longdouble).max, np.finfo(np.longdouble).tiny)
+            ),
         ],
     )
     def test_override_that_does_not_fit_the_data_type_is_rejected(self, tmp_path, dtype, marker):
@@ -269,6 +281,28 @@ class TestTif2Map:
             (target,) = tif2map([src])
         assert "-9999" not in caplog.text
         np.testing.assert_array_equal(read_raster(target).array, [[-10000, 5]])
+
+    @pytest.mark.unit
+    def test_a_complex_band_reports_minus_9999_cells(self, tmp_path):
+        from osgeo import gdal
+
+        ensure_gdal_drivers()
+        src = tmp_path / "grid.tif"
+        dataset = gdal.GetDriverByName("GTiff").Create(str(src), 2, 1, 1, gdal.GDT_CFloat32)
+        dataset.GetRasterBand(1).WriteArray(np.array([[-9999, 1]], np.complex64))
+        dataset.SetGeoTransform(TRANSFORM)
+        dataset = None
+
+        with pytest.raises(PreprocessingError, match="-9999 is invalid for a boolean map"):
+            tif2map([src], value_scale=ValueScale.BOOLEAN)
+        assert not src.with_suffix(".map").exists()
+
+    @pytest.mark.unit
+    def test_an_unknown_float_bit_depth_rejects_the_override(self):
+        band = BandType(np.dtype(np.float32), "Float32", bits=24)
+
+        with pytest.raises(PreprocessingError, match="does not support its 24-bit Float32"):
+            _band_nodata(Decimal(1), band, "grid.tif")
 
 
 class TestTif2MapSeries:
