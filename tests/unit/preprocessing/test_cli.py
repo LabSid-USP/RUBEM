@@ -108,3 +108,12 @@ class TestPreprocessCommand:
             main([*command, str(source)])
         assert error.value.code == 1
         assert "different files" in capsys.readouterr().err
+
+        blocker = tmp_path / "blocker.txt"
+        blocker.write_text("kept\n")
+        with pytest.raises(SystemExit) as error:
+            main([*command, str(blocker / "report.csv")])
+        assert error.value.code == 1
+        captured = capsys.readouterr().err
+        assert "inside a file" in captured
+        assert "Traceback" not in captured

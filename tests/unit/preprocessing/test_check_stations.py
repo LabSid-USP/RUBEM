@@ -414,6 +414,22 @@ def test_reports_cannot_overwrite_the_input_or_each_other(tmp_path):
     assert not any((tmp_path / "folder").iterdir())
 
 
+def test_a_report_cannot_be_written_inside_a_file(tmp_path):
+    stations = tmp_path / "stations.csv"
+    write_annual(stations, noisy_network())
+    archive = tmp_path / "archive.csv"
+    archive.write_text("kept\n", encoding="utf-8")
+
+    for output, series in [
+        (archive / "summary.csv", None),
+        (tmp_path / "summary.csv", archive / "nested" / "series.csv"),
+    ]:
+        with pytest.raises(PreprocessingError, match="inside a file"):
+            check_stations(stations, output, series=series, start_year=FIRST_YEAR)
+    assert archive.read_text(encoding="utf-8") == "kept\n"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["archive.csv", "stations.csv"]
+
+
 def test_a_parent_step_in_a_report_path_creates_no_folder(tmp_path):
     stations = tmp_path / "stations.csv"
     write_annual(stations, noisy_network())
@@ -664,6 +680,24 @@ def test_rainfall_beyond_the_float_range_writes_no_report(tmp_path):
     with pytest.raises(PreprocessingError, match="numerical range"):
         check_stations(stations, output, start_year=FIRST_YEAR)
     assert not output.exists()
+
+
+def test_cumulative_sums_beyond_the_float_range_replace_no_report(tmp_path):
+    stations = tmp_path / "stations.csv"
+    # Each annual total fits a float, but twenty of them do not.
+    write_matrix(stations, [[9e305] * 240 for _ in range(5)])
+    summary, series = tmp_path / "summary.csv", tmp_path / "series.csv"
+    summary.write_text("old\n", encoding="utf-8")
+    series.write_text("old\n", encoding="utf-8")
+
+    with pytest.raises(PreprocessingError, match="numerical range"):
+        check_stations(stations, summary, series=series, start_year=FIRST_YEAR)
+    assert summary.read_text(encoding="utf-8") == series.read_text(encoding="utf-8") == "old\n"
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "series.csv",
+        "stations.csv",
+        "summary.csv",
+    ]
 
 
 @pytest.mark.parametrize(

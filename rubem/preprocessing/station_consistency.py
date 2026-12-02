@@ -429,6 +429,11 @@ def _report_path(path: PathInput) -> Path:
     return path.parent.resolve() / path.name
 
 
+def _nearest_existing(path: Path) -> Path:
+    """Return the closest ancestor of an absolute ``path`` that exists."""
+    return next(parent for parent in path.parents if parent.exists())
+
+
 def _overlap(first: Path, second: Path) -> bool:
     """Whether two paths name the same file or one would have to contain the other."""
     first_resolved, second_resolved = first.resolve(), second.resolve()
@@ -482,6 +487,11 @@ def check_stations(
     directories = [str(report) for report in reports if report.is_dir()]
     if directories:
         raise PreprocessingError(f"A report cannot replace a directory: {', '.join(directories)}.")
+    files = sorted(
+        {str(folder) for folder in map(_nearest_existing, reports) if not folder.is_dir()}
+    )
+    if files:
+        raise PreprocessingError(f"A report cannot be written inside a file: {', '.join(files)}.")
     if not (1 <= start_year <= 9999 and 1 <= start_month <= 12 and 1 <= year_start_month <= 12):
         raise PreprocessingError("Supply a valid start year and start months.")
     if not 1 <= min_months <= 12:
@@ -507,6 +517,8 @@ def check_stations(
             "Monthly rainfall must be nonnegative. Use blanks for missing values."
         )
     try:
+        # The cumulative columns of the series are sums too, so writing stays
+        # inside the numerical checks and an overflow replaces no report.
         with np.errstate(over="raise", divide="raise", invalid="raise"):
             years, months, totals = _annual_totals(
                 data.values, start_year, start_month, year_start_month, min_months
@@ -515,26 +527,29 @@ def check_stations(
                 _test_station(totals, years, data.ids, col, significance, excluded)
                 for col in range(totals.shape[1])
             ]
+            tested = [test for test in tests if test.critical is not None]
+            if not tested:
+                reasons = "; ".join(
+                    f"{station}: {test.note}" for station, test in zip(data.ids, tests)
+                )
+                raise PreprocessingError(
+                    "No station could be tested. Each test needs a regional vector fitted on at "
+                    f"least four other stations and {MIN_TEST_YEARS} years with a positive "
+                    f"reference ({reasons})"
+                )
+            with contextlib.ExitStack() as stack:
+                # Both reports replace their destinations only after both are written.
+                summary = stack.enter_context(AtomicOutput(reports[0]))
+                if series is not None:
+                    series_temp = stack.enter_context(AtomicOutput(reports[1]))
+                    with series_temp.open("w", newline="", encoding="utf-8") as handle:
+                        _write_series(handle, data.ids, years, months, totals, tests)
+                with summary.open("w", newline="", encoding="utf-8") as handle:
+                    _write_summary(handle, data.ids, years, tests)
     except FloatingPointError as error:
         raise PreprocessingError(
             "Rainfall values exceed the numerical range of the analysis."
         ) from error
-    tested = [test for test in tests if test.critical is not None]
-    if not tested:
-        reasons = "; ".join(f"{station}: {test.note}" for station, test in zip(data.ids, tests))
-        raise PreprocessingError(
-            "No station could be tested. Each test needs a regional vector fitted on at least "
-            f"four other stations and {MIN_TEST_YEARS} years with a positive reference ({reasons})"
-        )
-    with contextlib.ExitStack() as stack:
-        # Both reports replace their destinations only after both are written.
-        summary = stack.enter_context(AtomicOutput(reports[0]))
-        if series is not None:
-            series_temp = stack.enter_context(AtomicOutput(reports[1]))
-            with series_temp.open("w", newline="", encoding="utf-8") as handle:
-                _write_series(handle, data.ids, years, months, totals, tests)
-        with summary.open("w", newline="", encoding="utf-8") as handle:
-            _write_summary(handle, data.ids, years, tests)
     flagged = [
         f"{station} (extreme {test.extreme_year})"
         for station, test in zip(data.ids, tests)
