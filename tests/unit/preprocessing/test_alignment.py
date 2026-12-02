@@ -208,3 +208,51 @@ def test_continuous_warp_masks_int64_sentinel_before_float_conversion(tmp_path):
     result = read_raster(out)
     np.testing.assert_array_equal(result.mask(), [[True, False]])
     assert result.array[0, 0] == value
+
+
+def _mixing_warnings(caplog):
+    return [r.getMessage() for r in caplog.records if "resampling mixes" in r.getMessage()]
+
+
+def test_interpolation_mixes_an_undeclared_missing_value_into_land_cells(tmp_path):
+    # GDAL does not interpolate along a one-row source, hence two rows.
+    humidity = np.array([[80, 80, 0, 0]] * 2, dtype=np.int16)
+    grid = (0, 1, 0, 2, 0, -1)
+    bare = _raster(tmp_path / "bare.tif", humidity, grid)
+    declared = _raster(tmp_path / "declared.tif", humidity, grid, nodata=0)
+    # The second clone cell centre (x = 1.75) is in a land cell, a quarter cell from
+    # its centre towards the sea: bilinear gives 0.75 * 80 + 0.25 * 0 = 60.
+    clone = _raster(tmp_path / "clone.tif", np.ones((1, 3)), (0.25, 1, 0, 2, 0, -1))
+
+    [mixed] = align(bare, clone, tmp_path / "mixed")
+    np.testing.assert_allclose(read_raster(mixed).array, [[80, 60, 0]])
+    [copied] = align(bare, clone, tmp_path / "copied", resampling="nearest")
+    np.testing.assert_array_equal(read_raster(copied).array, [[80, 80, 0]])
+    [masked] = align(declared, clone, tmp_path / "masked")
+    result = read_raster(masked)
+    np.testing.assert_array_equal(result.mask(), [[True, True, False]])
+    np.testing.assert_allclose(result.array[result.mask()], [80, 80])
+
+
+@pytest.mark.parametrize(
+    "method, expected", [(None, "Bilinear"), ("cubic", "Cubic"), ("average", "Average")]
+)
+def test_interpolation_warns_once_for_a_directory(tmp_path, caplog, method, expected):
+    for name in ("a.tif", "b.tif"):
+        _raster(tmp_path / "series" / name, np.ones((4, 4)))
+    clone = _raster(tmp_path / "clone.tif", np.ones((4, 4)))
+    with caplog.at_level("WARNING"):
+        align(tmp_path / "series", clone, tmp_path / "out", resampling=method)
+    [message] = _mixing_warnings(caplog)
+    assert message.startswith(f"{expected} resampling")
+    assert "no-data" in message
+    assert "nearest" in message
+    assert "--" not in message
+
+
+@pytest.mark.parametrize("method", ["nearest", "mode"])
+def test_selecting_methods_do_not_warn_about_mixing(tmp_path, caplog, method):
+    src = _raster(tmp_path / "source.tif", np.ones((2, 2)))
+    with caplog.at_level("WARNING"):
+        align(src, src, tmp_path / "out", resampling=method)
+    assert not _mixing_warnings(caplog)

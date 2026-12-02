@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from itertools import batched, chain
 from pathlib import Path
@@ -25,6 +26,11 @@ from ._io import (
     write_geotiff,
     write_manifest,
 )
+
+logger = logging.getLogger(__name__)
+
+# Methods that compute an aligned cell from several source cells' values.
+_INTERPOLATING = ("bilinear", "cubic", "average")
 
 
 class AlignmentArgumentError(PreprocessingError):
@@ -276,6 +282,7 @@ def align(
     # Series members commonly share an affine grid. Coverage depends only on
     # that geometry and the effective CRS, so check each source grid once.
     covered_grids = set()
+    warned_methods = set()
     for file, target in targets:
         if not file.is_file():
             raise FileNotFoundError(f"Raster not found: {file}")
@@ -305,6 +312,15 @@ def align(
                 if grid not in covered_grids:
                     _check_coverage(dataset, reference, projection)
                     covered_grids.add(grid)
+                if method in _INTERPOLATING and method not in warned_methods:
+                    logger.warning(
+                        "%s resampling mixes neighboring source cells into each aligned cell. "
+                        "Declare values that mark missing data (for example 0 over the sea) as "
+                        "no-data, or mask them, before aligning; otherwise set resampling to "
+                        "nearest.",
+                        method.capitalize(),
+                    )
+                    warned_methods.add(method)
                 result = _warp(dataset, reference, method, projection)
             check_same_geometry(reference, result, "align")
             write_geotiff(

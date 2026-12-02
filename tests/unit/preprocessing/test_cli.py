@@ -106,3 +106,13 @@ class TestPreprocessCommand:
             )
         assert error.value.code == 1
         assert f"--{missing}-crs" in capsys.readouterr().err
+
+    @pytest.mark.unit
+    def test_align_warns_about_interpolation_on_stderr(self, tmp_path, capsys, restore_logging):
+        config = write_synthetic_dataset(str(tmp_path))
+        dem = config["RASTERS"]["dem"]
+        out = tmp_path / "aligned"
+        main(["preprocess", "align", dem, "--clone", dem, "-o", str(out)])
+        captured = capsys.readouterr()
+        assert "Bilinear resampling mixes neighboring source cells" in captured.err
+        assert "mixes" not in captured.out

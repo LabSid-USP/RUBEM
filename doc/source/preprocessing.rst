@@ -328,6 +328,23 @@ Set ``--value-scale`` for untagged class rasters. A PCRaster value-scale tag sup
 - Boolean, nominal, ordinal, and directional values default to ``nearest`` and also accept ``mode``. Both methods select existing values.
 - Derive an LDD from the aligned DEM. The command refuses to resample drainage directions.
 
+Interpolation mixes neighboring cells
+"""""""""""""""""""""""""""""""""""""
+
+``bilinear``, the default for scalar data, ``cubic``, and ``average`` compute an aligned cell from several source cells. Check that this is what you want for your dataset. A source that stores missing values as an ordinary number, such as 0 over the sea, has those values mixed into valid cells, for example along a coast. The altered values no longer equal the marker, so they cannot be masked afterwards. The command logs a warning whenever it uses one of these methods.
+
+Before aligning, declare the marker as the no-data value or mask those cells; GDAL then leaves them out of the interpolation. For a source that uses 0 only to mark missing data:
+
+.. code-block:: console
+
+    gdal_translate -a_nodata 0 humidity.tif humidity_nodata.tif
+    rubem preprocess align humidity_nodata.tif --clone clone.tif -o aligned
+
+Otherwise, use ``--resampling nearest``, which copies the value of one source cell instead of mixing several.
+
+Inputs and outputs
+""""""""""""""""""
+
 Inputs must be single-band rasters with an affine transform. Unpack bands with a scale or offset before alignment. Each source must cover the clone grid. The command rejects incomplete coverage and excludes source no-data and masked samples from resampling.
 
 A directory contributes its ``.tif``, ``.tiff``, and ``.map`` files in natural order. Each output is a GeoTIFF named after its source stem. Use a separate output directory. Each file is replaced atomically after geometry verification, and a directory run writes ``manifest.csv`` once every input succeeds.
