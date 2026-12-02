@@ -142,17 +142,49 @@ def _backing_files(path: Path) -> set[Path]:
             continue
         try:
             with _gdal().OpenEx(str(current), gdal.OF_RASTER) as dataset:
-                names = dataset.GetFileList() or ()
+                names = [_file_of(name) for name in dataset.GetFileList() or ()]
+                if dataset.GetDriver().ShortName == "VRT":
+                    names.extend(_vrt_sources(current))
         except RuntimeError:
             # Sidecars are not rasters, and an unreadable input is reported
             # when it is aligned.
             continue
         for name in names:
-            member = Path(name).resolve()
+            member = name.resolve()
             if member not in found:
                 found.add(member)
                 pending.append(member)
     return found
+
+
+def _file_of(name: str) -> Path:
+    """Return the file of a GDAL dataset name such as ``GTIFF_DIR:1:stack.tif``."""
+    # GDAL 3.8 and later parse the subdataset syntax of each driver.
+    subdataset = getattr(gdal, "GetSubdatasetInfo", lambda _: None)(name)
+    return Path(subdataset.GetPathComponent() if subdataset else name)
+
+
+def _vrt_sources(vrt: Path) -> list[Path]:
+    """Return every source a VRT names; GetFileList leaves out mask band sources."""
+    # GDAL's parser reads the file as the VRT driver does, without expanding entities.
+    try:
+        pending = [gdal.ParseXMLString(vrt.read_text(encoding="utf-8"))]
+    except (OSError, UnicodeError, RuntimeError):
+        return []
+    relative = [gdal.CXT_Attribute, "relativeToVRT", [gdal.CXT_Text, "1"]]
+    sources = []
+    while pending:
+        node = pending.pop()
+        if not node or node[0] != gdal.CXT_Element:
+            continue
+        _, name, *children = node
+        if name in ("SourceFilename", "SourceDataset"):
+            text = "".join(child[1] for child in children if child[0] == gdal.CXT_Text).strip()
+            if text:
+                source = _file_of(text)
+                sources.append(vrt.parent / source if relative in children else source)
+        pending.extend(children)
+    return sources
 
 
 def _check_coverage(source, clone: RasterData, projection: str) -> None:

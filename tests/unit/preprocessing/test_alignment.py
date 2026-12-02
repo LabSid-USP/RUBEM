@@ -506,6 +506,62 @@ def test_manifest_cannot_replace_a_file_that_the_clone_reads(tmp_path):
     assert backing.read_bytes() == before
 
 
+def _vrt(path, band_source, mask_source=None):
+    """Write a 2 x 2 VRT that reads its band, and optionally its mask, relative to itself."""
+    mask = (
+        '<MaskBand><VRTRasterBand dataType="Byte"><SimpleSource>'
+        f'<SourceFilename relativeToVRT="1">{mask_source}</SourceFilename>'
+        "<SourceBand>1</SourceBand></SimpleSource></VRTRasterBand></MaskBand>"
+        if mask_source
+        else ""
+    )
+    path.write_text(
+        '<VRTDataset rasterXSize="2" rasterYSize="2">'
+        "<GeoTransform>0, 500, 0, 1500, 0, -500</GeoTransform>"
+        '<VRTRasterBand dataType="Float64" band="1"><SimpleSource>'
+        f'<SourceFilename relativeToVRT="1">{band_source}</SourceFilename>'
+        f"<SourceBand>1</SourceBand></SimpleSource></VRTRasterBand>{mask}</VRTDataset>",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_output_cannot_replace_a_tiff_that_a_vrt_reads_as_a_subdataset(tmp_path):
+    out = tmp_path / "out"
+    backing = _raster(out / "source.tif", [[1, 2], [3, 4]])
+    before = backing.read_bytes()
+    vrt = _vrt(tmp_path / "source.vrt", "GTIFF_DIR:1:out/source.tif")
+    clone = _raster(tmp_path / "clone.tif", [[0]], (0, 1000, 0, 1500, 0, -1000))
+    with pytest.raises(PreprocessingError, match="overwrite an input"):
+        align(vrt, clone, out)
+    assert backing.read_bytes() == before
+
+
+def test_output_cannot_replace_the_mask_band_source_of_a_vrt(tmp_path):
+    data = tmp_path / "data"
+    _raster(data / "values.tif", [[1, 2], [3, 4]])
+    mask = _raster(data / "stack.tif", np.array([[0, 255], [255, 255]], dtype=np.uint8))
+    before = mask.read_bytes()
+    vrt = _vrt(tmp_path / "stack.vrt", "data/values.tif", "data/stack.tif")
+    clone = _raster(tmp_path / "clone.tif", [[0]], (0, 1000, 0, 1500, 0, -1000))
+    with pytest.raises(PreprocessingError, match="overwrite an input"):
+        align(vrt, clone, data)
+    assert mask.read_bytes() == before
+
+
+def test_manifest_cannot_replace_the_mask_band_source_of_the_clone(tmp_path):
+    out = tmp_path / "out"
+    _raster(tmp_path / "grid.tif", [[1, 2], [3, 4]])
+    backing = _raster(out / "manifest.csv", np.full((2, 2), 255, dtype=np.uint8))
+    before = backing.read_bytes()
+    clone = _vrt(tmp_path / "clone.vrt", "grid.tif", "out/manifest.csv")
+    src_dir = tmp_path / "series"
+    _raster(src_dir / "a.tif", np.ones((2, 2)))
+    with pytest.raises(PreprocessingError, match="overwrite an input or the clone"):
+        align(src_dir, clone, out)
+    assert backing.read_bytes() == before
+
+
 @pytest.mark.parametrize("sidecar", [".msk", ".MSK", ".ovr", ".OVR", ".aux.xml"])
 def test_stale_sidecars_of_the_output_are_refused(tmp_path, sidecar):
     src = _raster(tmp_path / "source.tif", np.ones((2, 2)))
