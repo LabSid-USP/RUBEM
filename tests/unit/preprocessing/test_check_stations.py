@@ -202,7 +202,9 @@ def test_two_opposite_shifts_flag_the_station_through_r_alone():
 
 
 def test_a_noise_free_step_gives_the_exact_shift_and_year():
-    ratios = np.array([1] * 5 + [1.1] + [0.85] * 6)
+    # Neither segment is constant, so dropping or adding a year at either end
+    # of a segment changes its mean.
+    ratios = np.array([1] * 5 + [1.1] + [0.8, 0.85, 0.85, 0.85, 0.85, 0.9])
     annual = proportional_network(ratios)
     years = np.arange(FIRST_YEAR, FIRST_YEAR + 12)
 
@@ -212,7 +214,7 @@ def test_a_noise_free_step_gives_the_exact_shift_and_year():
     assert test.q == pytest.approx(centered[:6].sum() / (centered.std() * math.sqrt(12)))
     assert test.extreme_year == FIRST_YEAR + 5
     # The mean up to the extreme year includes it; the mean after it does not.
-    assert test.shift == pytest.approx(0.85 / ratios[:6].mean() - 1, abs=1e-12)
+    assert test.shift == pytest.approx(ratios[6:].mean() / ratios[:6].mean() - 1, abs=1e-12)
     assert test.flagged is True
 
 
@@ -577,10 +579,14 @@ def test_station_with_too_few_years_is_reported_untested(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "ratios, note",
-    [([0] * 8, "no positive rainfall"), ([0] * 7 + [1], "Nonpositive modal rainfall estimate")],
+    "ratios, notes",
+    [
+        ([0] * 8, ["no positive rainfall"]),
+        ([0] * 15, ["no positive rainfall"]),
+        ([0] * 7 + [1], ["Nonpositive modal rainfall estimate", "the test needs 10"]),
+    ],
 )
-def test_a_station_without_a_positive_scale_is_reported_untested(ratios, note):
+def test_a_station_without_a_positive_scale_is_reported_untested(ratios, notes):
     annual = np.full((15, 6), 1200.0)
     annual[:, 0] = np.nan
     annual[: len(ratios), 0] = 1200.0 * np.array(ratios)
@@ -589,12 +595,13 @@ def test_a_station_without_a_positive_scale_is_reported_untested(ratios, note):
 
     assert test.coefficient is None and test.flagged is None
     assert not np.isfinite(test.expected).any()
-    assert note in test.note
+    assert all(note in test.note for note in notes)
 
 
 def test_a_station_without_a_modal_scale_is_still_tested(tmp_path):
     stations = tmp_path / "stations.csv"
-    annual = np.full((20, 6), 1200.0)
+    # A varying reference: the test series is the ratio to it, not the depth.
+    annual = np.outer(np.resize(LEVELS, 20) * 12.0, np.linspace(1.0, 1.5, 6))
     annual[3:, 0] = 0  # The gauge records zeros after three years.
     write_annual(stations, annual)
 
@@ -607,15 +614,29 @@ def test_a_station_without_a_modal_scale_is_still_tested(tmp_path):
     assert "Nonpositive modal rainfall estimate for station 1" in failed["note"]
     assert failed["coefficient"] == ""
     assert float(failed["q"]) == pytest.approx(q)
+    # S** rises for three years and falls back to zero, so R equals Q.
+    assert float(failed["r"]) == pytest.approx(q)
     assert int(failed["extreme_year"]) == FIRST_YEAR + 2
     assert float(failed["shift"]) == pytest.approx(-1)
     assert q > critical_values(20)[0]
     assert flagged(failed) is True
     year = series["1", FIRST_YEAR + 2]
-    assert year["expected"] == year["ratio"] == year["cumulative_expected"] == ""
+    assert year["expected"] == year["ratio"] == ""
+    assert year["cumulative_observed"] == year["cumulative_expected"] == ""
     assert float(year["cumulative_deviation"]) == pytest.approx(q)
     # Kept out of the other references, the failed gauge leaves them testable.
     assert all(flagged(summary[str(station)]) is False for station in range(2, 7))
+
+
+def test_a_station_without_a_modal_scale_keeps_every_note():
+    annual = np.full((20, 6), 1200.0)
+    annual[:17, 0] = 0  # The gauge records rain only in its last three years.
+
+    test = _test_station(annual, np.arange(FIRST_YEAR, FIRST_YEAR + 20), list("ABCDEF"), 0, 0.01)
+
+    assert test.flagged is True and test.shift is None
+    assert "Nonpositive modal rainfall estimate" in test.note
+    assert "shift is undefined" in test.note
 
 
 @pytest.mark.parametrize("depth", [1e-170, 1e170])
