@@ -302,8 +302,9 @@ def _test_station(totals, years, ids, col, significance, excluded=()):
     # Count only the stations the fit kept: a record too short to enter it
     # leaves the reference unchanged.
     members = np.isfinite(others[:, np.isfinite(scales)]).sum(axis=1)
-    result = _StationTest(reference, members, blank, correlation=_correlation(observed, reference))
+    result = _StationTest(reference, members, blank)
     result.tested = np.isfinite(observed) & np.isfinite(reference) & (reference > 0)
+    result.correlation = _correlation(observed[result.tested], reference[result.tested])
     count = int(result.tested.sum())
     shortfall = (
         f"{count} years pair the station with a positive reference; the test needs {MIN_TEST_YEARS}"
@@ -342,7 +343,9 @@ def _test_station(totals, years, ids, col, significance, excluded=()):
     if before > 0:
         result.shift = float(ratios[extreme + 1 :].mean() / before - 1)
     else:
-        result.note = "The station recorded no rainfall up to the extreme year; the relative shift is undefined."
+        result.note = (
+            "The mean ratio up to the extreme year is zero, so the relative shift is undefined."
+        )
     return result
 
 
@@ -408,6 +411,19 @@ def _write_summary(handle, ids, years, tests):
         )
 
 
+def _report_path(path: PathInput) -> Path:
+    """Return a report destination with its folder resolved, as it will be written.
+
+    Writing creates the missing folders of the path as spelled, so a ``..``
+    after a missing folder (``summary.csv/../series.csv``) would otherwise
+    create that folder; the checks and the writer use this one spelling.
+    """
+    path = as_path(path)
+    if path.name in ("", ".", ".."):
+        raise PreprocessingError(f"A report needs a file name: {path}.")
+    return path.parent.resolve() / path.name
+
+
 def _overlap(first: Path, second: Path) -> bool:
     """Whether two paths name the same file or one would have to contain the other."""
     first_resolved, second_resolved = first.resolve(), second.resolve()
@@ -447,8 +463,10 @@ def check_stations(
     :raises PreprocessingError: If the options or the station data are invalid,
         or if no station can be tested.
     """
-    source, target = as_path(stations), as_path(output)
-    reports = [target] if series is None else [target, as_path(series)]
+    source = as_path(stations)
+    reports = (
+        [_report_path(output)] if series is None else [_report_path(output), _report_path(series)]
+    )
     paths = [source, *reports]
     if any(_overlap(a, b) for i, a in enumerate(paths) for b in paths[i + 1 :]):
         raise PreprocessingError(
@@ -501,9 +519,9 @@ def check_stations(
         )
     with contextlib.ExitStack() as stack:
         # Both reports replace their destinations only after both are written.
-        summary = stack.enter_context(AtomicOutput(target))
+        summary = stack.enter_context(AtomicOutput(reports[0]))
         if series is not None:
-            series_temp = stack.enter_context(AtomicOutput(series))
+            series_temp = stack.enter_context(AtomicOutput(reports[1]))
             with series_temp.open("w", newline="", encoding="utf-8") as handle:
                 _write_series(handle, data.ids, years, months, totals, tests)
         with summary.open("w", newline="", encoding="utf-8") as handle:
@@ -521,4 +539,4 @@ def check_stations(
         len(flagged),
         f": {', '.join(flagged)}" if flagged else "",
     )
-    return target
+    return reports[0]

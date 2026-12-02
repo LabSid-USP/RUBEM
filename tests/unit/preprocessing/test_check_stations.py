@@ -392,9 +392,53 @@ def test_reports_cannot_overwrite_the_input_or_each_other(tmp_path):
     ]:
         with pytest.raises(PreprocessingError, match="cannot replace a directory"):
             check_stations(stations, output, series=series, start_year=FIRST_YEAR)
+    with pytest.raises(PreprocessingError, match="needs a file name"):
+        check_stations(stations, tmp_path / "missing" / "..", start_year=FIRST_YEAR)
     assert stations.read_bytes() == original
     assert sorted(path.name for path in tmp_path.iterdir()) == ["folder", "stations.csv"]
     assert not any((tmp_path / "folder").iterdir())
+
+
+def test_a_parent_step_in_a_report_path_creates_no_folder(tmp_path):
+    stations = tmp_path / "stations.csv"
+    write_annual(stations, noisy_network())
+    series = tmp_path / "series.csv"
+    series.write_text("old\n", encoding="utf-8")
+
+    written = check_stations(
+        stations,
+        tmp_path / "summary.csv",
+        series=tmp_path / "summary.csv" / ".." / "series.csv",
+        start_year=FIRST_YEAR,
+    )
+
+    assert written == tmp_path / "summary.csv"
+    assert written.is_file() and len(read_csv(written)) == 8
+    assert tuple(read_csv(series)[0]) == SERIES_COLUMNS
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "series.csv",
+        "stations.csv",
+        "summary.csv",
+    ]
+
+
+def test_correlation_uses_the_years_with_a_positive_reference(tmp_path):
+    stations = tmp_path / "stations.csv"
+    annual = noisy_network(stations=6, years=20)
+    annual[5, :5] = 0  # Dry at every other gauge, wet at gauge 6.
+    annual[5, 5] *= 3
+    write_annual(stations, annual)
+
+    summary, series = run(stations, tmp_path)
+
+    rows = [series["6", year] for year in range(FIRST_YEAR, FIRST_YEAR + 20)]
+    totals = np.array([float(row["annual_total"]) for row in rows])
+    index = np.array([float(row["reference_index"]) for row in rows])
+    positive = index > 0
+    assert positive.sum() == int(summary["6"]["years"]) == 19
+    expected = np.corrcoef(totals[positive], index[positive])[0, 1]
+    assert float(summary["6"]["correlation"]) == pytest.approx(expected)
+    assert expected != pytest.approx(np.corrcoef(totals, index)[0, 1], abs=0.05)
 
 
 def test_series_is_optional(tmp_path):
