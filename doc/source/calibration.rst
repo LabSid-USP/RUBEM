@@ -788,7 +788,11 @@ the worker records in ``artifacts.evaluations_dir`` and omits
 
 On a search exception, if any evaluation produced a usable objective, the
 runner writes :file:`result.json`, :file:`stations.csv` and
-:file:`<config>-calibrated.json` from the best record. The recovery log names
+:file:`<config>-calibrated.json` from the best record. With polishing enabled,
+once the attempt has completed a generation, records written after the last
+completed generation cannot supply that candidate: they may be local-search
+probes that SciPy has not accepted. With a generation budget of zero, the
+initial population sets that limit instead. The recovery log names
 the saved table and summary. Recovery uses the recorded parameters and station
 metrics, so it skips the model re-run and omits ``best_series`` from the summary.
 
