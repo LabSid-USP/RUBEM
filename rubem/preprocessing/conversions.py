@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import logging
+import os
+import shlex
+import subprocess
 from collections.abc import Sequence
 from dataclasses import replace
-from decimal import Context, Decimal
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -57,40 +60,49 @@ def _tiff_files(inputs: Sequence[PathInput]) -> list[Path]:
     return files
 
 
-def _as_decimal(value: float | Decimal) -> Decimal:
-    """The value as typed: a float becomes its shortest decimal form, not its binary expansion."""
-    return value if isinstance(value, Decimal) else Decimal(str(value))
+def _exact(value: float | Decimal) -> Decimal:
+    """``value`` as an exact decimal; a binary float keeps its binary value, never its ``str``."""
+    if isinstance(value, Decimal):
+        return value
+    if isinstance(value, (int, np.integer)):
+        return Decimal(int(value))
+    return Decimal.from_float(float(value))
 
 
-def _fits(marker: Decimal, dtype: np.dtype, bits: int | None = None) -> bool:
-    """Whether a band stores ``marker`` as typed, so that its cells can equal it.
+def _stored(marker: Decimal, dtype: np.dtype, bits: int | None = None) -> int | float | None:
+    """The value a band stores for a finite ``marker``, or ``None`` if it cannot store it exactly.
 
-    ``bits`` is the bit depth of a packed band (GeoTIFF ``NBITS``). Complex bands never fit.
+    A floating band reads ``marker`` as a double, the form GDAL keeps no-data values in, so
+    ``0.1`` fits Float64 but not Float32 and ``-9999`` fits Float32 but not Float16. ``bits``
+    is the bit depth of a packed band (GeoTIFF ``NBITS``). Complex bands store nothing.
     """
+    if not marker.is_finite() or dtype.kind not in "iuf":
+        return None
     if dtype.kind in "iu":
-        if not marker.is_finite() or marker != marker.to_integral_value():
-            return False
+        if marker != marker.to_integral_value():
+            return None
         limits = np.iinfo(dtype)
         low, high = int(limits.min), int(limits.max)
         if bits is not None and bits < dtype.itemsize * 8:
             low, high = (
                 (0, 2**bits - 1) if dtype.kind == "u" else (-(2 ** (bits - 1)), 2 ** (bits - 1) - 1)
             )
-        return low <= marker <= high
-    if dtype.kind != "f":
-        return False
-    if not marker.is_finite():
-        return True  # Non-finite cells of a floating band are always missing.
-    storage = np.dtype(np.float16) if bits == 16 else dtype
+        return int(marker) if low <= marker <= high else None
+    value = float(marker)
+    if not np.isfinite(value) or marker not in (Decimal(repr(value)), Decimal.from_float(value)):
+        return None  # No double holds the marker, so GDAL could not keep it either.
+    storage = np.float16 if bits == 16 else dtype.type
     with np.errstate(over="ignore"):
-        stored = storage.type(float(marker))
-    if not np.isfinite(stored):
-        return False
-    # The band must give the value back to the precision it was typed with: Float16
-    # stores -9999 as -10000, and a value that underflows becomes 0, so either would
-    # mark other cells than the ones meant.
-    typed = Context(prec=len(marker.as_tuple().digits))
-    return typed.create_decimal(Decimal(float(stored))) == marker
+        return value if float(storage(value)) == value else None
+
+
+def _float_bits_supported(band: BandType) -> bool:
+    return band.bits is None or band.bits in (16, band.dtype.itemsize * 8)
+
+
+def _quoted(path: str) -> str:
+    """``path`` quoted for the user's shell, so that a suggested command can be pasted as is."""
+    return subprocess.list2cmdline([path]) if os.name == "nt" else shlex.quote(path)
 
 
 def _band_nodata(value: float | Decimal, band: BandType, source: str) -> int | float | None:
@@ -99,22 +111,24 @@ def _band_nodata(value: float | Decimal, band: BandType, source: str) -> int | f
     Integer markers stay exact, including Int64 and UInt64 values above 2**53. A
     non-finite marker on a floating band leaves only its non-finite cells missing.
 
-    :raises PreprocessingError: If the band cannot store ``value``, so that the
-        override never replaces the declared no-data value with none.
+    :raises PreprocessingError: If the band cannot store ``value`` exactly, so that
+        the override never replaces the declared no-data value with none or rounds it.
     """
-    marker = _as_decimal(value)
-    if band.dtype.kind not in "iuf":
+    kind = band.dtype.kind
+    if kind not in "iuf" or (kind == "f" and not _float_bits_supported(band)):
         raise PreprocessingError(f"{source}: --nodata does not support its {band} data type.")
-    if not _fits(marker, band.dtype, band.bits):
+    marker = _exact(value)
+    if kind == "f" and not marker.is_finite():
+        return None
+    stored = _stored(marker, band.dtype, band.bits)
+    if stored is None:
         raise PreprocessingError(
             f"{source}: --nodata {value} does not fit in its {band} data type, so it cannot "
             "mark the missing cells of this layer. Declare the no-data value in the header of "
-            f'each input instead (for example, gdal_edit.py -a_nodata VALUE "{source}") and run '
-            "the conversion again without --nodata."
+            f"each input instead (for example, gdal_edit.py -a_nodata VALUE {_quoted(source)}) "
+            "and run the conversion again without --nodata."
         )
-    if not marker.is_finite():
-        return None
-    return int(marker) if band.dtype.kind in "iu" else float(marker)
+    return stored
 
 
 def _check_nodata_fits(files: Sequence[Path], nodata: float | Decimal | None) -> None:
@@ -152,7 +166,8 @@ def _convert_map(
     if not apply_all_nodata_policy(data, all_nodata, label):
         return False
     # A band that cannot store -9999 (Float16 rounds it to -10000) has no such cells.
-    kept = _kept_cells(data, -9999) if _fits(Decimal(-9999), data.array.dtype) else 0
+    holds = _stored(Decimal(-9999), data.array.dtype) is not None
+    kept = _kept_cells(data, -9999) if holds else 0
     if kept and value_scale in (ValueScale.BOOLEAN, ValueScale.LDD):
         raise PreprocessingError(
             f"{source.source}: -9999 is invalid for a {value_scale} map. "

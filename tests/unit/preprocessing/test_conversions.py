@@ -23,6 +23,14 @@ TRANSFORM = (0.0, 500.0, 0.0, 1500.0, 0.0, -500.0)
 LOCAL_CRS = 'LOCAL_CS["Engineering grid",UNIT["metre",1]]'
 
 
+def require_band_type(dtype):
+    """Skip on a GDAL that cannot write a band of ``dtype``."""
+    from osgeo import gdal
+
+    if dtype is np.float16 and not hasattr(gdal, "GDT_Float16"):
+        pytest.skip("Float16 bands need GDAL 3.11 or later.")
+
+
 def declared(dtype):
     """A no-data value to declare, except on 64-bit integer bands, which need an int from GDAL."""
     return None if np.dtype(dtype).kind in "iu" and np.dtype(dtype).itemsize == 8 else 1
@@ -112,18 +120,22 @@ class TestTif2Map:
             (np.float32, Decimal("-1e39")),
             (np.float32, Decimal("1e-50")),
             (np.float16, Decimal("-9999")),
+            (np.float16, Decimal("-9990")),
+            (np.float16, Decimal("-9.99e3")),
             (np.float32, Decimal("16777217")),
+            (np.float32, Decimal("0.1")),
+            (np.float32, Decimal("0.100000000")),
+            (np.float32, 0.1),
+            (np.float32, Decimal("-3.4028235e+38")),
             (np.float64, Decimal("9007199254740993")),
+            (np.float64, 2**53 + 1),
             (np.float64, Decimal("1e309")),
             (np.int16, Decimal("inf")),
             (np.uint64, Decimal(2**64)),
         ],
     )
     def test_override_that_does_not_fit_the_data_type_is_rejected(self, tmp_path, dtype, marker):
-        from osgeo import gdal
-
-        if dtype is np.float16 and not hasattr(gdal, "GDT_Float16"):
-            pytest.skip("Float16 bands need GDAL 3.11 or later.")
+        require_band_type(dtype)
         ensure_gdal_drivers()
         array = np.array([[1, 0]], dtype)
         src = write_geotiff(tmp_path / "grid.tif", array, TRANSFORM, nodata=declared(dtype))
@@ -138,14 +150,18 @@ class TestTif2Map:
         [
             (np.uint8, 255, Decimal("255")),
             (np.int16, -32768, Decimal("-32768")),
-            (np.float32, -3e38, Decimal("-3e38")),
-            (np.float32, 0.1, Decimal("0.1")),
-            (np.float32, 0.1, 0.1),
+            (np.float32, -3.4028234663852886e38, Decimal("-3.4028234663852886e+38")),
+            (np.float32, 2.0**-24, 2.0**-24),
+            (np.float32, -9999, Decimal("-9999.000")),
+            (np.float16, -9992, Decimal("-9.992e3")),
+            (np.float64, 0.1, Decimal("0.100000000")),
+            (np.float64, 0.1, 0.1),
             (np.int64, -(2**63), Decimal(-(2**63))),
             (np.uint64, 2**64 - 1, Decimal(2**64 - 1)),
         ],
     )
     def test_override_at_the_data_type_limit_is_applied(self, tmp_path, dtype, value, marker):
+        require_band_type(dtype)
         ensure_gdal_drivers()
         array = np.array([[value, 1]], dtype)
         src = write_geotiff(tmp_path / "grid.tif", array, TRANSFORM, nodata=declared(dtype))
@@ -186,11 +202,57 @@ class TestTif2Map:
             np.testing.assert_array_equal(read_raster(target).mask(), [[True, False, True]])
 
     @pytest.mark.unit
-    def test_a_float16_band_reports_no_minus_9999_cells(self, tmp_path, caplog):
-        from osgeo import gdal
+    @pytest.mark.parametrize(
+        "dtype, cells, marker, valid",
+        [
+            # np.float32(0.1) is not 0.1: it must mask its own value only.
+            (np.float64, [float(np.float32(0.1)), 0.1], np.float32(0.1), [False, True]),
+            # This float is 1234567890123456768 exactly, not its shorter repr.
+            (
+                np.int64,
+                [1234567890123456768, 1234567890123456800],
+                1.2345678901234568e18,
+                [False, True],
+            ),
+            (np.int16, [-9999, 7], np.int16(-9999), [False, True]),
+        ],
+    )
+    def test_python_values_are_taken_at_their_exact_value(
+        self, tmp_path, dtype, cells, marker, valid
+    ):
+        ensure_gdal_drivers()
+        src = write_geotiff(tmp_path / "grid.tif", np.array([cells], dtype), TRANSFORM)
 
-        if not hasattr(gdal, "GDT_Float16"):
-            pytest.skip("Float16 bands need GDAL 3.11 or later.")
+        (target,) = tif2map([src], nodata=marker)
+        np.testing.assert_array_equal(read_raster(target).mask(), [valid])
+
+    @pytest.mark.unit
+    def test_a_trapped_float_operation_does_not_break_the_conversion(self, tmp_path):
+        import decimal
+
+        ensure_gdal_drivers()
+        src = write_geotiff(tmp_path / "grid.tif", np.array([[-9999, 1]], np.float32), TRANSFORM)
+        with decimal.localcontext() as context:
+            context.traps[decimal.FloatOperation] = True
+            tif2map([src])
+            (target,) = tif2map([src], nodata=-9999.0)
+        np.testing.assert_array_equal(read_raster(target).mask(), [[False, True]])
+
+    @pytest.mark.unit
+    def test_the_suggested_command_quotes_the_path_for_the_shell(self, tmp_path):
+        ensure_gdal_drivers()
+        src = write_geotiff(
+            tmp_path / "land $year.tif", np.array([[1, 0]], np.uint8), TRANSFORM, nodata=1
+        )
+
+        with pytest.raises(PreprocessingError) as error:
+            tif2map([src], nodata=-9999)
+        quoted = f'"{src}"' if os.name == "nt" else f"'{src}'"
+        assert f"gdal_edit.py -a_nodata VALUE {quoted}) and run" in str(error.value)
+
+    @pytest.mark.unit
+    def test_a_float16_band_reports_no_minus_9999_cells(self, tmp_path, caplog):
+        require_band_type(np.float16)
         ensure_gdal_drivers()
         src = write_geotiff(tmp_path / "half.tif", np.array([[-10000, 5]], np.float16), TRANSFORM)
 
@@ -683,7 +745,7 @@ class TestCommands:
         message = capsys.readouterr().err
         byte = gdal.GetDataTypeName(gdal.GDT_Byte)
         assert f"{land_use}: --nodata -9999 does not fit in its {byte} data type" in message
-        assert f'gdal_edit.py -a_nodata VALUE "{land_use}"' in message
+        assert f"gdal_edit.py -a_nodata VALUE {land_use}) and run" in message
         assert "run the conversion again without --nodata" in message
         assert sorted(path.name for path in output.iterdir()) == sorted(
             ["manifest.csv", stale.name]

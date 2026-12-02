@@ -46,7 +46,7 @@ The function of the script allows to convert a file in format :file:`.tif` to a 
 
     The option replaces each file's declared no-data value for this conversion, so cells equal to a different, previously declared finite value become data. Both commands report the number of these cells per file. Non-finite cells remain missing. If every cell becomes missing, the default is to stop. Use ``--all-nodata warn`` to write an empty map or ``--all-nodata skip`` to skip it.
 
-    The value must fit in every input's data type as typed. For example, ``-9999`` does not fit in an unsigned 8-bit (``Byte``) land-use layer or in a 1-bit mask, ``nan`` does not fit in any integer layer, and a ``Float16`` layer would store ``-9999`` as ``-10000``. In that case, both commands stop before writing any map and name the file and its data type. Declare the no-data value in the header of each input instead, for example ``gdal_edit.py -a_nodata VALUE landuse.tif``, and run the conversion again without ``--nodata``.
+    Every input's data type must store the value exactly. For example, ``-9999`` does not fit in an unsigned 8-bit (``Byte``) land-use layer or in a 1-bit mask, ``nan`` does not fit in any integer layer, a ``Float16`` layer would round ``-9999`` to ``-10000``, and a ``Float32`` layer would round ``0.1``. In that case, both commands stop before writing any map and name the file and its data type. Declare the no-data value in the header of each input instead, for example ``gdal_edit.py -a_nodata VALUE landuse.tif``, and run the conversion again without ``--nodata``.
 
 For correct output file format code, change the line 55 (``outputType``) from :file:`preprocessing/tif2map.py` must be modified according to table follows:
 
