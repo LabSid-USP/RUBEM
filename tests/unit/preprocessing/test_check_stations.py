@@ -263,6 +263,7 @@ def test_cumulative_deviations_follow_the_rescaled_partial_sums():
     np.testing.assert_allclose(deviations, np.array([-1, -2, -3, -2, -1, 0]) / math.sqrt(6))
     assert cumulative_deviations([2.0] * 12) is None
     assert cumulative_deviations([1.0, 1.0 + 1e-9] * 6) is None
+    assert cumulative_deviations([]) is None
 
 
 def test_q_and_r_match_an_independent_implementation():

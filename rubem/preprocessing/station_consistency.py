@@ -227,11 +227,13 @@ def cumulative_deviations(series: np.ndarray) -> np.ndarray | None:
 
     ``S**_k`` sums the deviations from the series mean up to ``k`` and divides
     by ``s * sqrt(n)``, where ``s`` is the standard deviation with denominator
-    ``n`` (Leander and Buishand, 2004, p. 7), so ``S**_n`` is zero. A series
-    whose spread does not exceed ``CONSTANT_RTOL`` of its mean has no
-    resolvable deviation and returns ``None``.
+    ``n`` (Leander and Buishand, 2004, p. 7), so ``S**_n`` is zero. An empty
+    series, or one whose spread does not exceed ``CONSTANT_RTOL`` of its
+    mean, has no resolvable deviation and returns ``None``.
     """
     series = np.asarray(series, dtype=float)
+    if not len(series):
+        return None
     centered = series - series.mean()
     spread = math.sqrt(np.mean(centered**2))
     if spread <= CONSTANT_RTOL * abs(series.mean()):
