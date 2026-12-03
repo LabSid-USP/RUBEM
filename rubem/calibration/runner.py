@@ -69,6 +69,7 @@ from ..configuration.model_configuration_file_v1 import (
     Aggregation,
     ModelConfigurationFileV1,
 )
+from ..configuration.modflow_configuration import ConductivityLookup, ModflowSettings
 from ..validation.lookup_tables import LookupTableError
 from ._worker import _INADMISSIBLE_ERROR, EvaluationContext, evaluate, simulate_best
 from .modflow_parameters import MODFLOW_PREFIX, ModflowCatalog, catalog
@@ -499,6 +500,9 @@ def calibrate(
     )
 
     run_directory = as_path(run_dir).absolute()
+    calibrated_config = run_directory / f"{config_file.stem}-calibrated.json"
+    if modflow is not None:
+        _check_calibrated_tables(calibrated_config, configuration.modflow)
     evaluations_dir = run_directory / EVALUATIONS_DIRNAME
     evaluations_dir.mkdir(parents=True, exist_ok=True)
     previous = _record_paths(evaluations_dir)
@@ -625,7 +629,6 @@ def calibrate(
     best_parameters = space.to_parameters(optimum.x)
     best_objective = float(optimum.fun)
     result_json = run_directory / RESULT_JSON
-    calibrated_config = run_directory / f"{config_file.stem}-calibrated.json"
     stations_csv = run_directory / STATIONS_CSV
     best_series = run_directory / f"best_{settings.variable}.csv"
     _write_stations_csv(stations_csv, best.get("station_metrics") or {}, settings.stations)
@@ -1442,6 +1445,7 @@ def _write_calibrated_config(
     )
     if modflow is not None:
         patched = calibrated.to_dict()
+        # The tables are named as _calibrated_table names them.
         modflow.apply(patched, best_parameters, path.parent, table_prefix=f"{path.stem}-kh")
         calibrated = ModelConfigurationFileV1.model_validate(patched)
     document = (
@@ -1450,6 +1454,34 @@ def _write_calibrated_config(
         else calibrated.to_legacy().to_dict()
     )
     path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+
+def _calibrated_table(calibrated_config: Path, layer: int) -> Path:
+    """Return where :func:`_write_calibrated_config` writes the conductivity table of a layer."""
+    return calibrated_config.parent / f"{calibrated_config.stem}-kh{layer}.tbl"
+
+
+def _check_calibrated_tables(calibrated_config: Path, settings: ModflowSettings) -> None:
+    """Refuse a run whose calibrated conductivity tables would overwrite a configured one.
+
+    The configured tables are inputs: a run directory that holds one under the
+    name of a calibrated table would lose it when the search ends, so the run
+    is refused before its first evaluation.
+
+    :raises CalibrationError: If a configured conductivity table is a file the
+        calibrated configuration would be written next to under that name.
+    """
+    for number, layer in enumerate(settings.layers, start=1):
+        lookup = layer.horizontal_conductivity
+        if not isinstance(lookup, ConductivityLookup):
+            continue
+        destination = _calibrated_table(calibrated_config, number)
+        if destination.exists() and destination.samefile(lookup.table):
+            raise CalibrationError(
+                f"The conductivity table of MODFLOW layer {number}, {lookup.table}, is where "
+                f"the calibration writes the calibrated table of that layer ({destination}); "
+                "choose another run directory or move the table."
+            )
 
 
 def _modflow_catalog(configuration) -> ModflowCatalog | None:

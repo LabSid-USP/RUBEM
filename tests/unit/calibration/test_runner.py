@@ -1569,6 +1569,34 @@ class TestModflowRefusals:
         assert order == ["path", "pool"]
 
     @pytest.mark.unit
+    def test_a_conductivity_table_where_the_calibrated_one_goes_is_refused_before_the_search(
+        self, modflow_dataset, tmp_path, no_pool
+    ):
+        run_dir = tmp_path / "calibration"
+        run_dir.mkdir()
+        config = json.loads(json.dumps(modflow_dataset.config))
+        lookup = config["MODFLOW"]["layers"][0]["horizontal_conductivity"]
+        table = run_dir / "config-calibrated-kh1.tbl"
+        shutil.copyfile(lookup["table"], table)
+        lookup["table"] = str(table)
+        config_file = tmp_path / "config.json"
+        config_file.write_text(json.dumps(config), encoding="utf8")
+        before = table.read_bytes()
+        init = modflow_dataset.init({KH: (0.1, 0.2, 0.3, 0.4, 0.5)})
+
+        with pytest.raises(CalibrationError, match="layer 1.*config-calibrated-kh1.tbl"):
+            calibrate(
+                config_file,
+                modflow_dataset.observed,
+                run_dir,
+                modflow_dataset.settings(bounds={KH: (0.05, 0.5)}, init=init),
+            )
+
+        assert table.read_bytes() == before
+        assert [path.name for path in run_dir.iterdir()] == ["config-calibrated-kh1.tbl"]
+        assert no_pool == []
+
+    @pytest.mark.unit
     def test_an_unreadable_conductivity_table_stops_the_calibration(
         self, tmp_path, no_pool, caplog
     ):

@@ -783,7 +783,8 @@ with; :file:`evaluations.csv` is comma-separated.
    parameters of the best candidate replace the ones of its section, and a
    conductivity table with a calibrated class is written next to it as
    :file:`<config>-calibrated-kh<n>.tbl`, which the calibrated configuration
-   points at.
+   points at. A configured conductivity table is never overwritten: a run
+   directory that holds one under that name is refused before the search.
 
 Next to them, the :file:`evaluations/` directory holds one JSON record per
 evaluation, written by the worker that made it. A record carries what the CSV
