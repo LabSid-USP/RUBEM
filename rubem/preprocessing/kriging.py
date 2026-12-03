@@ -32,9 +32,7 @@ warnings.warn(
     stacklevel=2,
 )
 
-import errno
 import os
-import stat
 
 import numpy as np
 import pykrige.kriging_tools as kt
@@ -43,6 +41,8 @@ from osgeo import gdal
 from pcraster import *
 from pcraster.framework import *
 from pykrige.ok import OrdinaryKriging
+
+from ._io import resolve_directory
 
 
 class Krige_Interpolation(DynamicModel):
@@ -78,9 +78,7 @@ class Krige_Interpolation(DynamicModel):
         self.gridy = np.arange(lry + (-yres / 2), uly, -yres)
         # Resolve the directory once: the time steps neither depend on the caller's
         # working directory nor start from a path that is not a directory.
-        if not stat.S_ISDIR(os.stat(self.Files_path).st_mode):
-            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), self.Files_path)
-        self._directory = os.path.realpath(self.Files_path)
+        self._directory = resolve_directory(self.Files_path)
         self.rain_file = os.path.realpath(self.rain_file)
 
         # User must define Number of lags (depends on the number of stations)

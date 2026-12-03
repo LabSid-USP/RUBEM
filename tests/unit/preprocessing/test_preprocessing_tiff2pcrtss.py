@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -37,7 +38,19 @@ def test_legacy_tif_series_runs_from_a_relative_input_directory(tmp_path, monkey
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("kind", ["file", "missing", "below a file"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "file",
+        "missing",
+        pytest.param(
+            "below a file",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="POSIX reports ENOTDIR below a file"
+            ),
+        ),
+    ],
+)
 def test_legacy_tif_series_rejects_an_input_path_that_is_not_a_directory(tmp_path, kind):
     from rubem.preprocessing.tif2pcrtss import Tif2pcrTss
 

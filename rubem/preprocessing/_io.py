@@ -19,9 +19,11 @@ The contracts every tool follows:
 from __future__ import annotations
 
 import csv
+import errno
 import logging
 import os
 import re
+import stat
 import tempfile
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -236,6 +238,26 @@ def natural_key(name: str) -> list:
 def natural_sorted(paths: Iterable[PathInput]) -> list[Path]:
     """The paths in natural order of their file names."""
     return sorted((as_path(p) for p in paths), key=lambda p: natural_key(p.name))
+
+
+def resolve_directory(path: str | os.PathLike[str]) -> str:
+    """Return the real path of a directory, raising the error ``os.chdir(path)`` raises.
+
+    :param path: The directory.
+    :type path: str | os.PathLike[str]
+
+    :returns: The directory with symbolic links resolved.
+    :rtype: str
+
+    :raises OSError: The error of ``os.stat(path)`` if the path cannot be reached.
+    :raises NotADirectoryError: If the path is not a directory.
+    :raises PermissionError: If the process may not search the directory.
+    """
+    if not stat.S_ISDIR(os.stat(path).st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
+    if not os.access(path, os.X_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+    return os.path.realpath(path)
 
 
 def check_no_collisions(targets: Sequence[tuple[PathInput, PathInput]]) -> None:

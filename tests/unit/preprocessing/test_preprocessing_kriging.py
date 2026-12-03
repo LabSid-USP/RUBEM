@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -47,7 +48,19 @@ def test_legacy_kriging_resolves_relative_station_file_in_output_directory(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("kind", ["file", "missing", "below a file"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "file",
+        "missing",
+        pytest.param(
+            "below a file",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="POSIX reports ENOTDIR below a file"
+            ),
+        ),
+    ],
+)
 def test_legacy_kriging_rejects_an_output_path_that_is_not_a_directory(tmp_path, kind):
     pytest.importorskip("pykrige")
     pytest.importorskip("skgstat")
