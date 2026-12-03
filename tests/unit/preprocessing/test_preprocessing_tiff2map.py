@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -16,10 +18,12 @@ def test_legacy_conversion_returns_map_and_reports_on_request(tmp_path, capsys, 
     reported = []
     kwargs = {"on_file": reported.append} if report_progress else {}
 
+    cwd = Path.cwd()
     result = tif2map(str(tmp_path), **kwargs)
 
+    assert Path.cwd() == cwd
     assert capsys.readouterr().out == ""
-    assert reported == ([0] if report_progress else [])
+    assert reported == ([str(tmp_path / "ids.tif")] if report_progress else [])
     assert result.GetDescription() == str(tmp_path / "ids.map")
     np.testing.assert_array_equal(result.ReadAsArray(), values)
 

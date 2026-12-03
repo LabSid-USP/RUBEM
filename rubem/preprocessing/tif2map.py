@@ -44,7 +44,7 @@ def tif2map(Tifs_Dir, *, on_file=None):
     :param Tifs_Dir: Directory containing the files.
     :Tifs_Dir type: str
 
-    :param on_file: Optional callback invoked with the zero-based index before each conversion.
+    :param on_file: Optional callback invoked with the source path before each conversion.
 
     :returns: files in .map format
     :rtype:*.map
@@ -63,9 +63,9 @@ def tif2map(Tifs_Dir, *, on_file=None):
     # Type output data --- options: gdal.GDT_Byte= BOOLEAN ; gdal.GDT_Int32= NOMINAL ; gdal.GDT_Float32=SCALAR
     outputType = gdal.GDT_Int32
 
-    for index, source in enumerate(files):
+    for source in files:
         if on_file is not None:
-            on_file(index)
+            on_file(source)
         out_map = gdal.Translate(
             source[:-4] + ".map",
             source,
