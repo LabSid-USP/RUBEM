@@ -18,11 +18,12 @@ def file_path_cli_arg_validator(path: str) -> str:
     :rtype: str
 
     :raises argparse.ArgumentTypeError: If
-        :func:`~rubem.validation.config_path.validate_config_path` rejects the path.
+        :func:`~rubem.validation.config_path.validate_config_path` rejects the path
+        or the file system cannot report on it.
     """
     try:
         validate_config_path(path)
-    except ValueError as error:
+    except (ValueError, OSError) as error:
         logger.error("%s", error)
         raise argparse.ArgumentTypeError(str(error)) from error
     return path

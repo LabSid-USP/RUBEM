@@ -47,8 +47,25 @@ class TestValidateConfigPath:
         target = write(tmp_path / "config.json")
         monkeypatch.setattr(os, "access", lambda path, mode: False)
 
-        with pytest.raises(ValueError, match="is not readable"):
+        with pytest.raises(ValueError) as error:
             validate_config_path(target)
+
+        assert str(error.value) == f'Specified file path "{target}" is not readable.'
+
+    @pytest.mark.unit
+    def test_a_file_system_error_is_not_turned_into_a_value_error(self, tmp_path, monkeypatch):
+        target = write(tmp_path / "config.json")
+        failure = PermissionError("permission denied")
+
+        def deny(path, mode):
+            raise failure
+
+        monkeypatch.setattr(os, "access", deny)
+
+        with pytest.raises(PermissionError) as error:
+            validate_config_path(target)
+
+        assert error.value is failure
 
     @pytest.mark.unit
     def test_the_message_names_the_path_as_given(self, tmp_path, monkeypatch):

@@ -76,3 +76,19 @@ class TestFilePathCliArgValidator:
         result = file_path_cli_arg_validator(str(target))
 
         assert result == str(target)
+
+    @pytest.mark.unit
+    def test_a_file_system_error_is_an_argument_error(self, tmp_path, monkeypatch, caplog):
+        target = tmp_path / "config.json"
+        target.write_text("{}", encoding="utf8")
+
+        def deny(path, mode):
+            raise PermissionError("permission denied")
+
+        monkeypatch.setattr(os, "access", deny)
+
+        with caplog.at_level("ERROR", logger=LOGGER_NAME):
+            with pytest.raises(argparse.ArgumentTypeError, match="permission denied"):
+                file_path_cli_arg_validator(str(target))
+
+        assert caplog.records[0].levelno == logging.ERROR
