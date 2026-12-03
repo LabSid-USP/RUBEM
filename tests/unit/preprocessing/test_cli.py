@@ -196,3 +196,87 @@ class TestPreprocessCommand:
         captured = capsys.readouterr()
         assert captured.out.strip() == str(out / "months_band2.tif")
         assert "Using only band 2 of" in captured.err
+
+    @pytest.mark.unit
+    def test_rainy_days_translates_cli_arguments(self, tmp_path, mocker, capsys, restore_logging):
+        source, output, inspection = (
+            tmp_path / name for name in ("daily.csv", "basin.txt", "stations.csv")
+        )
+        source.touch()
+        build = mocker.patch(
+            "rubem.preprocessing.rainy_days.build_rainy_days", return_value=(output, inspection)
+        )
+        options = "--period 1991-2020 --delimiter , --threshold 2 --max-missing 0.1".split()
+
+        main(
+            [
+                "preprocess",
+                "rainy-days",
+                str(source),
+                "-o",
+                str(output),
+                "--per-station",
+                str(inspection),
+                *options,
+            ]
+        )
+
+        build.assert_called_once_with(
+            source,
+            output,
+            per_station=inspection,
+            clone=None,
+            period=(1991, 2020),
+            delimiter=",",
+            threshold=2,
+            max_missing=0.1,
+        )
+        assert capsys.readouterr().out.splitlines() == [str(output), str(inspection)]
+
+    @pytest.mark.unit
+    def test_rainy_days_rejects_invalid_period_spelling(self, tmp_path, capsys, restore_logging):
+        source = tmp_path / "daily.csv"
+        source.touch()
+        with pytest.raises(SystemExit) as error:
+            main(
+                [
+                    "preprocess",
+                    "rainy-days",
+                    str(source),
+                    "-o",
+                    str(tmp_path / "basin.txt"),
+                    "--period",
+                    "1991:2020",
+                ]
+            )
+        assert error.value.code == 1
+        assert "--period" in capsys.readouterr().err
+
+    @pytest.mark.unit
+    def test_missing_grid_dependencies_are_catchable_in_python(
+        self, tmp_path, monkeypatch, restore_logging
+    ):
+        from rubem import _deps
+        from rubem.preprocessing.rainy_days import build_rainy_days
+
+        monkeypatch.setattr(_deps, "missing_runtime_deps", lambda: ["osgeo"])
+        clone = tmp_path / "clone.map"
+        clone.touch()
+        output = tmp_path / "table.txt"
+        with pytest.raises(ImportError) as python_error:
+            build_rainy_days(tmp_path, output, clone=clone)
+        with pytest.raises(SystemExit) as cli_error:
+            main(
+                [
+                    "preprocess",
+                    "rainy-days",
+                    str(tmp_path),
+                    "--clone",
+                    str(clone),
+                    "-o",
+                    str(output),
+                ]
+            )
+        assert (
+            str(cli_error.value) == str(python_error.value) == _deps.runtime_deps_message(["osgeo"])
+        )

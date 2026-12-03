@@ -84,6 +84,36 @@ class TestReadWrite:
         assert (stats.valid_cells, *extrema) == expected
 
     @pytest.mark.unit
+    def test_physical_values_reject_ambiguous_multiband_input(self, tmp_path):
+        from osgeo import gdal
+
+        path = tmp_path / "quality_and_rain.tif"
+        with gdal.GetDriverByName("GTiff").Create(str(path), 1, 1, 2, gdal.GDT_Byte) as dataset:
+            dataset.GetRasterBand(1).Fill(2)
+            dataset.GetRasterBand(2).Fill(0)
+        with pytest.raises(PreprocessingError, match="single-band"):
+            read_raster(path, physical_values=True)
+
+    @pytest.mark.unit
+    def test_physical_values_respect_raw_nodata_validity_mask_scale_and_offset(self, tmp_path):
+        from osgeo import gdal
+
+        path = tmp_path / "packed.tif"
+        raw = np.array([[0, 10, 20, -9999]], dtype=np.int16)
+        write_geotiff(path, raw, TRANSFORM, nodata=-9999)
+        with gdal.Open(str(path), gdal.GA_Update) as ds:
+            band = ds.GetRasterBand(1)
+            band.SetScale(0.1)
+            band.SetOffset(2.0)
+            band.CreateMaskBand(gdal.GMF_PER_DATASET)
+            band.GetMaskBand().WriteArray(np.array([[255, 255, 0, 255]], dtype=np.uint8))
+
+        np.testing.assert_array_equal(read_raster(path).array, raw)
+        decoded = read_raster(path, physical_values=True)
+        np.testing.assert_allclose(decoded.array, [[2, 3, np.nan, np.nan]])
+        np.testing.assert_array_equal(decoded.mask(), [[True, True, False, False]])
+
+    @pytest.mark.unit
     def test_geotiff_round_trip_keeps_values_geometry_and_nodata(self, tmp_path):
         ensure_gdal_drivers()
         array = sample()

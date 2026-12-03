@@ -50,6 +50,44 @@ def run_cli_capture(*args):
 
 class TestCliApp:
     @pytest.mark.integration
+    def test_rainy_days_grid_table_loads_in_pcraster(self, tmp_path):
+        import numpy as np
+        import pcraster as pcr
+        import pcraster.framework as pcrfw
+
+        from rubem.preprocessing._io import ValueScale, write_geotiff, write_pcraster_map
+
+        directory = tmp_path / "daily"
+        directory.mkdir()
+        transform = (0, 1, 0, 1, 0, -1)
+        clone = tmp_path / "clone.map"
+        write_pcraster_map(clone, np.array([[1, 1, 0]]), ValueScale.BOOLEAN, transform)
+        # The two active cells average to the threshold, while the third is outside.
+        wet = np.array([[0.0, 2.0, 0.0]], dtype=np.float32)
+        dry = np.array([[0.0, 0.0, 40.0]], dtype=np.float32)
+        for month in range(1, 13):
+            for year, second_day in ((2020, dry), (2021, wet)):
+                for day, values in enumerate((wet, second_day), 1):
+                    path = directory / f"{year}-{month:02}-{day:02}.tif"
+                    write_geotiff(path, values, transform, "", nodata=-9999)
+
+        table = tmp_path / "rainy.txt"
+        run_cli(
+            "preprocess",
+            "rainy-days",
+            directory,
+            "--clone",
+            clone,
+            "-o",
+            table,
+            "--max-missing",
+            "1",
+        )
+        pcr.setclone(str(clone))
+        for month in range(1, 13):
+            assert pcr.cellvalue(pcrfw.lookupscalar(str(table), month), 1) == (1.5, True)
+
+    @pytest.mark.integration
     def test_cli_app_help_ext(self):
         result = run_cli("--help")
         assert b"Usage: rubem [OPTIONS] COMMAND [ARGS]..." in result

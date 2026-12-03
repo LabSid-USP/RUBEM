@@ -15,6 +15,7 @@ Added
 
 - Added ``rubem preprocess check-stations``, which tests monthly rainfall stations for breaks before kriging: each station is compared with the regional vector of Hiez (1977) fitted on the other stations, and the cumulative deviations of its annual ratio to that reference give Buishand's Q and R statistics, the extreme year and a flag at a chosen significance level. A summary CSV has one row per station, and an optional series CSV has the double mass and cumulative deviation columns per station and year; ``rubem.preprocessing.station_consistency.check_stations`` runs the same check from Python (`#386 <https://github.com/LabSid-USP/RUBEM/issues/386>`__).
 - Added ``rubem preprocess align`` to reproject and resample a raster or directory onto the exact clone grid, with value-scale-aware resampling, ``--band`` selection for multi-band sources, a warning when interpolation mixes neighboring cells, and checks for incomplete coverage (`#384 <https://github.com/LabSid-USP/RUBEM/issues/384>`__).
+- Added ``rubem preprocess rainy-days`` to build the monthly lookup table from daily station records or clone-masked precipitation rasters.
 - Added ``rubem calibrate``: a differential evolution (SciPy) over the free
   calibration parameters, with ``w3`` derived from the other two weights,
   minimizing ``1000 (100 (1 - NSE))^2`` on the station series of one output
