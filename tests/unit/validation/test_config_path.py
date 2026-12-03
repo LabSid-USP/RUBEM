@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -57,3 +58,14 @@ class TestValidateConfigPath:
             validate_config_path("./absent.json")
 
         assert str(error.value) == 'Specified file path "./absent.json" does not exist.'
+
+    @pytest.mark.unit
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX resolves a trailing separator")
+    def test_a_file_name_with_a_trailing_separator_is_not_readable(self, tmp_path):
+        target = write(tmp_path / "config.json")
+        given = f"{target}/"
+
+        with pytest.raises(ValueError) as error:
+            validate_config_path(given)
+
+        assert str(error.value) == f'Specified file path "{given}" is not readable.'

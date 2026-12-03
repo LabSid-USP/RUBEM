@@ -20,7 +20,8 @@ def validate_config_path(path: str | os.PathLike[str]) -> None:
         raise ValueError(f'Specified file path "{shown}" does not exist.')
     if not resolved.is_file():
         raise ValueError(f'Specified file path "{shown}" is not a valid file.')
-    if not os.access(resolved, os.R_OK):
+    # Checked on the path as given, which keeps a trailing separator after a file name.
+    if not os.access(shown, os.R_OK):
         raise ValueError(f'Specified file path "{shown}" is not readable.')
     if resolved.stat().st_size == 0:
         raise ValueError(f'Specified file path "{shown}" is empty.')
