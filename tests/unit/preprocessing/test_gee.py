@@ -1,0 +1,329 @@
+import csv
+import json
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
+
+import numpy as np
+import pytest
+from osgeo import osr
+
+from rubem.cli import main
+from rubem.preprocessing import gee
+from rubem.preprocessing._io import PreprocessingError, read_raster, write_geotiff
+
+pytestmark = pytest.mark.unit
+TRANSFORM = (-46.7, 0.01, 0, -23.5, 0, -0.01)
+
+
+@pytest.fixture
+def clone(tmp_path):
+    osr.UseExceptions()
+    crs = osr.SpatialReference()
+    crs.ImportFromEPSG(4326)
+    return write_geotiff(tmp_path / "clone.tif", np.ones((2, 2)), TRANSFORM, crs.ExportToWkt())
+
+
+@pytest.fixture
+def client(monkeypatch):
+    ee = SimpleNamespace(Initialize=Mock(), EEException=RuntimeError)
+    monkeypatch.setitem(sys.modules, "ee", ee)
+    monkeypatch.setattr(gee, "study_region", Mock())
+    monkeypatch.setattr(gee, "build_image", MagicMock())
+    return ee
+
+
+def test_cli_publishes_monthly_counts_on_clone(
+    clone, tmp_path, client, monkeypatch, restore_logging
+):
+    destination = tmp_path / "result"
+    arrays = [np.array([[a, -9999], [b, 0]], dtype=np.float32) for a, b in [(12, 18), (4, 2)]]
+    monkeypatch.setattr(gee, "download_grid", Mock(side_effect=arrays))
+    main(
+        [
+            "preprocess",
+            "gee",
+            "--project",
+            "example",
+            "--clone",
+            str(clone),
+            "-o",
+            str(destination),
+            "--start",
+            "2023-12-01",
+            "--end",
+            "2024-02-01",
+            "--first-step",
+            "9",
+            "rainy-days",
+        ]
+    )
+    client.Initialize.assert_called_once_with(project="example")
+    assert [call.args[-2:] for call in gee.build_image.call_args_list] == [
+        ("2023-12-01", "2024-01-01"),
+        ("2024-01-01", "2024-02-01"),
+    ]
+    record = json.loads((destination / "provenance.json").read_text())
+    assert record["recipe"]["collection"] == "UCSB-CHG/CHIRPS/DAILY"
+    assert record["nodata"] == -9999
+    assert record["end_exclusive"] == "2024-02-01"
+    assert record["downloaded_utc"].endswith("+00:00")
+    for data, name in zip(arrays, ["wetdays009.tif", "wetdays010.tif"], strict=True):
+        raster = read_raster(destination / name)
+        np.testing.assert_equal(raster.array, data)
+        assert raster.geotransform == TRANSFORM
+        assert raster.nodata == -9999
+    with (destination / "manifest.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows[0]["target"] == str(destination / "wetdays009.tif")
+    assert (destination / "rainy_days.txt").read_text().splitlines() == ["1 2", "12 10"]
+
+
+def test_rainy_days_averages_across_years_per_cell_first(tmp_path):
+    for year, values in [(2001, [[0, 20]]), (2002, [[10, -9999]])]:
+        write_geotiff(
+            tmp_path / f"{year}.tif", np.array(values, dtype=np.float32), TRANSFORM, nodata=-9999
+        )
+    gee._rainy_days_table(tmp_path, [("2001-02-01", "2001.tif"), ("2002-02-01", "2002.tif")])
+    assert (tmp_path / "rainy_days.txt").read_text().strip() == "2 12.5"
+
+
+@pytest.mark.parametrize(
+    "start,end", [(None, None), ("2024-01-01", "2024-01-01"), ("2024-01-01", "2024-01-30")]
+)
+def test_invalid_months(start, end):
+    with pytest.raises(ValueError):
+        gee._periods("wind", start, end)
+
+
+def test_static_map_uses_georeference_for_crsless_clone(clone, tmp_path, client, monkeypatch):
+    bare = write_geotiff(tmp_path / "bare.tif", np.ones((2, 2)), TRANSFORM)
+    data = np.array([[2, 3], [4, -9999]], dtype=np.float32)
+    monkeypatch.setattr(gee, "download_grid", Mock(return_value=data))
+    (path,) = gee.download(
+        "dem",
+        project="example",
+        clone=bare,
+        georeference=clone,
+        output_dir=tmp_path / "out",
+        output_format="map",
+    )
+    assert path.name == "dem.map"
+    result = read_raster(path)
+    assert json.loads((path.parent / "provenance.json").read_text())["nodata"] == result.nodata
+    np.testing.assert_array_equal(result.array[result.mask()], [2, 3, 4])
+
+
+def test_failed_second_download_can_be_retried(clone, tmp_path, client, monkeypatch):
+    options = dict(
+        project="test",
+        clone=clone,
+        output_dir=tmp_path / "out",
+        start="2020-01-01",
+        end="2020-03-01",
+    )
+    good = np.ones((2, 2), dtype=np.float32)
+    monkeypatch.setattr(gee, "download_grid", Mock(side_effect=[good, np.full_like(good, -9999)]))
+    with pytest.raises(PreprocessingError, match="no valid cells"):
+        gee.download("wind", **options)
+    assert not options["output_dir"].exists()
+    monkeypatch.setattr(gee, "download_grid", Mock(return_value=good))
+    assert len(gee.download("wind", **options)) == 2
+    with pytest.raises(PreprocessingError, match="already exists"):
+        gee.download("wind", **options)
+
+
+def test_invalid_grid_or_prefix_prevents_network(tmp_path, clone, client):
+    bare = write_geotiff(tmp_path / "bare.tif", np.ones((2, 2)), TRANSFORM)
+    with pytest.raises(PreprocessingError, match="needs a CRS"):
+        gee.download("dem", clone=bare, project="test", output_dir=tmp_path / "out")
+    with pytest.raises(PreprocessingError, match="prefix"):
+        gee.download(
+            "dem", clone=clone, project="test", output_dir=tmp_path / "out", prefix="../outside"
+        )
+    client.Initialize.assert_not_called()
+
+
+@pytest.mark.parametrize("project", ["", "   "])
+def test_download_requires_a_project_before_contacting_earth_engine(
+    clone, tmp_path, client, project
+):
+    with pytest.raises(PreprocessingError, match="project is required"):
+        gee.download("dem", project=project, clone=clone, output_dir=tmp_path / "out")
+    client.Initialize.assert_not_called()
+
+
+def test_missing_extra_and_auth_failure_have_guidance(client, monkeypatch):
+    client.Initialize.side_effect = RuntimeError("denied")
+    with pytest.raises(PreprocessingError, match="registered Cloud project"):
+        gee._initialize("example")
+    monkeypatch.setitem(sys.modules, "ee", None)
+    with pytest.raises(PreprocessingError, match=r"rubem\[gee\]"):
+        gee._initialize("example")
+
+
+def test_downloaded_wind_and_humidity_feed_kp(
+    clone, tmp_path, client, monkeypatch, restore_logging
+):
+    monkeypatch.setattr(
+        gee,
+        "download_grid",
+        Mock(
+            side_effect=[
+                np.full((2, 2), 3.0, np.float32),
+                np.full((2, 2), 70.0, np.float32),
+            ]
+        ),
+    )
+    for product in ("wind", "relative-humidity"):
+        main(
+            [
+                "preprocess",
+                "gee",
+                "--project",
+                "example",
+                "--clone",
+                str(clone),
+                "-o",
+                str(tmp_path / product),
+                "--start",
+                "2024-02-01",
+                "--end",
+                "2024-03-01",
+                product,
+            ]
+        )
+    output = tmp_path / "kp"
+    main(
+        [
+            "preprocess",
+            "kp",
+            "--wind",
+            str(tmp_path / "wind"),
+            "--humidity",
+            str(tmp_path / "relative-humidity"),
+            "--prefix",
+            "kp",
+            "--fetch",
+            "20",
+            "-o",
+            str(output),
+        ]
+    )
+    kp = read_raster(output / "kp000000.001")
+    np.testing.assert_allclose(kp.array, 0.482 + 0.024 * np.log(20) - 0.000376 * 3 + 0.0045 * 70)
+
+
+@pytest.mark.parametrize(
+    "variable, options, selection",
+    [
+        (
+            "ndvi",
+            ["--source", "sentinel-2", "--statistic", "max"],
+            {"source": "sentinel-2", "statistic": "max"},
+        ),
+        ("precipitation", ["--source", "br-dwgd"], {"source": "br-dwgd"}),
+        ("rainy-days", [], {"source": "chirps"}),
+        ("pet", [], {}),
+        ("relative-humidity", [], {}),
+        ("wind", [], {}),
+        ("dem", ["--source", "glo30"], {"source": "glo30"}),
+        ("soil", ["--asset", "example/soil"], {"asset": "example/soil"}),
+    ],
+)
+def test_each_command_dispatches_to_the_public_downloader(
+    variable, options, selection, clone, tmp_path, monkeypatch, capsys, restore_logging
+):
+    output = tmp_path / "series"
+    download = Mock(return_value=[output / "member.tif"])
+    monkeypatch.setattr(gee, "download", download)
+
+    main(
+        [
+            "preprocess",
+            "gee",
+            "--project",
+            "example",
+            "--clone",
+            str(clone),
+            "-o",
+            str(output),
+            variable,
+            *options,
+        ]
+    )
+
+    download.assert_called_once_with(
+        variable,
+        project="example",
+        clone=clone,
+        output_dir=output,
+        georeference=None,
+        area=None,
+        start=None,
+        end=None,
+        prefix=None,
+        output_format="tif",
+        first_step=1,
+        **selection,
+    )
+    assert str(output / "member.tif") in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("variable,flag", [("ndvi", "--statistic"), ("soil", "--asset")])
+def test_variable_help_without_inputs(variable, flag, capsys, monkeypatch, restore_logging):
+    for module in ("ee", "osgeo", "pcraster"):
+        monkeypatch.setitem(sys.modules, module, None)
+    with pytest.raises(SystemExit) as result:
+        main(["preprocess", "gee", variable, "--help"])
+    assert result.value.code == 0
+    assert flag in capsys.readouterr().out
+
+
+def test_concurrent_directory_creation_preserves_other_output(tmp_path):
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    (staging / "dem.tif").touch()
+    destination = tmp_path / "claimed"
+    destination.mkdir()
+    with pytest.raises(PreprocessingError, match="Another process"):
+        gee._publish(staging, destination)
+    assert not list(destination.iterdir())
+
+
+@pytest.mark.parametrize(
+    "variable, options, message",
+    [
+        ("dem", {"start": "2024-01-01"}, "Static rasters"),
+        ("wind", {"start": "invalid", "end": "2024-02-01"}, "calendar dates"),
+        ("dem", {"output_format": "csv"}, "output format"),
+        ("dem", {"first_step": 2}, "first step"),
+    ],
+)
+def test_invalid_download_options_are_reported_before_initialization(
+    variable, options, message, clone, tmp_path, client
+):
+    with pytest.raises(PreprocessingError, match=message):
+        gee.download(variable, clone=clone, project="test", output_dir=tmp_path / "out", **options)
+    client.Initialize.assert_not_called()
+
+
+def test_earth_engine_failure_leaves_the_destination_available(
+    clone, tmp_path, client, monkeypatch
+):
+    destination = tmp_path / "retry"
+    monkeypatch.setattr(
+        gee, "build_image", Mock(side_effect=client.EEException("asset unavailable"))
+    )
+    with pytest.raises(PreprocessingError, match="Could not build dem.*asset unavailable"):
+        gee.download("dem", clone=clone, project="example", output_dir=destination)
+    assert not destination.exists()
+
+
+def test_failed_publication_releases_its_directory(tmp_path, monkeypatch):
+    staging, destination = tmp_path / "staged", tmp_path / "published"
+    staging.mkdir()
+    monkeypatch.setattr(type(staging), "rename", Mock(side_effect=OSError("write failed")))
+    with pytest.raises(PreprocessingError, match="Could not publish"):
+        gee._publish(staging, destination)
+    assert not destination.exists()

@@ -62,6 +62,7 @@ docs = [
   "sphinxcontrib-email",
   "sphinxcontrib-youtube",
 ]
+gee = ["earthengine-api>=1.5"]
 preprocessing = [
   "pykrige>=1.7",
   "scikit-gstat>=1.0",
@@ -91,6 +92,7 @@ rubem = ["appsettings*.json"]
 
 [tool.pytest.ini_options]
 markers = [
+  "gee_live: contact Earth Engine with RUBEM_GEE_PROJECT and configured credentials.",
   "slow: mark test as slow.",
   "unit: mark a test as a unit test.",
   "integration: mark a test as a integration test.",
