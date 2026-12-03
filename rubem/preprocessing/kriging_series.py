@@ -62,15 +62,7 @@ class CoordinatesType(StrEnum):
 
 
 class VariogramModel(StrEnum):
-    """Variogram models both scikit-gstat and PyKrige fit with three parameters.
-
-    scikit-gstat fits the empirical variogram (``psill``, ``range``, ``nugget``
-    in that order); PyKrige's ``OrdinaryKriging`` accepts the same three for
-    these models, in ``[psill, range, nugget]`` order. Other models either
-    library offers (``linear``, ``power``, ``cubic``, ``stable``, ``matern``,
-    ``hole-effect``, ...) are not supported by both with the same parameter
-    count, so they are excluded here.
-    """
+    """Models supported for both scikit-gstat fitting and PyKrige interpolation."""
 
     SPHERICAL = "spherical"
     EXPONENTIAL = "exponential"
@@ -146,13 +138,16 @@ def krige_step(
         n_lags=n_lags,
         dist_func=dist_func,
     )
-    variogram_range, sill, nugget = variogram.parameters[:3]
+    variogram_range, partial_sill, nugget = variogram.parameters[:3]
+    if variogram_model == VariogramModel.GAUSSIAN:
+        # Match the Gaussian length scale: r / 2 in scikit-gstat, 4 * r / 7 in PyKrige.
+        variogram_range *= 7 / 8
     kriging = OrdinaryKriging(
         stations.x,
         stations.y,
         values,
         variogram_model=variogram_model,
-        variogram_parameters=[sill, variogram_range, nugget],
+        variogram_parameters={"psill": partial_sill, "range": variogram_range, "nugget": nugget},
         verbose=False,
         nlags=n_lags,
         weight=True,
