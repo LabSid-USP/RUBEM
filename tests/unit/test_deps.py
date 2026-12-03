@@ -78,6 +78,19 @@ def test_broken_kriging_dependency_gives_installation_guidance(monkeypatch, fail
         raise failure(name)
 
     monkeypatch.setattr(_deps.importlib.util, "find_spec", broken_spec)
-    with pytest.raises(ImportError, match="pykrige, skgstat") as error:
+    with pytest.raises(_deps.MissingDependencyError, match="pykrige, skgstat") as error:
         _deps.require_preprocessing_deps()
     assert "rubem[preprocessing]" in str(error.value)
+
+
+@pytest.mark.unit
+def test_missing_kriging_dependencies_give_installation_guidance(monkeypatch):
+    monkeypatch.setattr(_deps.importlib.util, "find_spec", lambda name: None)
+
+    with pytest.raises(_deps.MissingDependencyError) as error:
+        _deps.require_preprocessing_deps()
+
+    assert str(error.value) == (
+        "This preprocessing tool needs the optional dependencies pykrige, skgstat. "
+        "Install them with 'pip install \"rubem[preprocessing]\"'."
+    )
