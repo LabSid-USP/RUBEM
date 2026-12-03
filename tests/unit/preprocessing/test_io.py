@@ -1,6 +1,5 @@
 import csv
 import os
-import sys
 
 import numpy as np
 import pytest
@@ -17,7 +16,6 @@ from rubem.preprocessing._io import (
     check_same_geometry,
     natural_sorted,
     read_raster,
-    resolve_directory,
     write_geotiff,
     write_manifest,
     write_pcraster_map,
@@ -299,60 +297,3 @@ class TestContracts:
             rows = list(csv.reader(handle))
         assert rows == [["source", "target"], ["a.tif", "a.map"], ["b.tif", "b.map"]]
         assert os.listdir(tmp_path) == ["manifest.csv"]
-
-
-def chdir_error(path):
-    """Return the error type ``os.chdir()`` raises for ``path``."""
-    with pytest.raises(OSError) as error:
-        os.chdir(path)
-    return type(error.value)
-
-
-class TestResolveDirectory:
-    @pytest.mark.unit
-    def test_a_directory_resolves_to_its_real_path(self, tmp_path, monkeypatch):
-        (tmp_path / "inputs").mkdir()
-        monkeypatch.chdir(tmp_path)
-
-        assert resolve_directory("inputs") == os.path.realpath(tmp_path / "inputs")
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize(
-        "kind",
-        [
-            "file",
-            "missing",
-            pytest.param(
-                "below a file",
-                marks=pytest.mark.skipif(
-                    sys.platform == "win32", reason="POSIX reports ENOTDIR below a file"
-                ),
-            ),
-        ],
-    )
-    def test_a_path_that_is_not_a_directory_raises_what_chdir_raises(self, tmp_path, kind):
-        regular_file = tmp_path / "file.txt"
-        regular_file.touch()
-        path = {
-            "file": regular_file,
-            "missing": tmp_path / "missing",
-            "below a file": regular_file / "sub",
-        }[kind]
-
-        with pytest.raises(chdir_error(path)):
-            resolve_directory(path)
-
-    @pytest.mark.unit
-    @pytest.mark.skipif(
-        sys.platform == "win32" or os.geteuid() == 0,
-        reason="needs POSIX permissions that apply to the current user",
-    )
-    def test_a_directory_without_search_permission_raises_what_chdir_raises(self, tmp_path):
-        locked = tmp_path / "locked"
-        locked.mkdir()
-        locked.chmod(0o600)
-        try:
-            with pytest.raises(chdir_error(locked)):
-                resolve_directory(locked)
-        finally:
-            locked.chmod(0o700)

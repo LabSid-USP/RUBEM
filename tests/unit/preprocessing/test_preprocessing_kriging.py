@@ -59,6 +59,13 @@ def test_legacy_kriging_resolves_relative_station_file_in_output_directory(
                 sys.platform == "win32", reason="POSIX reports ENOTDIR below a file"
             ),
         ),
+        pytest.param(
+            "unsearchable",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32" or os.geteuid() == 0,
+                reason="needs POSIX permissions that apply to the current user",
+            ),
+        ),
     ],
 )
 def test_legacy_kriging_rejects_an_output_path_that_is_not_a_directory(tmp_path, kind):
@@ -70,10 +77,18 @@ def test_legacy_kriging_rejects_an_output_path_that_is_not_a_directory(tmp_path,
     clone = write_pcraster_map(
         tmp_path / "clone.map", np.ones((2, 2)), ValueScale.SCALAR, (0, 1, 0, 2, 0, -1)
     )
-    directory = {"file": clone, "missing": tmp_path / "missing", "below a file": clone / "sub"}[
-        kind
-    ]
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o600)
+    directory = {
+        "file": clone,
+        "missing": tmp_path / "missing",
+        "below a file": clone / "sub",
+        "unsearchable": locked,
+    }[kind]
     model = Krige_Interpolation(str(directory), str(clone), "stations.csv")
 
-    with pytest.raises(chdir_error(directory)):
-        model.initial()
+    try:
+        with pytest.raises(chdir_error(directory)):
+            model.initial()
+    finally:
+        locked.chmod(0o700)

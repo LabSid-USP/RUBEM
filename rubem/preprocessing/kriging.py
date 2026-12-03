@@ -32,7 +32,9 @@ warnings.warn(
     stacklevel=2,
 )
 
+import errno
 import os
+import stat
 
 import numpy as np
 import pykrige.kriging_tools as kt
@@ -42,7 +44,19 @@ from pcraster import *
 from pcraster.framework import *
 from pykrige.ok import OrdinaryKriging
 
-from ._io import resolve_directory
+
+def _resolve_directory(path):
+    """Return the real path of a directory, raising the error ``os.chdir(path)`` raises.
+
+    :raises OSError: The error of ``os.stat(path)`` if the path cannot be reached.
+    :raises NotADirectoryError: If the path is not a directory.
+    :raises PermissionError: If the process may not search the directory.
+    """
+    if not stat.S_ISDIR(os.stat(path).st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
+    if not os.access(path, os.X_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+    return os.path.realpath(path)
 
 
 class Krige_Interpolation(DynamicModel):
@@ -64,7 +78,7 @@ class Krige_Interpolation(DynamicModel):
         DynamicModel.__init__(self)
         setclone(demMap)
         self.src_ds = demMap
-        self.rain_file = os.path.join(path, CSV)
+        self.rain_file = CSV
         self.Files_path = path
 
     def initial(self):
@@ -78,8 +92,7 @@ class Krige_Interpolation(DynamicModel):
         self.gridy = np.arange(lry + (-yres / 2), uly, -yres)
         # Resolve the directory once: the time steps neither depend on the caller's
         # working directory nor start from a path that is not a directory.
-        self._directory = resolve_directory(self.Files_path)
-        self.rain_file = os.path.realpath(self.rain_file)
+        self._directory = _resolve_directory(self.Files_path)
 
         # User must define Number of lags (depends on the number of stations)
         self.n_lags = 25
@@ -91,7 +104,8 @@ class Krige_Interpolation(DynamicModel):
         :rtype:PCRaster MAP Series"""
 
         x = self.currentTimeStep() + 1
-        rain_data = np.genfromtxt(self.rain_file, delimiter=";")
+        # A relative station file is read from the output directory.
+        rain_data = np.genfromtxt(os.path.join(self._directory, self.rain_file), delimiter=";")
         values = rain_data[:, x]
         result = np.all(values == values[0])
         if result:

@@ -32,15 +32,29 @@ warnings.warn(
     stacklevel=2,
 )
 
+import errno
 import glob
 import os
+import stat
 
 import numpy as np
 from osgeo import gdal
 from pcraster import *
 from pcraster.framework import *
 
-from ._io import resolve_directory
+
+def _resolve_directory(path):
+    """Return the real path of a directory, raising the error ``os.chdir(path)`` raises.
+
+    :raises OSError: The error of ``os.stat(path)`` if the path cannot be reached.
+    :raises NotADirectoryError: If the path is not a directory.
+    :raises PermissionError: If the process may not search the directory.
+    """
+    if not stat.S_ISDIR(os.stat(path).st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
+    if not os.access(path, os.X_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+    return os.path.realpath(path)
 
 
 class Tif2pcrTss(DynamicModel):
@@ -70,9 +84,9 @@ class Tif2pcrTss(DynamicModel):
 
         # Resolve the directory once: the time steps neither depend on the caller's
         # working directory nor start from a path that is not a directory.
-        self._directory = resolve_directory(self.Raster_path)
+        self._directory = _resolve_directory(self.Raster_path)
         # files
-        self.Raster_files = glob.glob(os.path.join(self._directory, "*.tif"))
+        self.Raster_files = glob.glob(os.path.join(glob.escape(self._directory), "*.tif"))
 
     def dynamic(self):
         """Return PCRaster MAP Series files from .tif format files

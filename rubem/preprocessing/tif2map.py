@@ -51,7 +51,7 @@ def tif2map(Tifs_Dir, *, on_file=None):
 
     """
 
-    with os.scandir(Tifs_Dir) as entries:
+    with os.scandir(os.fspath(Tifs_Dir)) as entries:
         files = [
             entry.path
             for entry in entries

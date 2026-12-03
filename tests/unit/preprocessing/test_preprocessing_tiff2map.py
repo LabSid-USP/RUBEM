@@ -47,7 +47,7 @@ def test_expected_directory_rejects_a_regular_file(tmp_path):
 
 
 @pytest.mark.unit
-def test_an_empty_directory_name_is_not_the_working_directory(tmp_path, monkeypatch):
+def test_an_empty_or_missing_directory_name_is_not_the_working_directory(tmp_path, monkeypatch):
     from rubem.preprocessing.tif2map import tif2map
 
     ensure_gdal_drivers()
@@ -56,4 +56,6 @@ def test_an_empty_directory_name_is_not_the_working_directory(tmp_path, monkeypa
 
     with pytest.raises(FileNotFoundError):
         tif2map("")
+    with pytest.raises(TypeError):
+        tif2map(None)
     assert not (tmp_path / "ids.map").exists()

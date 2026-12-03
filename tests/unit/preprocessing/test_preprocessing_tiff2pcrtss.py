@@ -49,6 +49,13 @@ def test_legacy_tif_series_runs_from_a_relative_input_directory(tmp_path, monkey
                 sys.platform == "win32", reason="POSIX reports ENOTDIR below a file"
             ),
         ),
+        pytest.param(
+            "unsearchable",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32" or os.geteuid() == 0,
+                reason="needs POSIX permissions that apply to the current user",
+            ),
+        ),
     ],
 )
 def test_legacy_tif_series_rejects_an_input_path_that_is_not_a_directory(tmp_path, kind):
@@ -58,13 +65,21 @@ def test_legacy_tif_series_rejects_an_input_path_that_is_not_a_directory(tmp_pat
     clone = write_pcraster_map(
         tmp_path / "clone.map", np.ones((2, 2)), ValueScale.SCALAR, (0, 1, 0, 2, 0, -1)
     )
-    directory = {"file": clone, "missing": tmp_path / "missing", "below a file": clone / "sub"}[
-        kind
-    ]
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o600)
+    directory = {
+        "file": clone,
+        "missing": tmp_path / "missing",
+        "below a file": clone / "sub",
+        "unsearchable": locked,
+    }[kind]
     model = Tif2pcrTss(str(directory), "etp", str(clone))
 
-    with pytest.raises(chdir_error(directory)):
-        model.initial()
+    try:
+        with pytest.raises(chdir_error(directory)):
+            model.initial()
+    finally:
+        locked.chmod(0o700)
 
 
 @pytest.mark.unit
@@ -91,3 +106,20 @@ def test_legacy_tif_series_keeps_its_directory_when_the_caller_moves(tmp_path, m
     framework.run()
 
     np.testing.assert_array_equal(read_raster(tmp_path / "inputs" / "etp00000.001").array, values)
+
+
+@pytest.mark.unit
+def test_legacy_tif_series_reads_a_directory_whose_name_looks_like_a_pattern(tmp_path):
+    from rubem.preprocessing.tif2pcrtss import Tif2pcrTss
+
+    ensure_gdal_drivers()
+    transform = (0, 1, 0, 2, 0, -1)
+    values = np.array([[1, 2], [3, 4]], np.float32)
+    clone = write_pcraster_map(tmp_path / "clone.map", values, ValueScale.SCALAR, transform)
+    write_geotiff(tmp_path / "basin[1]" / "one.tif", values, transform)
+    write_geotiff(tmp_path / "basin1" / "other.tif", values, transform)
+    model = Tif2pcrTss(str(tmp_path / "basin[1]"), "etp", str(clone))
+
+    model.initial()
+
+    assert [os.path.basename(path) for path in model.Raster_files] == ["one.tif"]
