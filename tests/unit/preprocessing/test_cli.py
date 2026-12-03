@@ -70,3 +70,82 @@ class TestPreprocessCommand:
         assert error.value.code == 1
         assert "cannot be opened as a raster" in captured.err
         assert "Traceback" not in captured.err
+
+    @pytest.mark.unit
+    def test_align_prints_the_written_path(self, tmp_path, capsys, restore_logging):
+        config = write_synthetic_dataset(str(tmp_path))
+        dem = config["RASTERS"]["dem"]
+        out = tmp_path / "aligned"
+        main(["preprocess", "align", dem, "--clone", dem, "-o", str(out)])
+        [target] = out.glob("*.tif")
+        assert capsys.readouterr().out.strip() == str(target)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("missing", ["source", "clone"])
+    def test_align_names_the_missing_crs_option(self, missing, tmp_path, capsys, restore_logging):
+        import numpy as np
+
+        from rubem.preprocessing._io import write_geotiff
+
+        data = np.ones((1, 1))
+        grid = (0, 1, 0, 1, 0, -1)
+        bare = write_geotiff(tmp_path / "bare.tif", data, grid)
+        tagged = write_geotiff(tmp_path / "tagged.tif", data, grid, "EPSG:4326")
+        src, clone = (bare, tagged) if missing == "source" else (tagged, bare)
+        with pytest.raises(SystemExit) as error:
+            main(
+                [
+                    "preprocess",
+                    "align",
+                    str(src),
+                    "--clone",
+                    str(clone),
+                    "-o",
+                    str(tmp_path / "out"),
+                ]
+            )
+        assert error.value.code == 1
+        assert f"--{missing}-crs" in capsys.readouterr().err
+
+    @pytest.mark.unit
+    def test_align_warns_about_interpolation_on_stderr(self, tmp_path, capsys, restore_logging):
+        config = write_synthetic_dataset(str(tmp_path))
+        dem = config["RASTERS"]["dem"]
+        out = tmp_path / "aligned"
+        main(["preprocess", "align", dem, "--clone", dem, "-o", str(out)])
+        captured = capsys.readouterr()
+        assert "Bilinear resampling mixes neighboring source cells" in captured.err
+        assert "mixes" not in captured.out
+
+    @pytest.mark.unit
+    def test_align_asks_for_and_selects_a_band(self, tmp_path, capsys, restore_logging):
+        from osgeo import gdal
+
+        src = tmp_path / "months.tif"
+        dataset = gdal.GetDriverByName("GTiff").Create(str(src), 1, 1, 2, gdal.GDT_Byte)
+        dataset.SetGeoTransform((0, 1, 0, 1, 0, -1))
+        dataset = None
+        out = tmp_path / "out"
+        arguments = ["preprocess", "align", str(src), "--clone", str(src), "-o", str(out)]
+        with pytest.raises(SystemExit) as error:
+            main(arguments)
+        assert error.value.code == 1
+        message = capsys.readouterr().err
+        assert "has 2 bands" in message
+        assert "Check --band." in message
+
+        with pytest.raises(SystemExit) as error:
+            main([*arguments, "--band", "3"])
+        assert error.value.code == 1
+        message = capsys.readouterr().err
+        assert "band 3 does not exist" in message
+        assert "Check --band." in message
+        with pytest.raises(SystemExit) as error:
+            main([*arguments, "--band", "0"])
+        assert error.value.code == 2
+        capsys.readouterr()
+
+        main([*arguments, "--band", "2"])
+        captured = capsys.readouterr()
+        assert captured.out.strip() == str(out / "months_band2.tif")
+        assert "Using only band 2 of" in captured.err

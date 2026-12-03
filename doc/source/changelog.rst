@@ -65,6 +65,7 @@ Added
   and ``delivery-2026-11-03.sha256`` (``prepare.py --hashes``) lists the
   SHA-256 of the files the test compares its inputs with
   (`#356 <https://github.com/LabSid-USP/RUBEM/issues/356>`__).
+- Added ``rubem preprocess align`` to reproject and resample a raster or directory onto the exact clone grid, with value-scale-aware resampling, ``--band`` selection for multi-band sources, a warning when interpolation mixes neighboring cells, and checks for incomplete coverage (`#384 <https://github.com/LabSid-USP/RUBEM/issues/384>`__).
 - Added ``rubem calibrate``: a differential evolution (SciPy) over the free
   calibration parameters, with ``w3`` derived from the other two weights,
   minimizing ``1000 (100 (1 - NSE))^2`` on the station series of one output
@@ -292,6 +293,9 @@ Changed
 Fixed
 `````
 
+- Corrected the Gaussian variogram range in ``rubem preprocess krige`` so
+  interpolation uses the curve fitted to the station data
+  (`#387 <https://github.com/LabSid-USP/RUBEM/issues/387>`__).
 - Fixed the regression test oracle (corrected fixture inputs, structured
   comparators, byte-exact reproduction on a frozen environment).
 - Stopped changing the process working directory during a run; time series
