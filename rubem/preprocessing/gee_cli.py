@@ -78,9 +78,16 @@ def precipitation(ctx: typer.Context, source: str = "chirps"):
 
 
 @app.command("rainy-days")
-def rainy_days(ctx: typer.Context, source: str = "chirps"):
-    """Count wet days and summarize them by calendar month."""
-    _download(ctx, "rainy-days", source=source)
+def rainy_days(
+    ctx: typer.Context,
+    source: str = "chirps",
+    threshold: Annotated[
+        float,
+        typer.Option(help="Positive rainfall threshold for a rainy day (mm/day)."),
+    ] = 0.1,
+):
+    """Count days at or above the threshold and summarize them by calendar month."""
+    _download(ctx, "rainy-days", source=source, threshold=threshold)
 
 
 @app.command()

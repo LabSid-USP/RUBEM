@@ -3,9 +3,11 @@
 import json
 import math
 import operator
+from fractions import Fraction
 from statistics import mean, median
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from rubem.preprocessing.gee_products import build_image, product_info
@@ -90,11 +92,11 @@ def collection(images):
     return result
 
 
-def monthly(variable, images, *, source=None, statistic=None, end="2024-03-01"):
+def monthly(variable, images, *, source=None, statistic=None, end="2024-03-01", **options):
     ee = Mock()
     observations = collection(images)
     ee.ImageCollection.return_value = observations
-    info = product_info(variable, source, statistic)
+    info = product_info(variable, source, statistic, **options)
     image = build_image(ee, variable, info, "region", "2024-02-01", end)
     ee.ImageCollection.assert_called_once_with(info["collection"])
     observations.filterDate.assert_called_once_with("2024-02-01", end)
@@ -124,22 +126,68 @@ def test_sentinel_reduces_ratios_of_each_scene(statistic, expected):
     )
 
 
-@pytest.mark.parametrize(("variable", "expected"), [("precipitation", 0.25), ("rainy-days", 1)])
-def test_chirps_uses_strict_positive_rain_and_requires_all_days(variable, expected):
-    images = [Pixel(0)] * 28 + [Pixel(0.25)]
-    assert monthly(variable, images) == expected
+@pytest.mark.parametrize(("variable", "expected"), [("precipitation", 0.15), ("rainy-days", 1)])
+def test_chirps_counts_days_at_or_above_the_threshold_and_requires_all_days(variable, expected):
+    images = [Pixel(0)] * 27 + [Pixel(0.05), Pixel(0.1)]
+    assert monthly(variable, images) == pytest.approx(expected)
     assert monthly(variable, [Pixel(0)] * 29) == 0
     assert math.isnan(monthly(variable, images[:-1]))
     assert math.isnan(monthly(variable, images[:-1] + [Pixel(math.nan)]))
 
 
+def test_rainy_day_threshold_is_selectable():
+    images = [Pixel(0)] * 26 + [Pixel(0.05), Pixel(0.1), Pixel(1.0)]
+    assert monthly("rainy-days", images, threshold=0.05) == 3
+    assert monthly("rainy-days", images, threshold=1.0) == 1
+    assert monthly("rainy-days", images, threshold=1.5) == 0
+
+
+def test_rainy_day_recipe_records_threshold():
+    info = product_info("rainy-days")
+    assert info["threshold_mm"] == 0.1
+    assert info["formula"] == "sum of days with decoded precipitation >= 0.1 mm"
+    assert product_info("rainy-days", "br-dwgd", threshold=2.5)["threshold_mm"] == 2.5
+    assert "threshold_mm" not in product_info("precipitation")
+
+
+@pytest.mark.parametrize("threshold", [np.float32(0.25), np.int64(1), Fraction(1, 4)])
+def test_numeric_thresholds_are_recorded_as_json_floats(threshold):
+    info = product_info("rainy-days", threshold=threshold)
+    assert type(info["threshold_mm"]) is float
+    assert json.loads(json.dumps(info))["threshold_mm"] == float(threshold)
+
+
 @pytest.mark.parametrize(
-    ("variable", "expected"), [("precipitation", 225.00701844), ("rainy-days", 2)]
+    ("variable", "threshold", "message"),
+    [
+        ("rainy-days", 0, "finite and positive"),
+        ("rainy-days", -1, "finite and positive"),
+        ("rainy-days", math.nan, "finite and positive"),
+        ("rainy-days", math.inf, "finite and positive"),
+        ("rainy-days", True, "finite and positive"),
+        ("rainy-days", "0.1", "finite and positive"),
+        ("precipitation", 0.1, "only be selected for rainy days"),
+    ],
 )
-def test_br_dwgd_unpacks_each_day_and_treats_quantized_zero_as_dry(variable, expected):
+def test_invalid_rainy_day_threshold(variable, threshold, message):
+    with pytest.raises(ValueError, match=message):
+        product_info(variable, threshold=threshold)
+
+
+@pytest.mark.parametrize(
+    ("variable", "options", "expected"),
+    [
+        ("precipitation", {}, 225.00701844),
+        ("rainy-days", {}, 1),
+        ("rainy-days", {"threshold": 0.005}, 2),
+    ],
+)
+def test_br_dwgd_unpacks_each_day_and_treats_quantized_zero_as_dry(variable, options, expected):
     images = [granule(pr=-32767)] * 27 + [granule(pr=-32766), granule(pr=0)]
-    assert monthly(variable, images, source="br-dwgd") == pytest.approx(expected)
-    assert math.isnan(monthly(variable, images[:-1] + [granule(pr=-32768)], source="br-dwgd"))
+    assert monthly(variable, images, source="br-dwgd", **options) == pytest.approx(expected)
+    assert math.isnan(
+        monthly(variable, images[:-1] + [granule(pr=-32768)], source="br-dwgd", **options)
+    )
 
 
 def test_pet_scales_monthly_depth_to_mm():

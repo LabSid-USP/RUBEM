@@ -65,6 +65,7 @@ def test_cli_publishes_monthly_counts_on_clone(
     ]
     record = json.loads((destination / "provenance.json").read_text())
     assert record["recipe"]["collection"] == "UCSB-CHG/CHIRPS/DAILY"
+    assert record["recipe"]["threshold_mm"] == 0.1
     assert record["nodata"] == -9999
     assert record["end_exclusive"] == "2024-02-01"
     assert record["downloaded_utc"].endswith("+00:00")
@@ -223,7 +224,12 @@ def test_downloaded_wind_and_humidity_feed_kp(
             {"source": "sentinel-2", "statistic": "max"},
         ),
         ("precipitation", ["--source", "br-dwgd"], {"source": "br-dwgd"}),
-        ("rainy-days", [], {"source": "chirps"}),
+        ("rainy-days", [], {"source": "chirps", "threshold": 0.1}),
+        (
+            "rainy-days",
+            ["--source", "br-dwgd", "--threshold", "1"],
+            {"source": "br-dwgd", "threshold": 1.0},
+        ),
         ("pet", [], {}),
         ("relative-humidity", [], {}),
         ("wind", [], {}),
@@ -327,3 +333,18 @@ def test_failed_publication_releases_its_directory(tmp_path, monkeypatch):
     with pytest.raises(PreprocessingError, match="Could not publish"):
         gee._publish(staging, destination)
     assert not destination.exists()
+
+
+@pytest.mark.parametrize("threshold", ["0", "-1", "nan", "inf"])
+def test_cli_rejects_a_threshold_that_is_not_positive(
+    threshold, clone, tmp_path, client, capsys, restore_logging
+):
+    output = tmp_path / "series"
+    arguments = ["preprocess", "gee", "--project", "example", "--clone", str(clone)]
+    arguments += ["-o", str(output), "--start", "2024-01-01", "--end", "2024-02-01"]
+    with pytest.raises(SystemExit) as stop:
+        main([*arguments, "rainy-days", "--threshold", threshold])
+    assert stop.value.code == 1
+    assert "finite and positive" in capsys.readouterr().err
+    client.Initialize.assert_not_called()
+    assert not output.exists()
