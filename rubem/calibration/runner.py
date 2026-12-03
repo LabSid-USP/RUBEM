@@ -711,6 +711,8 @@ def _calibrate(
         raise CalibrationError(occupied)
     scratch = temp_dir.resolve()
     for artifact in (
+        population_json,
+        run_directory / PROVENANCE_LOCK,
         provenance_json,
         observed_csv,
         evaluations_csv,
@@ -721,11 +723,10 @@ def _calibrate(
     ):
         if scratch.is_relative_to(artifact.resolve()) or artifact.is_dir():
             raise CalibrationError(f"The output file {artifact} cannot be used as a directory.")
-    for directory in (temp_dir, evaluations_dir):
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-        except OSError as error:
-            raise CalibrationError(f"Cannot create directory {directory}: {error}") from error
+    try:
+        run_directory.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise CalibrationError(f"Cannot create directory {run_directory}: {error}") from error
     try:
         resources.enter_context(lock_provenance(provenance_json))
     except (OSError, ValueError) as error:
@@ -756,6 +757,12 @@ def _calibrate(
                 key=_record_order,
             )
         )
+    # Only the holder of the lock may add directories to the run directory.
+    for directory in (temp_dir, evaluations_dir):
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise CalibrationError(f"Cannot create directory {directory}: {error}") from error
 
     drawn = settings.seed is None and checkpoint is None
     seed = settings.seed

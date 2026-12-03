@@ -24,6 +24,7 @@ import pytest
 from rubem import _deps
 from rubem.api import Model
 from rubem.calibration import runner
+from rubem.calibration._provenance import lock_provenance
 from rubem.calibration._worker import _write_record
 from rubem.calibration.objective import INADMISSIBLE_OBJECTIVE, Series, objective
 from rubem.calibration.parameters import (
@@ -1090,7 +1091,16 @@ class TestFailures:
         assert not dataset.run_dir.exists()
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("filename", ["provenance.json", "observed.csv", "result.json"])
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            "provenance.json",
+            "observed.csv",
+            "result.json",
+            "population.json",
+            ".provenance.json.lock",
+        ],
+    )
     def test_the_temp_directory_cannot_claim_an_output_file(self, dataset, filename):
         with pytest.raises(CalibrationError, match=filename):
             dataset.calibrate(temp_dir=str(dataset.run_dir / filename / "scratch"))
@@ -2411,6 +2421,16 @@ class TestPopulationCheckpoint:
         assert summary["best_objective"] == result.best_objective
         checkpoint = json.loads((dataset.run_dir / "population.json").read_bytes())
         assert checkpoint["generation"] == 2
+
+    @pytest.mark.unit
+    def test_a_resume_refused_by_the_lock_creates_no_directory(self, interrupted_run):
+        dataset, _, _ = interrupted_run
+        scratch = dataset.run_dir / "evaluations" / "scratch.json"
+        with lock_provenance(dataset.run_dir / "provenance.json"):
+            with pytest.raises(CalibrationError, match="Cannot lock"):
+                dataset.calibrate(**_checkpoint_overrides(resume=True, temp_dir=str(scratch)))
+
+        assert not scratch.exists()
 
     @pytest.mark.unit
     def test_resume_retries_a_locked_evaluation_table(self, interrupted_run, monkeypatch):
