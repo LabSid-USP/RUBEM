@@ -11,7 +11,10 @@ from typing import Annotated
 import typer
 
 app = typer.Typer(
-    help="Prepare model inputs: inspect and convert rasters, build series, interpolate stations.",
+    help=(
+        "Prepare model inputs: inspect, align and convert rasters, build series, "
+        "interpolate stations."
+    ),
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
 )
@@ -363,6 +366,83 @@ def kp_command(
             first_step=first_step,
             nodata=nodata,
         )
+
+    for path in _run(operation):
+        print(path)
+
+
+@app.command("align")
+def align_command(
+    input_path: Annotated[
+        Path,
+        typer.Argument(
+            exists=True, help="One raster or a directory of .tif, .tiff and .map files."
+        ),
+    ],
+    clone: Annotated[
+        Path,
+        typer.Option(
+            "--clone", exists=True, dir_okay=False, help="Raster defining the output grid."
+        ),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "-o", "--output-dir", file_okay=False, help="Directory for the aligned GeoTIFFs."
+        ),
+    ],
+    value_scale: Annotated[
+        str | None,
+        typer.Option(
+            "--value-scale",
+            help="Scalar, directional, nominal, ordinal or boolean (lowercase). Defaults to the PCRaster tag or scalar.",
+        ),
+    ] = None,
+    resampling: Annotated[
+        str | None,
+        typer.Option(
+            "--resampling",
+            help="nearest, mode, bilinear, cubic or average. Defaults to bilinear for scalar and nearest otherwise.",
+        ),
+    ] = None,
+    source_crs: Annotated[
+        str | None,
+        typer.Option("--source-crs", help="Supply a missing source CRS, e.g. EPSG:4326."),
+    ] = None,
+    clone_crs: Annotated[
+        str | None, typer.Option("--clone-crs", help="Supply a missing clone CRS.")
+    ] = None,
+    band: Annotated[
+        int | None,
+        typer.Option(
+            "--band",
+            min=1,
+            help="Band to align, required for multi-band rasters. Adds _bandN to the output names.",
+        ),
+    ] = None,
+) -> None:
+    """Reproject and resample rasters onto the clone grid."""
+    from .._deps import require_runtime_deps
+
+    require_runtime_deps()
+    from ._io import ValueScale
+    from .alignment import AlignmentArgumentError, align
+
+    def operation():
+        try:
+            return align(
+                input_path,
+                clone,
+                output_dir,
+                value_scale=ValueScale(value_scale) if value_scale is not None else None,
+                resampling=resampling,
+                source_crs=source_crs,
+                clone_crs=clone_crs,
+                band=band,
+            )
+        except AlignmentArgumentError as error:
+            option = "--" + error.parameter.replace("_", "-")
+            raise ValueError(f"{error} Check {option}.") from error
 
     for path in _run(operation):
         print(path)
