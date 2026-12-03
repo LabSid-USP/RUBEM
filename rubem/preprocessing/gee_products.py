@@ -11,8 +11,8 @@ _SOURCES = {
     "precipitation": ("chirps", "br-dwgd"),
     "rainy-days": ("chirps", "br-dwgd"),
     "pet": ("terraclimate",),
-    "relative-humidity": ("fldas",),
-    "wind": ("era5-land",),
+    "relative-humidity": ("fldas", "br-dwgd"),
+    "wind": ("era5-land", "br-dwgd"),
     "dem": ("srtm", "glo30"),
     "soil": ("asset",),
 }
@@ -30,6 +30,14 @@ _DATASETS = {
     ),
     "srtm": ("USGS/SRTMGL1_003", ["elevation"]),
     "glo30": ("COPERNICUS/DEM/GLO30_2024_1", ["DEM"]),
+}
+
+# BR-DWGD keeps every daily variable as a band of one collection.
+_BR_DWGD_BANDS = {
+    "precipitation": "pr",
+    "rainy-days": "pr",
+    "wind": "u2",
+    "relative-humidity": "RH",
 }
 
 _UNITS = {
@@ -78,6 +86,8 @@ def product_info(variable, source=None, statistic=None, asset=None, threshold=No
         if asset is not None:
             raise PreprocessingError("An asset ID can only be supplied for soil.")
         collection, bands = _DATASETS[source]
+        if source == "br-dwgd":
+            bands = [_BR_DWGD_BANDS[variable]]
 
     info = dict(
         variable=variable,
@@ -126,6 +136,21 @@ def product_info(variable, source=None, statistic=None, asset=None, threshold=No
             info["formula"] = f"sum of days with decoded precipitation >= {threshold} mm"
     elif variable == "pet":
         info.update(statistic="monthly source image", scale_factor=0.1)
+    elif source == "br-dwgd":  # daily 2 m wind speed or relative humidity
+        band = bands[0]
+        info.update(
+            statistic="mean of the daily values",
+            scale_factor=f"BAND_{band}_MULT property of each image",
+            offset=f"BAND_{band}_ADD property of each image",
+        )
+        info["masks"].extend(
+            [
+                f"decoded {band} >= -0.5 * BAND_{band}_MULT (drops the packed fill value)",
+                "every day in the requested window has a valid value",
+            ]
+        )
+        if variable == "wind":
+            info["wind_height_m"] = 2
     elif variable == "wind":
         info.update(
             statistic="mean of the hourly wind speeds",
@@ -165,6 +190,14 @@ def _decode_br_dwgd(image, info):
     return decoded.where(raw.eq(info["packed_zero"]), 0).updateMask(raw.gte(info["packed_zero"]))
 
 
+def _decode_br_dwgd_daily(ee, image, band):
+    # u2 and RH are packed with a scale and offset stored on each image. Neither
+    # quantity is negative: a value below minus half a step is the fill value.
+    step = ee.Number(image.get(f"BAND_{band}_MULT"))
+    decoded = image.select(band).multiply(step).add(ee.Number(image.get(f"BAND_{band}_ADD")))
+    return decoded.updateMask(decoded.gte(step.multiply(-0.5)))
+
+
 def _relative_humidity(image):
     temperature = image.select("Tair_f_tavg")
     pressure = image.select("Psurf_f_tavg")
@@ -202,7 +235,9 @@ def build_image(ee, variable, info, region, start=None, end=None):
         collection = collection.filterDate(start, end)
     if source == "sentinel-2":
         collection = collection.filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 30))
-    single_monthly_image = variable in {"pet", "relative-humidity"}
+    single_monthly_image = variable == "pet" or (
+        variable == "relative-humidity" and source == "fldas"
+    )
     count = collection.limit(2 if single_monthly_image else 1).size().getInfo()
     if not count:
         period = "" if static else f" in [{start}, {end})"
@@ -230,6 +265,11 @@ def build_image(ee, variable, info, region, start=None, end=None):
         image = daily.sum().updateMask(complete)
     elif variable == "pet":
         image = collection.first().select("pet").multiply(info["scale_factor"])
+    elif source == "br-dwgd":  # daily u2 or RH
+        band = info["bands"][0]
+        daily = collection.map(lambda image: _decode_br_dwgd_daily(ee, image, band))
+        days = (date.fromisoformat(end) - date.fromisoformat(start)).days
+        image = daily.mean().updateMask(daily.count().eq(days))
     elif variable == "relative-humidity":
         image = _relative_humidity(collection.first())
     elif variable == "wind":

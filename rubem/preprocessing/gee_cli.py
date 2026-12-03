@@ -97,15 +97,15 @@ def pet(ctx: typer.Context):
 
 
 @app.command("relative-humidity")
-def relative_humidity(ctx: typer.Context):
-    """Monthly FLDAS relative humidity in percent."""
-    _download(ctx, "relative-humidity")
+def relative_humidity(ctx: typer.Context, source: str = "fldas"):
+    """Monthly relative humidity in percent from fldas or br-dwgd."""
+    _download(ctx, "relative-humidity", source=source)
 
 
 @app.command()
-def wind(ctx: typer.Context):
-    """Monthly ERA5-Land wind speed adjusted to 2 m for the kp command."""
-    _download(ctx, "wind")
+def wind(ctx: typer.Context, source: str = "era5-land"):
+    """Monthly 2 m wind speed from era5-land (adjusted from 10 m) or br-dwgd."""
+    _download(ctx, "wind", source=source)
 
 
 @app.command()
