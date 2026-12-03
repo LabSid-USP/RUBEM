@@ -29,7 +29,11 @@ import numpy as np
 
 from .._deps import groundwater_deps_message, missing_groundwater_deps, missing_runtime_deps
 from ..configuration._problems import Problem
-from ..configuration.modflow_configuration import ConductivityLookup, transform_paths
+from ..configuration.modflow_configuration import (
+    STORAGE_READ,
+    ConductivityLookup,
+    transform_paths,
+)
 from ..file._readers import FieldScale, is_geotiff, read_field, set_clone
 from .lookup_tables import LookupTableError, _table_value, read_lookup_table
 
@@ -122,6 +126,11 @@ def _read_files(settings: ModflowSettings) -> list[str]:
             document.pop(package)
     if not settings.coupling.dynamic_root_depth.enabled:
         document.pop("coupling")
+    for item, layer in zip(document["layers"], settings.layers, strict=True):
+        read = () if settings.dis.steady_state else STORAGE_READ[layer.laycon]
+        for key in ("specific_storage", "specific_yield"):
+            if key not in read:
+                item.pop(key, None)
     files: list[str] = []
 
     def collect(path: str) -> str:
@@ -370,8 +379,7 @@ class _ContentChecks:
         ]
         if not self.settings.dis.steady_state:
             properties += [
-                ("specific storage", item.specific_storage),
-                ("specific yield", item.specific_yield),
+                (key.replace("_", " "), getattr(item, key)) for key in STORAGE_READ[item.laycon]
             ]
         for name, source in properties:
             if isinstance(source, ConductivityLookup):

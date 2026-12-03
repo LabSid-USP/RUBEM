@@ -25,7 +25,8 @@ Added
   top layer, wetting on layers that are not ``LAYCON`` 1 or 3 and a transient
   layer without the storage its type reads, and the validation checks the
   geometry, the heads against the bottoms and the no-data markers, the
-  physical ranges of conductivity and storage maps, Float32 conductivity
+  physical ranges of conductivity maps and of the storage maps each layer
+  type reads (only those files must exist), Float32 conductivity
   table values, WETDRY rasters and finite, non-negative package conductances. It
   reports river cells whose bed lies outside their layer and
   blocks, even with ``-s``, a missing input file or a missing MODFLOW runtime

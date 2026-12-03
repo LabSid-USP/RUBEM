@@ -805,8 +805,11 @@ Before every coupled run
 
 Always, even with ``-s``, and blocking: every file the coupled run reads
 exists and is not empty (the files of a disabled package, of disabled wetting
-and of a disabled root-depth coupling are not read, so not checked), and the
-MODFLOW runtime is available (see `Requirements`_).
+and of a disabled root-depth coupling are not read, so not checked, and neither
+are the storage rasters the run does not read: none in a steady-state run, the
+specific storage of a ``LAYCON`` 1 layer and the specific yield of a
+``LAYCON`` 0 layer), and the MODFLOW runtime is available (see
+`Requirements`_).
 
 With the validation of the inputs, which ``-s`` skips, the content is checked.
 Blocking:
@@ -816,8 +819,8 @@ Blocking:
 - the model top or a bottom missing on a column active in any layer, or a
   bottom not strictly below the top of its layer there (the message names the
   layer and the first row and column);
-- an initial head, conductivity or (in a transient run) storage raster
-  missing on an active cell of its layer;
+- an initial head, conductivity or (in a transient run, the storage its
+  ``LAYCON`` reads) storage raster missing on an active cell of its layer;
 - a conductivity that is not positive, a negative confined storage
   coefficient, or a specific yield outside ``[0, 1]`` on an active cell;
 - an initial head below the layer bottom in every active cell of the layer;

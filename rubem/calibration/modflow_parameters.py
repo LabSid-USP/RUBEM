@@ -34,7 +34,11 @@ from pathlib import Path
 import numpy as np
 
 from .._paths import PathInput, as_path
-from ..configuration.modflow_configuration import ConductivityLookup, ModflowSettings
+from ..configuration.modflow_configuration import (
+    STORAGE_READ,
+    ConductivityLookup,
+    ModflowSettings,
+)
 from ..validation.lookup_tables import (
     _NUMBER,
     _canonical,
@@ -44,14 +48,6 @@ from ..validation.lookup_tables import (
 
 MODFLOW_PREFIX = "modflow."
 """The prefix of every MODFLOW parameter name."""
-
-_STORAGE_READ = {
-    0: ("specific_storage",),
-    1: ("specific_yield",),
-    2: ("specific_yield", "specific_storage"),
-    3: ("specific_yield", "specific_storage"),
-}
-"""The storage keys the run reads for each LAYCON of a transient run."""
 
 
 @dataclass(frozen=True)
@@ -203,7 +199,7 @@ def catalog(settings: ModflowSettings) -> ModflowCatalog:
     transient = not settings.dis.steady_state
     for number, layer in enumerate(settings.layers, start=1):
         prefix = f"{MODFLOW_PREFIX}layers.{number}"
-        for key in _STORAGE_READ[layer.laycon] if transient else ():
+        for key in STORAGE_READ[layer.laycon] if transient else ():
             value = getattr(layer, key)
             if isinstance(value, float | int):
                 values[f"{prefix}.{key}"] = float(value)

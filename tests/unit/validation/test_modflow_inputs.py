@@ -167,6 +167,38 @@ class TestFiles:
         assert check(config) == []
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "steady_state, layer, key",
+        [
+            # Layer 1 has LAYCON 1, whose two storage sources are the specific yield.
+            (False, 0, "specific_storage"),
+            (True, 1, "specific_storage"),
+            (True, 1, "specific_yield"),
+        ],
+    )
+    def test_the_storage_files_the_run_does_not_read_are_not_checked(
+        self, config, steady_state, layer, key
+    ):
+        config["MODFLOW"]["dis"] = {"steady_state": steady_state}
+        config["MODFLOW"]["layers"][layer][key] = sibling(config, "absent.map")
+
+        assert check(config) == []
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "layer, key", [(0, "specific_yield"), (1, "specific_storage"), (1, "specific_yield")]
+    )
+    def test_the_storage_files_a_transient_run_reads_are_checked(self, config, layer, key):
+        missing = sibling(config, "absent.map")
+        config["MODFLOW"]["layers"][layer][key] = missing
+
+        problems = check(config)
+
+        assert [(p.description, p.blocking, Path(p.file)) for p in problems] == [
+            ("MODFLOW input file does not exist.", True, Path(missing))
+        ]
+
+    @pytest.mark.unit
     def test_the_content_is_not_read_when_a_file_is_missing(self, config):
         config["MODFLOW"]["top"] = sibling(config, "absent.map")
         write_grid_map(config["MODFLOW"]["layers"][0]["boundary"], 7, nominal=True)
@@ -485,6 +517,19 @@ class TestLayerValues:
         assert problems[0].description == (
             f"MODFLOW {label} of layer 2 (layer2) has missing values on active cells."
         )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("steady_state, layer", [(False, 0), (True, 1)])
+    def test_the_content_of_a_storage_raster_the_run_does_not_read_is_not_checked(
+        self, config, steady_state, layer
+    ):
+        """Layer 1 has LAYCON 1 and reads no specific storage; a steady run reads none."""
+        path = sibling(config, "unused_storage.map")
+        write_grid_map(path, grid(-0.1, at=ROW_2_COLUMN_3, value=NAN))
+        config["MODFLOW"]["dis"] = {"steady_state": steady_state}
+        config["MODFLOW"]["layers"][layer]["specific_storage"] = path
+
+        assert check(config) == []
 
     @pytest.mark.unit
     def test_a_head_below_the_bottom_in_every_active_cell_is_blocking(self, config):

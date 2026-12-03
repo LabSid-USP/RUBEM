@@ -43,6 +43,15 @@ units digit (LAYCON) the layer type: 0 confined, 1 unconfined (top layer only),
 WETTING_LAYCONS = (1, 3)
 """LAYCON values for which BCF reads a WETDRY array."""
 
+STORAGE_READ = {
+    0: ("specific_storage",),
+    1: ("specific_yield",),
+    2: ("specific_yield", "specific_storage"),
+    3: ("specific_yield", "specific_storage"),
+}
+"""The storage keys a transient run reads for each LAYCON (BCF ``Sf1`` and
+``Sf2``); a steady-state run reads none."""
+
 MAX_LAYERS = 9
 """Most layers a section may list: the per-layer output prefixes (``mfh<n>``)
 are followed by the zero-padded step, so ``mfh1`` and ``mfh10`` would give the
@@ -355,17 +364,11 @@ class ModflowSettings(_Strict):
                     "a steady-state period has no storage flow."
                 ]
             return []
-        required = {
-            0: ("specific_storage",),
-            1: ("specific_yield",),
-            2: ("specific_storage", "specific_yield"),
-            3: ("specific_storage", "specific_yield"),
-        }
         return [
             f"layer {number} ({item.name}) has LAYCON {item.laycon} and a transient run "
             f"needs its '{key}'."
             for number, item in enumerate(self.layers, start=1)
-            for key in required[item.laycon]
+            for key in STORAGE_READ[item.laycon]
             if getattr(item, key) is None
         ]
 
