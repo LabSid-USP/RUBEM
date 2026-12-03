@@ -21,10 +21,11 @@ subcommand, for example ``rubem preprocess tif2map --help``, to see its
 arguments and options.
 
 The commands that write series (``tif2mapseries``, ``mapseries2tif``, ``krige``
-and ``kp``) remove any previous :file:`manifest.csv` in the output directory
-before writing the first member. They write a new manifest with source and
-target columns after all members have been processed. If validation fails
-before writing starts, an earlier manifest may still be present.
+and ``kp``) and ``align`` with a directory input remove any previous
+:file:`manifest.csv` in the output directory before writing the first member.
+They write a new manifest with source and target columns after all members
+have been processed. If validation fails before writing starts, an earlier
+manifest may still be present.
 
 info
 ----
@@ -239,3 +240,64 @@ provides one, rather than the model domain, which can include zero-filled
 cells. The tool reads only cell values and the declared no-data value, not
 GDAL mask bands. Do not declare ``0`` as the no-data value of the wind speed
 series, because calm cells within the coverage would become missing.
+
+align
+-----
+
+Use ``rubem preprocess align`` to put a source raster on the clone's coordinate reference system (CRS), origin, pixel size, and dimensions. The clone may be a north-up GeoTIFF or PCRaster map. Its cells define the grid, including cells where the clone has missing data.
+
+.. code-block:: console
+
+    rubem preprocess align soil.tif --clone clone.map --clone-crs EPSG:31983 --value-scale nominal -o aligned
+    rubem preprocess tif2map aligned/soil.tif --value-scale nominal -o maps
+
+    rubem preprocess align rainfall/ --clone clone.tif --resampling average -o rainfall_aligned
+    rubem preprocess tif2mapseries rainfall_aligned --clone clone.tif --prefix rain -o maps
+
+Python callers can use the same operation directly. The return value is the list of GeoTIFF paths written, in input order.
+
+.. code-block:: python
+
+    from rubem.preprocessing.alignment import align
+
+    rainfall_files = align("rainfall", "clone.tif", "rainfall_aligned", resampling="average")
+
+Use the CRS that describes the clone's existing coordinates. ``--clone-crs`` and ``--source-crs`` supply missing metadata. When both inputs have a CRS, the source is reprojected as needed. When neither has a CRS, the tool assumes the same local coordinate system. If only one has a CRS, supply the missing one.
+
+Set ``--value-scale`` for untagged class rasters. A PCRaster value-scale tag supplies the default when present. A tag that RUBEM does not recognize, such as ``VS_NOTDETERMINED``, needs ``--value-scale``. Other sources default to ``scalar``.
+
+- Scalar values default to ``bilinear``. Use ``average`` to aggregate continuous observations onto coarser cells, or choose ``cubic``, ``nearest``, or ``mode``.
+- Boolean, nominal, ordinal, and directional values default to ``nearest`` and also accept ``mode``. Both methods select existing values.
+- Derive an LDD from the aligned DEM. The command refuses to resample drainage directions.
+
+Interpolation mixes neighboring cells
+"""""""""""""""""""""""""""""""""""""
+
+``bilinear``, the default for scalar data, ``cubic``, and ``average`` compute an aligned cell from several source cells. Check that this is what you want for your dataset. A source that stores missing values as an ordinary number, such as 0 over the sea, has those values mixed into valid cells, for example along a coast. The altered values no longer equal the marker, so they cannot be masked afterwards. The command logs a warning whenever it uses one of these methods.
+
+Before aligning, declare the marker as the no-data value or mask those cells; GDAL then leaves them out of the interpolation. For a source that uses 0 only to mark missing data:
+
+.. code-block:: console
+
+    gdal_translate -a_nodata 0 humidity.tif humidity_nodata.tif
+    rubem preprocess align humidity_nodata.tif --clone clone.tif -o aligned
+
+Otherwise, use ``--resampling nearest``, which copies the value of one source cell instead of mixing several.
+
+Multi-band sources
+""""""""""""""""""
+
+Alignment works on one band at a time. A multi-band raster, such as an Earth Engine export with one band per month, needs ``--band N`` (``band=N`` in Python), counting from 1:
+
+.. code-block:: console
+
+    rubem preprocess align humidity.tif --clone clone.tif --band 3 -o aligned
+
+This writes ``aligned/humidity_band3.tif`` and logs a warning with the band number, its description when it has one, and the number of bands left out. Confirm that it is the data you intended. With a directory input, the same band number is taken from every file; use one output directory per band, because ``manifest.csv`` lists only the last run and ``tif2mapseries`` takes every GeoTIFF in a directory. You can instead extract the band first with ``gdal_translate -b 3 humidity.tif humidity_03.tif``.
+
+Inputs and outputs
+""""""""""""""""""
+
+Inputs need an affine transform. Unpack bands with a scale or offset before alignment. Each source must cover the clone grid. The command rejects incomplete coverage and excludes source no-data and masked samples from resampling.
+
+A directory contributes its ``.tif``, ``.tiff``, and ``.map`` files in natural order. Each output is a GeoTIFF named after its source stem, followed by ``_bandN`` when ``--band`` is given. Use a separate output directory. Each file is replaced atomically after geometry verification, and a directory run writes ``manifest.csv`` once every input succeeds. A rerun replaces only the outputs of its own inputs; remove the files of earlier runs first, because ``tif2mapseries`` converts every GeoTIFF in the directory.
