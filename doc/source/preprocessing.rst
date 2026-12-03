@@ -465,7 +465,10 @@ the model table path followed by the inspection CSV path:
 
 A day counts when its total reaches the positive ``--threshold`` in mm/day. The default,
 0.1 mm/day, counts every day with measurable rainfall and reproduces the monthly
-rainy-day count (``NumDiasDeChuva``) of ANA HidroWeb station records.
+rainy-day count (``NumDiasDeChuva``) of ANA HidroWeb station records. A value up to
+one part in a million below the threshold also counts, so that a
+reading at the threshold stored as float32 or packed with a scale and offset
+stays rainy.
 Within the inclusive period, the command counts rainy days separately for
 each station, year and month. By default it uses only complete months.
 With ``--max-missing 0.10``, it accepts a month with at most 10% missing
@@ -500,5 +503,7 @@ raster is a missing day for every cell, and a no-data or masked value is a
 missing day for its cell. ``--max-missing`` applies to each cell and month.
 For each calendar month, the cells with eligible years enter the mean with
 equal weight. The companion ``rainy_days_cells.csv`` summarizes each month
-with the number of those cells and the mean, minimum and maximum of their
-rainy days.
+with the number of active cells, the number of those with eligible years,
+and the mean, minimum and maximum of their rainy days. Neither output may replace a file of the clone, such as its
+external mask, or be written into the daily directory as a GeoTIFF or under
+a name that starts with a date, as the rasters and their sidecar files do.

@@ -165,6 +165,22 @@ def test_default_threshold_counts_a_tenth_of_a_millimetre(tmp_path):
     assert model_means(output) == dict.fromkeys(range(1, 13), 1.0)
 
 
+def test_missing_source_or_clone_is_reported_as_missing(tmp_path):
+    with pytest.raises(FileNotFoundError, match="Input not found"):
+        build_rainy_days(tmp_path / "grids", tmp_path / "table.txt", clone=tmp_path / "clone.map")
+    (tmp_path / "grids").mkdir()
+    with pytest.raises(FileNotFoundError, match="Raster not found"):
+        build_rainy_days(tmp_path / "grids", tmp_path / "table.txt", clone=tmp_path / "clone.map")
+
+
+def test_output_under_a_file_is_rejected_before_reading_input(tmp_path):
+    source = tmp_path / "precip.csv"
+    source.write_text("not a station csv\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="not a directory"):
+        build_rainy_days(source, source / "rainydays.txt")
+
+
 @pytest.mark.parametrize(
     ("body", "extra", "diagnostic"),
     [

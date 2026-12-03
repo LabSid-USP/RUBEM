@@ -6,19 +6,26 @@ import csv
 import math
 from calendar import monthrange
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import date
 from pathlib import Path
 from statistics import fmean
+
+import numpy as np
 
 from .._deps import require_runtime_deps
 from .._paths import PathInput, as_path
 from ._io import AtomicOutput
 from .rainy_days_stations import station_observations
 
+# A reading this close below the threshold still reaches it. Binary rounding of
+# float32 storage or of a packed scale and offset can leave a value at the
+# threshold a few units in the last place short of it.
+_THRESHOLD_TOLERANCE = 1e-6
+
 
 def _station_means(
-    observations: Iterable[tuple[date, str, float | None]], threshold: float, max_missing: float
+    observations: Iterable[tuple[date, str, float | None]], cutoff: float, max_missing: float
 ) -> dict[str, dict[int, float]]:
     days_by_month: dict[tuple[str, int, int], dict[int, bool | None]] = defaultdict(dict)
     for day, station, precipitation in observations:
@@ -32,7 +39,7 @@ def _station_means(
                 f"Precipitation for station {station!r} on {day} must be finite and nonnegative, "
                 f"got {precipitation}."
             )
-        days[day.day] = None if precipitation is None else precipitation >= threshold
+        days[day.day] = None if precipitation is None else precipitation >= cutoff
 
     counts: dict[str, dict[int, list[int]]] = {}
     for (station, year, month), days in days_by_month.items():
@@ -48,7 +55,7 @@ def _station_means(
     }
 
 
-def _monthly_means(values_by_month: dict[int, Sequence[float]]) -> dict[int, float]:
+def _monthly_means(values_by_month: Mapping[int, Collection[float]]) -> dict[int, float]:
     """Average the station or cell means of each calendar month with equal weight."""
     means = {}
     missing, zero = [], []
@@ -92,6 +99,9 @@ def _check_outputs(output: Path, inspection: Path, inputs: Iterable[Path]) -> No
     for target in (output, inspection):
         if target.exists() and not target.is_file():
             raise ValueError(f"The output path must be a regular file: {target}")
+        ancestor = next(parent for parent in target.parents if parent.exists())
+        if not ancestor.is_dir():
+            raise ValueError(f"Cannot create {target}: {ancestor} is not a directory.")
     for target in (output, inspection):
         if target.exists() and any(path.exists() and target.samefile(path) for path in inputs):
             raise ValueError(f"Output {target} would overwrite an input file.")
@@ -128,7 +138,9 @@ def build_rainy_days(
 ) -> tuple[Path, Path]:
     """Build the model and inspection tables from a station CSV or directory of daily grids.
 
-    A day counts as rainy at or above the threshold in mm/day. Rainy days are
+    A day counts as rainy at or above the threshold in mm/day, or within one
+    part in a million below it, which absorbs the rounding of float32 or packed
+    raster values. Rainy days are
     counted at each station, or at each active clone cell of gridded input, per
     year and month. Missing dates and values count toward the missing fraction
     of a full calendar month, and an eligible month contributes its observed
@@ -139,10 +151,14 @@ def build_rainy_days(
     selects whole years inclusively. Return the lookup and inspection paths.
     The inspection CSV defaults to ``<output stem>_stations.csv`` with each
     station's monthly means, or ``<output stem>_cells.csv`` with a monthly
-    summary over the cells for gridded input.
+    summary over the cells for gridded input: the active clone cells, those
+    with eligible years, and the mean, minimum and maximum of their means.
     """
     _check_parameters(threshold, max_missing, period)
+    cutoff = threshold * (1 - _THRESHOLD_TOLERANCE)
     source, output = as_path(source), as_path(output)
+    if not source.exists():
+        raise FileNotFoundError(f"Input not found: {source}")
     gridded = source.is_dir()
     if inspection is not None:
         inspection = as_path(inspection)
@@ -155,25 +171,26 @@ def build_rainy_days(
         if delimiter != ";":
             raise ValueError("A custom delimiter applies only to station CSV input.")
         require_runtime_deps()
-        from .conversions import TIFF_SUFFIXES
-        from .rainy_days_grid import grid_cell_means
+        from .rainy_days_grid import check_outputs_outside_inputs, daily_inputs, grid_cell_means
 
         clone = as_path(clone)
-        inputs = (clone, *(p for p in source.iterdir() if p.suffix.lower() in TIFF_SUFFIXES))
+        inputs = (clone, *daily_inputs(source))
         _check_outputs(output.resolve(), inspection.resolve(), inputs)
-        cell_means = grid_cell_means(source, clone, threshold, max_missing, period)
-        means = _monthly_means({month: cells.tolist() for month, cells in cell_means.items()})
-        header = ("month", "cells", "rainy_days", "minimum", "maximum")
-        rows = [
-            (month, cells.size, means[month], float(cells.min()), float(cells.max()))
-            for month, cells in cell_means.items()
-        ]
+        check_outputs_outside_inputs(source, clone, (output.resolve(), inspection.resolve()))
+        cell_means = grid_cell_means(source, clone, cutoff, max_missing, period)
+        covered = {month: cells[~np.isnan(cells)] for month, cells in cell_means.items()}
+        means = _monthly_means(covered)
+        header = ("month", "active_cells", "covered_cells", "rainy_days", "minimum", "maximum")
+        rows = []
+        for month, cells in covered.items():
+            extremes = float(cells.min()), float(cells.max())
+            rows.append((month, cell_means[month].size, cells.size, means[month], *extremes))
     else:
         if clone is not None:
             raise ValueError("A clone applies only to a directory of daily GeoTIFFs.")
         _check_outputs(output.resolve(), inspection.resolve(), (source,))
         observations = station_observations(source, delimiter, period)
-        station_means = _station_means(observations, threshold, max_missing)
+        station_means = _station_means(observations, cutoff, max_missing)
         means = _monthly_means(
             {
                 month: [months[month] for months in station_means.values() if month in months]

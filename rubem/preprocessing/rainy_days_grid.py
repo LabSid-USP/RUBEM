@@ -2,6 +2,7 @@
 
 import logging
 from calendar import monthrange
+from collections.abc import Iterable
 from dataclasses import replace
 from datetime import date
 from itertools import groupby
@@ -10,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from .._paths import PathInput, as_path
-from ._io import PreprocessingError, RasterData, check_same_geometry, read_raster
+from ._io import PreprocessingError, RasterData, _gdal, check_same_geometry, read_raster
 from .conversions import TIFF_SUFFIXES
 
 
@@ -36,6 +37,56 @@ def _daily_files(directory: Path, clone: Path, period: tuple[int, int] | None) -
     return days
 
 
+def _names_a_day(name: str) -> bool:
+    """Whether a file name starts with a date, as the daily rasters and their sidecars do."""
+    prefix = name[:10]
+    try:
+        return date.fromisoformat(prefix).isoformat() == prefix
+    except ValueError:
+        return False
+
+
+def daily_inputs(directory: PathInput) -> list[Path]:
+    """Return the GeoTIFFs and date-named files, such as sidecars, of the daily directory."""
+    return [
+        path
+        for path in as_path(directory).iterdir()
+        if path.suffix.lower() in TIFF_SUFFIXES or _names_a_day(path.name)
+    ]
+
+
+def check_outputs_outside_inputs(
+    directory: PathInput, clone: PathInput, outputs: Iterable[Path]
+) -> None:
+    """Reject outputs that would replace a clone file or join the daily raster series.
+
+    The clone's files are those GDAL reads with it, such as an external mask or
+    an auxiliary metadata file. In the daily directory, an output may neither
+    be a GeoTIFF nor start with a date, as the rasters and their sidecars do.
+    """
+    clone = as_path(clone)
+    if not clone.is_file():
+        raise FileNotFoundError(f"Raster not found: {clone}")
+    gdal = _gdal()
+    try:
+        dataset = gdal.OpenEx(str(clone), gdal.OF_RASTER)
+    except RuntimeError as e:
+        raise PreprocessingError(f"{clone} cannot be opened as a raster: {e}") from e
+    clone_files = {Path(name).resolve() for name in dataset.GetFileList() or ()}
+    dataset = None
+    directory = as_path(directory).resolve()
+    for output in (as_path(path).resolve() for path in outputs):
+        if output in clone_files:
+            raise PreprocessingError(f"Output {output} would overwrite a file of the clone.")
+        if output.parent == directory and (
+            output.suffix.lower() in TIFF_SUFFIXES or _names_a_day(output.name)
+        ):
+            raise PreprocessingError(
+                f"Output {output} would join the daily rasters: choose a name that is neither "
+                "a GeoTIFF nor starts with a date, or another directory."
+            )
+
+
 def _active_cells(clone: RasterData) -> np.ndarray:
     defined = clone.mask()
     if (defined & (clone.array != 0) & (clone.array != 1)).any():
@@ -49,17 +100,18 @@ def _active_cells(clone: RasterData) -> np.ndarray:
 def grid_cell_means(
     directory: PathInput,
     clone: PathInput,
-    threshold: float,
+    cutoff: float,
     max_missing: float,
     period: tuple[int, int] | None = None,
 ) -> dict[int, np.ndarray]:
     """Return, for each calendar month, the mean rainy days of each active cell.
 
     Each active clone cell is counted as a station would be: a valid value at or
-    above the threshold is a rainy day, and an absent raster or an invalid cell
+    above the cutoff in mm/day is a rainy day, and an absent raster or an invalid cell
     is a missing day of that cell. A cell-month enters the mean of its calendar
     month only with at least one observed day and a missing fraction of at most
-    ``max_missing``. Each array holds the cells with at least one eligible year.
+    ``max_missing``. Each array has one value per active cell, in row-major
+    order, and NaN for a cell without eligible years in that month.
     """
     if period and period[0] > period[1]:
         raise PreprocessingError("The period must give the first year before the last.")
@@ -73,8 +125,8 @@ def grid_cell_means(
 
     months = groupby(sorted(days.items()), key=lambda item: (item[0].year, item[0].month))
     for (year, month), group in months:
-        rainy = np.zeros(cells, dtype=np.int64)
-        observed = np.zeros(cells, dtype=np.int64)
+        rainy = np.zeros(cells, dtype=np.int32)
+        observed = np.zeros(cells, dtype=np.int32)
         for _, path in group:
             raster = read_raster(path, physical_values=True)
             check_same_geometry(reference, raster, "Rainy days")
@@ -91,14 +143,11 @@ def grid_cell_means(
                     "%s has no valid catchment cells and counts as missing.", path
                 )
             observed += valid
-            rainy += valid & (values >= threshold)
+            rainy += valid & (values >= cutoff)
         length = monthrange(year, month)[1]
         eligible = (observed > 0) & ((length - observed) / length <= max_missing)
         totals[month - 1] += np.where(eligible, rainy, 0)
         years[month - 1] += eligible
 
-    means = {}
-    for month in range(1, 13):
-        covered = years[month - 1] > 0
-        means[month] = totals[month - 1, covered] / years[month - 1, covered]
-    return means
+    with np.errstate(invalid="ignore"):
+        return {month: totals[month - 1] / years[month - 1] for month in range(1, 13)}

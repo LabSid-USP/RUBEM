@@ -1,3 +1,4 @@
+import csv
 import logging
 from datetime import date, timedelta
 
@@ -19,10 +20,11 @@ def raster(path, values, crs=""):
     return write_geotiff(path, np.array(values, dtype=np.float32), TRANSFORM, crs, nodata=-9999)
 
 
-def means(directory, clone, threshold=1.0, max_missing=1.0, period=None):
-    """Return the per-cell means of the covered months as lists."""
-    result = grid_cell_means(directory, clone, threshold, max_missing, period)
-    return {month: cells.tolist() for month, cells in result.items() if cells.size}
+def means(directory, clone, cutoff=1.0, max_missing=1.0, period=None):
+    """Return the means of the cells with eligible years, for the months that have any."""
+    result = grid_cell_means(directory, clone, cutoff, max_missing, period)
+    covered = {month: cells[~np.isnan(cells)].tolist() for month, cells in result.items()}
+    return {month: cells for month, cells in covered.items() if cells}
 
 
 @pytest.fixture
@@ -37,7 +39,7 @@ def test_counts_apply_period_and_preserve_missing_days(tmp_path, clone, caplog):
     raster(tmp_path / "2021-03-01.tif", [[-9999, np.nan], [np.inf, 100]])
 
     with caplog.at_level(logging.WARNING):
-        assert means(tmp_path, clone, threshold=3, period=(2020, 2021)) == {2: [0.0, 1.0]}
+        assert means(tmp_path, clone, cutoff=3, period=(2020, 2021)) == {2: [0.0, 1.0]}
     assert "2021-03-01.tif has no valid catchment cells" in caplog.text
 
 
@@ -55,7 +57,7 @@ def test_counts_use_physical_units_and_both_raster_masks(tmp_path, clone):
         band.GetMaskBand().WriteArray(np.array([[255, 0], [255, 255]], dtype=np.uint8))
 
     assert means(tmp_path, clone) == {1: [0.0]}
-    assert means(tmp_path, clone, threshold=0.5) == {1: [1.0]}
+    assert means(tmp_path, clone, cutoff=0.5) == {1: [1.0]}
 
 
 def test_counts_rainy_days_at_each_cell_before_averaging(tmp_path):
@@ -93,6 +95,99 @@ def test_missing_fraction_applies_to_each_cell_month(tmp_path):
     assert means(tmp_path, clone, max_missing=4 / 30) == {6: [27.0, 0.0]}
 
 
+def test_cells_with_unequal_eligible_years_weigh_equally(tmp_path):
+    # Cell A has 1 and 3 rainy days in two Januaries, cell B 6 in its only one.
+    # Equal cell weights give 4; pooling the three cell-years would give 3.33.
+    clone = raster(tmp_path / "clone.tif", [[1, 1]])
+    for year, rainy_a, rainy_b in ((2019, 1, None), (2020, 3, 6)):
+        for day in range(1, 32):
+            b = -9999 if rainy_b is None else 5 * (day <= rainy_b)
+            raster(tmp_path / f"{year}-01-{day:02}.tif", [[5 * (day <= rainy_a), b]])
+
+    cells = means(tmp_path, clone, max_missing=0)[1]
+
+    assert cells == [2.0, 6.0]
+    assert np.mean(cells) == 4.0
+
+
+@pytest.mark.parametrize(
+    ("samples", "packing", "threshold"),
+    [
+        # Packed 9 decodes to 0.09999999999999999 mm, not 0.1.
+        (np.array([[9, 8]], dtype=np.int16), (0.01, 0.01), 0.1),
+        # Float32 stores 0.7 as 0.69999999.
+        (np.array([[0.7, 0.69]], dtype=np.float32), None, 0.7),
+    ],
+    ids=["packed", "float32"],
+)
+def test_reading_at_the_threshold_counts(tmp_path, samples, packing, threshold):
+    clone = raster(tmp_path / "clone.tif", [[1, 1]])
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    for month in range(1, 13):
+        path = write_geotiff(
+            daily / f"2020-{month:02}-01.tif", samples, TRANSFORM, "", nodata=-9999
+        )
+        if packing:
+            with gdal.Open(str(path), gdal.GA_Update) as ds:
+                ds.GetRasterBand(1).SetScale(packing[0])
+                ds.GetRasterBand(1).SetOffset(packing[1])
+
+    table, _cells = build_rainy_days(
+        daily, tmp_path / "table.txt", clone=clone, threshold=threshold, max_missing=1
+    )
+
+    assert table.read_text(encoding="ascii").splitlines() == [f"{m} 0.5" for m in range(1, 13)]
+
+
+@pytest.mark.parametrize(
+    ("name", "diagnostic"),
+    [
+        ("clone.tif.msk", "file of the clone"),
+        ("daily/2020-01-02.tif", "join the daily rasters"),
+        ("daily/2020-01-01.tif.aux.xml", "join the daily rasters"),
+        ("daily/2020-01-01_RPC.TXT", "join the daily rasters"),
+        ("daily/table.TIFF", "join the daily rasters"),
+    ],
+)
+def test_outputs_cannot_replace_clone_files_or_join_the_series(tmp_path, name, diagnostic):
+    with gdal.config_option("GDAL_TIFF_INTERNAL_MASK", "NO"):
+        clone = raster(tmp_path / "clone.tif", [[1, 1]])
+        with gdal.Open(str(clone), gdal.GA_Update) as ds:
+            ds.GetRasterBand(1).CreateMaskBand(gdal.GMF_PER_DATASET)
+    mask = (tmp_path / "clone.tif.msk").read_bytes()
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    raster(daily / "2020-01-01.tif", [[1, 1]])
+    target = tmp_path / name
+
+    with pytest.raises(PreprocessingError, match=diagnostic):
+        build_rainy_days(daily, tmp_path / "table.txt", clone=clone, inspection=target)
+
+    assert (tmp_path / "clone.tif.msk").read_bytes() == mask
+    assert sorted(p.name for p in daily.iterdir()) == ["2020-01-01.tif"]
+    assert not (tmp_path / "table.txt").exists()
+
+
+def test_outputs_cannot_replace_a_linked_daily_sidecar(tmp_path):
+    clone = raster(tmp_path / "clone.tif", [[1, 1]])
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    raster(daily / "2020-01-01.tif", [[1, 1]])
+    target = tmp_path / "masks" / "january.msk"
+    target.parent.mkdir()
+    target.write_bytes(b"mask")
+    try:
+        (daily / "2020-01-01.tif.msk").symlink_to(target)
+    except OSError:
+        pytest.skip("Creating symbolic links is not permitted here.")
+
+    with pytest.raises(ValueError, match="overwrite an input"):
+        build_rainy_days(daily, tmp_path / "table.txt", clone=clone, inspection=target)
+
+    assert target.read_bytes() == b"mask"
+
+
 def test_grid_matches_station_mode_with_each_cell_as_station(tmp_path):
     rng = np.random.default_rng(385)
     clone = raster(tmp_path / "clone.tif", [[1, 1, 0], [1, 1, 1]])
@@ -103,6 +198,7 @@ def test_grid_matches_station_mode_with_each_cell_as_station(tmp_path):
     while day.year == 2020:
         values = rng.gamma(0.4, 6.0, size=(2, 3)).astype(np.float32)
         values[rng.random((2, 3)) < 0.03] = -9999
+        values[1, 2] = -9999  # An active cell that never has data.
         if rng.random() >= 0.02:
             raster(grids / f"{day}.tif", values)
             for (row, col), value in np.ndenumerate(values):
@@ -115,13 +211,25 @@ def test_grid_matches_station_mode_with_each_cell_as_station(tmp_path):
 
     options = {"threshold": 1.0, "max_missing": 0.2}
     grid_table, cells = build_rainy_days(grids, tmp_path / "grid.txt", clone=clone, **options)
-    station_table, _ = build_rainy_days(stations, tmp_path / "stations.txt", **options)
+    station_table, by_station = build_rainy_days(stations, tmp_path / "stations.txt", **options)
 
     assert grid_table.read_bytes() == station_table.read_bytes()
     assert cells.name == "grid_cells.csv"
-    assert cells.read_text(encoding="utf-8").splitlines()[0] == (
-        "month,cells,rainy_days,minimum,maximum"
-    )
+    with by_station.open(encoding="utf-8", newline="") as stream:
+        station_rows = list(csv.DictReader(stream))
+    expected = [["month", "active_cells", "covered_cells", "rainy_days", "minimum", "maximum"]]
+    for month, (_, mean) in enumerate(
+        line.split() for line in grid_table.read_text(encoding="ascii").splitlines()
+    ):
+        values = [
+            float(row["rainy_days"])
+            for row in station_rows
+            if int(row["month"]) == month + 1 and row["rainy_days"]
+        ]
+        assert len(values) == 4
+        expected.append([str(month + 1), "5", "4", mean, str(min(values)), str(max(values))])
+    with cells.open(encoding="utf-8", newline="") as stream:
+        assert list(csv.reader(stream)) == expected
 
 
 @pytest.mark.parametrize("name", ["rain.tif", "20200105.tif", "2020-02-30.tif"])

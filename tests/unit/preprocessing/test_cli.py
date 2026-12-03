@@ -234,6 +234,28 @@ class TestPreprocessCommand:
         assert capsys.readouterr().out.splitlines() == [str(output), str(inspection)]
 
     @pytest.mark.unit
+    def test_rainy_days_cli_defaults_match_the_library(
+        self, tmp_path, mocker, capsys, restore_logging
+    ):
+        import inspect
+
+        from rubem.preprocessing.rainy_days import build_rainy_days
+
+        source, output = tmp_path / "daily.csv", tmp_path / "basin.txt"
+        source.touch()
+        build = mocker.patch(
+            "rubem.preprocessing.rainy_days.build_rainy_days", return_value=(output, output)
+        )
+
+        main(["preprocess", "rainy-days", str(source), "-o", str(output)])
+
+        library = inspect.signature(build_rainy_days).parameters
+        passed = build.call_args.kwargs
+        for name in ("inspection", "clone", "delimiter", "threshold", "period", "max_missing"):
+            assert passed[name] == library[name].default, name
+        assert passed["threshold"] == 0.1
+
+    @pytest.mark.unit
     def test_rainy_days_rejects_invalid_period_spelling(self, tmp_path, capsys, restore_logging):
         source = tmp_path / "daily.csv"
         source.touch()
