@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pcraster as pcr
 import pytest
@@ -23,8 +25,10 @@ def test_legacy_series_conversion_keeps_filenames_and_reports_on_request(
     reported = []
     kwargs = {"on_file": reported.append} if report_progress else {}
 
+    cwd = Path.cwd()
     assert pcrTss2Tif(str(series), str(dem), **kwargs) is None
 
+    assert Path.cwd() == cwd
     assert capsys.readouterr().out == ""
     assert reported == ([str(source)] if report_progress else [])
     result = read_raster(series / "prec0000-1.tif")

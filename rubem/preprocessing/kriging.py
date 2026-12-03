@@ -32,6 +32,7 @@ warnings.warn(
     stacklevel=2,
 )
 
+import errno
 import os
 
 import numpy as np
@@ -74,6 +75,11 @@ class Krige_Interpolation(DynamicModel):
         lry = uly + (ds.RasterYSize * yres)
         self.gridx = np.arange(ulx + (xres / 2), lrx, xres)
         self.gridy = np.arange(lry + (-yres / 2), uly, -yres)
+        # Reject a missing path or a regular file before the first time step.
+        if not os.path.isdir(self.Files_path):
+            if os.path.exists(self.Files_path):
+                raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), self.Files_path)
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), self.Files_path)
 
         # User must define Number of lags (depends on the number of stations)
         self.n_lags = 25

@@ -32,6 +32,7 @@ warnings.warn(
     stacklevel=2,
 )
 
+import errno
 import glob
 import os
 
@@ -66,6 +67,13 @@ class Tif2pcrTss(DynamicModel):
     def initial(self):
         """Prepare the set of input variables to run the timestep 1"""
 
+        # Reject a missing path or a regular file before the first time step.
+        if not os.path.isdir(self.Raster_path):
+            if os.path.exists(self.Raster_path):
+                raise NotADirectoryError(
+                    errno.ENOTDIR, os.strerror(errno.ENOTDIR), self.Raster_path
+                )
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), self.Raster_path)
         # files
         self.Raster_files = glob.glob(os.path.join(self.Raster_path, "*.tif"))
 

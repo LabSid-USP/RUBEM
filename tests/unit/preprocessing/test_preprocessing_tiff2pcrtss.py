@@ -26,3 +26,21 @@ def test_legacy_tif_series_runs_from_a_relative_input_directory(tmp_path, monkey
 
     assert Path.cwd() == tmp_path
     np.testing.assert_array_equal(read_raster(directory / "etp00000.001").array, values)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "kind, error", [("file", NotADirectoryError), ("missing", FileNotFoundError)]
+)
+def test_legacy_tif_series_rejects_an_input_path_that_is_not_a_directory(tmp_path, kind, error):
+    from rubem.preprocessing.tif2pcrtss import Tif2pcrTss
+
+    ensure_gdal_drivers()
+    clone = write_pcraster_map(
+        tmp_path / "clone.map", np.ones((2, 2)), ValueScale.SCALAR, (0, 1, 0, 2, 0, -1)
+    )
+    directory = clone if kind == "file" else tmp_path / "missing"
+    model = Tif2pcrTss(str(directory), "etp", str(clone))
+
+    with pytest.raises(error):
+        model.initial()
