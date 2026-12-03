@@ -189,6 +189,14 @@ def _convert_map(
     # Compare as a double, so that a Float16 band does not round -9999 to its -10000 cells.
     minus_9999 = data.array == np.float64(-9999)
     kept = int(np.count_nonzero(valid & minus_9999))
+    restored = 0
+    if nodata is not None:
+        # The cells the declared value masked and the override keeps, other than the -9999
+        # cells counted above. A declared value that overflows the band's type to infinity
+        # matches only infinite cells, which stay missing.
+        with np.errstate(over="ignore"):
+            restored = int(np.count_nonzero(valid & ~source.mask() & ~minus_9999))
+    del valid, minus_9999  # Free both full-size masks before the writer allocates its own.
     if kept and value_scale in (ValueScale.BOOLEAN, ValueScale.LDD):
         raise PreprocessingError(
             f"{source.source}: -9999 is invalid for a {value_scale} map. "
@@ -202,20 +210,14 @@ def _convert_map(
             data.source,
             kept,
         )
-    if nodata is not None:
-        # The cells the declared value masked and the override keeps, other than the -9999
-        # cells reported above. A declared value that overflows the band's type to infinity
-        # matches only infinite cells, which stay missing.
-        with np.errstate(over="ignore"):
-            restored = int(np.count_nonzero(valid & ~source.mask() & ~minus_9999))
-        if restored:
-            logger.warning(
-                "%s: kept %d cell(s) with the declared no-data value %s as data "
-                "because --nodata overrides it.",
-                data.source,
-                restored,
-                source.nodata,
-            )
+    if restored:
+        logger.warning(
+            "%s: kept %d cell(s) with the declared no-data value %s as data "
+            "because --nodata overrides it.",
+            data.source,
+            restored,
+            source.nodata,
+        )
     logger.info("Wrote %s", target)
     return True
 
