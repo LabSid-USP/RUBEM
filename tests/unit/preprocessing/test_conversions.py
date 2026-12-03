@@ -365,6 +365,26 @@ class TestTif2Map:
         with pytest.raises(PreprocessingError, match=f"does not support its {band} data type"):
             _band_nodata(Decimal(1), band, "grid.tif")
 
+    @pytest.mark.unit
+    def test_restored_cells_are_reported_when_the_writer_refuses_them(self, tmp_path, caplog):
+        ensure_gdal_drivers()
+        reserved = int(np.iinfo(np.int32).min)
+        src = write_geotiff(
+            tmp_path / "landuse.tif",
+            np.array([[reserved, -9999, 3]], np.int32),
+            TRANSFORM,
+            nodata=reserved,
+        )
+
+        with caplog.at_level("WARNING"), pytest.raises(PreprocessingError, match="is reserved"):
+            tif2map([src], value_scale=ValueScale.NOMINAL, nodata=Decimal(-9999))
+
+        # The report says why a cell that the source marked as missing reached the writer.
+        assert "landuse.tif: kept 1 cell(s) with the declared no-data value -2147483648" in (
+            caplog.text
+        )
+        assert not src.with_suffix(".map").exists()
+
 
 class TestTif2MapSeries:
     @pytest.mark.unit

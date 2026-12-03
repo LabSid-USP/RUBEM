@@ -202,7 +202,7 @@ def _convert_map(
             f"{source.source}: -9999 is invalid for a {value_scale} map. "
             "Use --nodata -9999 if these cells are missing."
         )
-    write_pcraster_map(target, data.array, value_scale, data.geotransform, data.nodata)
+    # Report before writing, so that a cell the writer refuses comes with its explanation.
     if kept:
         logger.warning(
             "%s: kept %d cell(s) equal to -9999 as data. "
@@ -218,6 +218,7 @@ def _convert_map(
             restored,
             source.nodata,
         )
+    write_pcraster_map(target, data.array, value_scale, data.geotransform, data.nodata)
     logger.info("Wrote %s", target)
     return True
 
