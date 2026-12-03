@@ -736,3 +736,126 @@ class TestCliCalibrateProgress:
         assert (run_dir / "observed.csv").is_file()
         assert (run_dir / "stations.csv").is_file()
         assert (run_dir / "best_arn.csv").is_file()
+
+
+def _screening(differences, reference_failed=False):
+    """Build a sensitivity result from each parameter's change; ``None`` marks a failed run."""
+    from rubem.calibration._sensitivity import (
+        ParameterSensitivity,
+        Reference,
+        SensitivityResult,
+    )
+
+    reference = Reference(
+        parameters={"alpha": 4.5, "x": 0.5},
+        nse=None if reference_failed else 1.0,
+        station_metrics={},
+        error="the reference run failed" if reference_failed else None,
+    )
+    parameters = {
+        name: ParameterSensitivity(
+            reference_value=reference.parameters[name],
+            moved_value=None if difference is None else reference.parameters[name] + 0.25,
+            max_abs_difference=difference,
+            relative_difference=difference,
+            nse=None if difference is None else 1.0,
+            error="the run failed" if difference is None else None,
+        )
+        for name, difference in differences.items()
+    }
+    return SensitivityResult(
+        reference=reference,
+        parameters=parameters,
+        without_effect=[name for name, difference in differences.items() if difference == 0],
+        failed=[name for name, difference in differences.items() if difference is None],
+    )
+
+
+class TestCliSensitivityAdvice:
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("differences", "reference_failed", "advice", "fixes", "absent"),
+        [
+            pytest.param(
+                {"alpha": 0.2, "x": 0.0},
+                False,
+                "replace",
+                ["--fix x=0.5"],
+                ["--fix alpha"],
+                id="some-without-effect",
+            ),
+            pytest.param(
+                {"alpha": None, "x": 0.0},
+                False,
+                "replace",
+                ["--fix x=0.5"],
+                ["--fix alpha"],
+                id="one-failed-one-without-effect",
+            ),
+            pytest.param(
+                {"alpha": 0.0, "x": 0.0},
+                False,
+                "nothing-left",
+                ["--fix alpha=4.5", "--fix x=0.5"],
+                [],
+                id="all-without-effect",
+            ),
+            pytest.param(
+                {"alpha": 0.2, "x": 0.1},
+                False,
+                None,
+                [],
+                ["--fix", "without effect"],
+                id="all-with-effect",
+            ),
+            pytest.param(
+                {"alpha": None, "x": None},
+                True,
+                None,
+                [],
+                ["--fix", "without effect"],
+                id="failed-reference",
+            ),
+        ],
+    )
+    def test_the_advice_replaces_bounds_and_says_when_nothing_is_left(
+        self,
+        config_path,
+        observed_path,
+        tmp_path,
+        monkeypatch,
+        capsys,
+        restore_logging,
+        differences,
+        reference_failed,
+        advice,
+        fixes,
+        absent,
+    ):
+        screening = _screening(differences, reference_failed)
+        monkeypatch.setattr(
+            "rubem.calibration.runner.sensitivity_check", lambda *args, **kwargs: screening
+        )
+
+        main(
+            [
+                "calibrate",
+                "-c",
+                str(config_path),
+                "--observed",
+                str(observed_path),
+                "-o",
+                str(tmp_path / "screening"),
+                "--sensitivity-check",
+            ]
+        )
+
+        captured = capsys.readouterr()
+        assert "Sensitivity report:" in captured.out
+        assert "Calibration started" not in captured.out
+        for fix in fixes:
+            assert fix in captured.err, captured.err
+        for text in absent:
+            assert text not in captured.err, captured.err
+        assert ("in place of any --bound" in captured.err) == (advice == "replace"), captured.err
+        assert ("nothing to search" in captured.err) == (advice == "nothing-left"), captured.err
