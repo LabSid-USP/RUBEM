@@ -25,7 +25,7 @@ _DATASETS = {
     "terraclimate": ("IDAHO_EPSCOR/TERRACLIMATE", ["pet"]),
     "fldas": ("NASA/FLDAS/NOAH01/C/GL/M/V001", ["Tair_f_tavg", "Qair_f_tavg", "Psurf_f_tavg"]),
     "era5-land": (
-        "ECMWF/ERA5_LAND/MONTHLY_BY_HOUR",
+        "ECMWF/ERA5_LAND/HOURLY",
         ["u_component_of_wind_10m", "v_component_of_wind_10m"],
     ),
     "srtm": ("USGS/SRTMGL1_003", ["elevation"]),
@@ -128,12 +128,12 @@ def product_info(variable, source=None, statistic=None, asset=None, threshold=No
         info.update(statistic="monthly source image", scale_factor=0.1)
     elif variable == "wind":
         info.update(
-            statistic="mean of magnitudes of the monthly hour-of-day wind components",
+            statistic="mean of the hourly wind speeds",
             formula="sqrt(u10^2 + v10^2) * 4.87 / ln(67.8 * 10 - 5.42) (FAO-56 eq. 47)",
             wind_height_m=2,
             height_conversion_factor=_WIND_10M_TO_2M,
         )
-        info["masks"].append("all 24 hour-of-day composites have valid wind components")
+        info["masks"].append("every hour in the requested window has valid wind components")
     elif variable == "relative-humidity":
         info.update(
             statistic="derived from monthly mean FLDAS fields",
@@ -233,10 +233,12 @@ def build_image(ee, variable, info, region, start=None, end=None):
     elif variable == "relative-humidity":
         image = _relative_humidity(collection.first())
     elif variable == "wind":
+        # Average the hourly speeds; averaging the components first cancels opposite winds.
         speeds = collection.map(_wind_speed)
+        hours = (date.fromisoformat(end) - date.fromisoformat(start)).days * 24
         image = (
             speeds.mean()
-            .updateMask(speeds.count().eq(24))
+            .updateMask(speeds.count().eq(hours))
             .multiply(info["height_conversion_factor"])
         )
     else:  # Copernicus DEM tiles cover different parts of the region.

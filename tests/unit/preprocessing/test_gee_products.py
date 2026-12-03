@@ -199,13 +199,24 @@ def test_relative_humidity_from_kelvin_pascals_and_specific_humidity():
     assert monthly("relative-humidity", [image]) == pytest.approx(68.83058)
 
 
-def test_wind_averages_magnitudes_before_applying_fao56_height_conversion():
+def test_wind_averages_hourly_speeds_before_applying_fao56_height_conversion():
+    # Opposite winds cancel in a mean vector but not in the mean speed.
     images = [
         granule(u_component_of_wind_10m=3, v_component_of_wind_10m=4),
         granule(u_component_of_wind_10m=-3, v_component_of_wind_10m=-4),
     ]
-    assert math.isnan(monthly("wind", images))
-    assert monthly("wind", images * 12) == pytest.approx(5 * 0.74795, abs=0.0001)
+    february_2024_hours = 29 * 24
+    assert monthly("wind", images * (february_2024_hours // 2)) == pytest.approx(
+        5 * 0.74795, abs=0.0001
+    )
+    assert math.isnan(monthly("wind", images * (february_2024_hours // 2 - 1)))
+    assert math.isnan(monthly("wind", images * 12))
+
+
+def test_wind_recipe_names_the_hourly_collection_and_statistic():
+    info = product_info("wind")
+    assert info["collection"] == "ECMWF/ERA5_LAND/HOURLY"
+    assert info["statistic"] == "mean of the hourly wind speeds"
 
 
 @pytest.mark.parametrize("variable", ["precipitation", "rainy-days", "wind", "ndvi"])
