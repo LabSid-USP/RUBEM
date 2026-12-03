@@ -563,8 +563,8 @@ Set common options **before** the variable name, and source-specific options aft
       - FLDAS
       - Monthly relative humidity in percent from near-surface air temperature, specific humidity and surface pressure. The toolkit formula can yield values above 100% and preserves them. See the `FLDAS catalog <https://developers.google.com/earth-engine/datasets/catalog/NASA_FLDAS_NOAH01_C_GL_M_V001>`__.
     * - ``wind``
-      - ERA5-Land monthly by hour
-      - Wind speed in m/s. Take the magnitude of each pair of monthly hour-of-day wind components, average the magnitudes for cells with all 24 hours, then adjust from 10 m to 2 m. See the `ERA5-Land catalog <https://developers.google.com/earth-engine/datasets/catalog/ECMWF_ERA5_LAND_MONTHLY_BY_HOUR>`__.
+      - ERA5-Land hourly
+      - Monthly mean wind speed in m/s. RUBEM takes the speed of each hourly pair of 10 m wind components, averages the speeds for cells with every hour of the month, then adjusts from 10 m to 2 m. Averaging speeds rather than components keeps opposite winds from cancelling. See the `ERA5-Land hourly catalog <https://developers.google.com/earth-engine/datasets/catalog/ECMWF_ERA5_LAND_HOURLY>`__.
     * - ``dem``
       - ``srtm`` (default), ``glo30``
       - Static elevation in m from SRTM or the Copernicus GLO-30 mosaic. The `Copernicus catalog <https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_DEM_GLO30_2024_1>`__ gives its attribution terms.
