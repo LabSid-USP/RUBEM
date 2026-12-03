@@ -11,18 +11,33 @@ from tests.helpers.config import REPO_ROOT
 
 class TestMainModule:
     @pytest.mark.unit
-    def test_run_as_script_invokes_cli_main_once(self, monkeypatch):
+    def test_module_passes_the_original_invocation_separately_from_rubem_arguments(
+        self, monkeypatch
+    ):
         calls = []
 
         def recorder(*args, **kwargs):
             calls.append((args, kwargs))
 
-        monkeypatch.setattr("rubem.cli.main", recorder)
+        invocation = ["python", "-B", "-m", "rubem", "--version"]
+        monkeypatch.setattr(sys, "orig_argv", invocation)
+        monkeypatch.setattr("rubem.cli._run_cli", recorder)
         monkeypatch.setattr(sys, "argv", ["rubem", "--version"])
 
         runpy.run_module("rubem", run_name="__main__", alter_sys=True)
 
-        assert calls == [((), {})]
+        assert calls == [((["--version"], invocation), {})]
+
+    @pytest.mark.unit
+    def test_embedded_module_uses_the_arguments_supplied_by_its_host(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr("rubem.cli._run_cli", lambda args, argv: calls.append((args, argv)))
+        monkeypatch.setattr(sys, "argv", ["rubem", "--version"])
+        monkeypatch.setattr(sys, "orig_argv", ["python", "wrapper.py"])
+
+        runpy.run_module("rubem", run_name="__main__")
+
+        assert calls == [(["--version"], ["rubem", "--version"])]
 
     @pytest.mark.unit
     def test_module_invocation_version_flag(self, tmp_path):

@@ -348,7 +348,11 @@ describe the method and are fixed.
    found so far and converges in fewer generations than the random-base ones
    [STORN1997]_, at some cost in exploration, which the dithered mutation below
    offsets. Fewer generations is what matters when one evaluation is a full
-   simulation. Every strategy name SciPy accepts is accepted here.
+   simulation. RUBEM checks the strategy name before creating the run artifacts.
+   Library callers can also pass a SciPy-compatible callable. The settings record
+   its qualified name, or its type name for a callable instance. A
+   ``functools.partial`` also identifies the callable it wraps. To repeat such a
+   run, supply the original callable and its configuration.
 
 ``--init`` (default ``sobol``)
    The initial population: ``sobol``, ``latinhypercube``, ``halton`` or
@@ -379,11 +383,13 @@ describe the method and are fixed.
 
 ``--seed`` seeds the random generator of the search: the same seed gives the
 same initial population and the same random draws of the mutation and of the
-crossover. That alone does not make two calibrations comparable candidate by
-candidate, because from the first generation on the selection reads the
-objectives, so the candidates a run proposes depend on the values the
-simulations returned. Two runs follow the same path only when the simulation
-itself is reproducible — see `A fixed drainage network`_.
+crossover. Without ``--seed``, RUBEM draws a 32-bit seed, logs
+``Seed: N (drawn, none was given)`` and records the value in ``settings.seed``
+in both :file:`provenance.json` and :file:`result.json`. To replay the search,
+supply that value with ``--seed`` and choose a new run directory. From the
+first generation onward, selection also depends on the objective values.
+Replaying the same candidates requires reproducible simulations with the same
+inputs and settings — see `A fixed drainage network`_.
 
 Polishing
 `````````
@@ -607,6 +613,22 @@ What the run directory, ``-o``/``--run-dir``, receives. The tables of the
 stations use ``;`` as their separator, the one the model writes its own tables
 with; :file:`evaluations.csv` is comma-separated.
 
+:file:`provenance.json`
+   Written before the search starts, alongside :file:`observed.csv`. Even if
+   the first evaluation is interrupted, this file records the UTC start time
+   (``started_at``), software versions (``rubem``, ``python``, ``scipy``,
+   ``numpy``, ``pcraster``, ``gdal``), ``platform``, ``cpu_count`` and ``workers``.
+   ``argv`` contains the command as invoked and defaults to an empty list for a
+   library call. ``configuration``, ``observed`` and ``run_dir`` are absolute paths.
+   ``settings`` contains the same resolved settings and seed as :file:`result.json`.
+
+   If the worker pool fails to start after this file is written, keep it as the
+   record of the attempt and choose a fresh run directory for the next one.
+
+   When Git can identify the imported package's checkout, ``source`` records
+   its ``commit``, its ``branch`` (null for a detached HEAD) and whether the
+   package directory has uncommitted changes or untracked files (``dirty``).
+
 :file:`observed.csv`
    Written **before** the search, one row per station of the observed series,
    with the columns ``station``, ``in_selection``, ``pairs_in_window``,
@@ -662,7 +684,8 @@ with; :file:`evaluations.csv` is comma-separated.
    included), ``best_nse``, ``best_objective``, ``nfev`` and ``nit`` (the
    evaluations and generations the search spent), ``success`` and ``message``
    from the optimizer, ``population_size``, an ``artifacts`` object naming
-   every file above, and a ``settings`` object with ``variable``,
+   every file above, :file:`provenance.json` included, and a ``settings``
+   object with ``variable``,
    ``spinup_steps``, ``maxiter``, ``popsize``, ``seed``, ``workers``,
    ``temp_dir``, ``init``, ``strategy``, ``mutation``, ``recombination``,
    ``polish``, ``bounds``, ``fixed`` and ``stations``. The workers, the
@@ -687,10 +710,10 @@ behaving differently from the others, for a candidate that is not the best one.
 
 .. warning::
 
-   A run directory that already holds evaluation records of an earlier
-   calibration is refused before the search starts: consolidating two runs into
-   one table would mix them. Use an empty run directory for every calibration,
-   and keep the finished ones.
+   Use a fresh run directory for each calibration. RUBEM refuses a directory
+   that already contains :file:`provenance.json` or evaluation records. This
+   preserves the original settings even if the search stopped before its first
+   evaluation.
 
 An interrupted run
 ``````````````````
@@ -698,9 +721,10 @@ An interrupted run
 A search that is interrupted, or that dies, after its first evaluation still
 leaves the evaluations it made: the records are already on disk, and they are
 consolidated into :file:`evaluations.csv` on the way out, with a message saying
-where they are. Together with the :file:`observed.csv` written before the
-search and the records themselves, that is the whole history of the run. What
-needs the finished search is not written: :file:`result.json`,
+where they are. Together with the :file:`observed.csv` and
+:file:`provenance.json` written before the search and the records themselves,
+that is the whole history of the run. What needs the finished search is not
+written: :file:`result.json`,
 :file:`stations.csv`, :file:`best_<variable>.csv` and the calibrated
 configuration. Since a run directory is never reused, an interrupted run is
 read from its table and a new directory is used for the next attempt.
@@ -747,10 +771,11 @@ What a run prints
 The progress of a calibration goes to the ``rubem.progress`` logger, which the
 command line prints on standard output, exactly as it does for a simulation; a
 calibration started from Python says nothing until its host configures that
-logger. Four kinds of line are written, in this order:
+logger. A run that draws its own seed starts with the seed announcement:
 
 .. code-block:: console
 
+   Seed: 3358297306 (drawn, none was given)
    The calibration compares 216 time step(s); the observed series covers 216 of them, the step(s) 13 to 228.
    Station 1: 198 observed value(s) on the compared steps, 18 dropped as gaps.
    Station 2 (not in the objective): 204 observed value(s) on the compared steps, 12 dropped as gaps.
@@ -879,9 +904,11 @@ Continue from a calibrated configuration
    with a different seed, a longer period or a larger population.
 
 Keep the run directory
-   :file:`evaluations.csv`, :file:`observed.csv`, :file:`stations.csv`,
-   :file:`best_<variable>.csv` and :file:`result.json` are the record of how a
-   parameter set was obtained: the settings, the seed, the number of
-   evaluations, what the observations offered and the whole response surface
-   the search sampled. They are small, and they are what makes a published
+   :file:`evaluations.csv`, :file:`observed.csv`, :file:`provenance.json`,
+   :file:`stations.csv`, :file:`best_<variable>.csv` and :file:`result.json` are
+   the record of how a parameter set was obtained: the settings, the seed, the
+   number of evaluations, what the observations offered, the whole response
+   surface the search sampled, and — in :file:`provenance.json` — the version
+   of the model and its dependencies, the platform and the command line
+   that produced them. They are small, and they are what makes a published
    calibration reproducible.

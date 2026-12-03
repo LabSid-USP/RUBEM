@@ -1,11 +1,13 @@
 """The calibration runner: a small deterministic differential evolution and its artifacts."""
 
 import csv
+import functools
 import inspect
 import json
 import logging
 import multiprocessing
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -497,23 +499,36 @@ class TestProgress:
 
 class TestReproducibility:
     @pytest.mark.unit
-    def test_two_runs_of_one_seed_write_the_same_table(self, dataset, capfd):
+    def test_two_runs_of_one_seed_write_the_same_table(self, dataset, capfd, progress_log):
+        # No seed was given, so the first run draws one. The second run is that
+        # integer passed back in, which is what repeating the calibration means.
         first = calibrate(
             dataset.config_file,
             dataset.observed,
             dataset.run_dir / "first",
-            dataset.settings(),
+            dataset.settings(seed=None),
         )
+        summary = json.loads(first.result_json.read_text(encoding="utf-8"))
+        provenance = json.loads((first.run_dir / "provenance.json").read_text(encoding="utf-8"))
+        seed = summary["settings"]["seed"]
+
+        assert isinstance(seed, int)
+        assert 0 <= seed < 2**32
+        assert provenance["settings"] == summary["settings"]
+        assert summary["artifacts"]["provenance_json"] == str(first.run_dir / "provenance.json")
+        assert provenance["argv"] == []
+        assert f"Seed: {seed} (drawn, none was given)" in progress_log.text
+
         second = calibrate(
             dataset.config_file,
             dataset.observed,
             dataset.run_dir / "second",
-            dataset.settings(),
+            dataset.settings(seed=seed),
         )
 
         def candidates(result):
             return [
-                tuple(row[name] for name in CALIBRATION_PARAMETERS)
+                tuple(row[name] for name in (*CALIBRATION_PARAMETERS, "nse", "objective", "error"))
                 for row in read_evaluations(result.evaluations_csv)
             ]
 
@@ -525,6 +540,9 @@ class TestReproducibility:
         assert first.best_parameters == second.best_parameters
         assert first.best_objective == second.best_objective
         assert first.evaluations == second.evaluations
+        replayed = json.loads(second.result_json.read_text(encoding="utf-8"))
+        assert replayed["settings"]["seed"] == seed
+        assert progress_log.text.count("drawn, none was given") == 1
         # The library logs, the command line prints, and the workers are silent:
         # the newline the PCRaster framework prints when a worker exits goes to
         # the null device, and the warnings of an unvalidated load, which the
@@ -536,7 +554,189 @@ class TestReproducibility:
         assert "WARNING" not in err and "No handlers could be found" not in err
 
 
+def _provenance(run_dir):
+    return json.loads((Path(run_dir) / "provenance.json").read_text(encoding="utf-8"))
+
+
+class TestProvenance:
+    @pytest.mark.unit
+    def test_names_for_wrapped_and_moduleless_strategies(self):
+        class Strategy:
+            def __call__(self, candidate, population, rng=None):
+                return population[candidate]
+
+        assert runner._strategy_name(Strategy()) == f"{Strategy.__module__}.{Strategy.__qualname__}"
+        Strategy.__module__ = None
+        assert runner._strategy_name(functools.partial(Strategy())) == (
+            f"functools.partial({Strategy.__qualname__})"
+        )
+
+    @pytest.mark.unit
+    def test_a_callable_strategy_runs_and_is_recorded_by_name(self, dataset):
+        candidates = []
+
+        def strategy(candidate, population, rng=None):
+            candidates.append(candidate)
+            return population[candidate]
+
+        result = dataset.calibrate(strategy=strategy)
+
+        assert candidates, "SciPy called the supplied strategy"
+        name = f"{strategy.__module__}.{strategy.__qualname__}"
+        assert _provenance(result.run_dir)["settings"]["strategy"] == name
+        summary = json.loads(result.result_json.read_text(encoding="utf-8"))
+        assert summary["settings"]["strategy"] == name
+
+    @pytest.mark.unit
+    def test_an_interrupted_search_already_has_provenance_with_the_resolved_settings(
+        self, dataset, broken_search, progress_log
+    ):
+        # The stand-in raises on the first call, before any evaluation. The
+        # provenance is written before that call, beside the observed summary,
+        # and the summary of a finished search does not exist yet.
+        with pytest.raises(RuntimeError, match="the search broke"):
+            dataset.calibrate(seed=None)
+
+        assert (dataset.run_dir / "observed.csv").is_file()
+        assert (dataset.run_dir / "provenance.json").is_file()
+        assert not (dataset.run_dir / "result.json").exists()
+        assert not (dataset.run_dir / "evaluations.csv").exists()
+
+        import datetime
+
+        import pcraster
+        import scipy
+        from osgeo import gdal
+
+        import rubem
+
+        document = _provenance(dataset.run_dir)
+        seed = document["settings"]["seed"]
+        started = datetime.datetime.fromisoformat(document["started_at"])
+
+        assert isinstance(seed, int)
+        assert 0 <= seed < 2**32
+        assert broken_search["rng"] == seed
+        assert f"Seed: {seed} (drawn, none was given)" in progress_log.text
+        assert started.utcoffset() == datetime.timedelta(0)
+        assert document["rubem"] == rubem.__version__
+        assert document["python"] == platform.python_version()
+        assert document["scipy"] == scipy.__version__
+        assert document["numpy"] == np.__version__
+        assert document["pcraster"] == pcraster.__version__
+        assert document["gdal"] == gdal.VersionInfo("RELEASE_NAME")
+        assert document["platform"] == platform.platform()
+        assert document["cpu_count"] == os.cpu_count()
+        assert document["workers"] == 2
+        assert document["argv"] == []
+        assert document["configuration"] == str(dataset.config_file.absolute())
+        assert document["observed"] == str(dataset.observed.absolute())
+        assert document["run_dir"] == str(dataset.run_dir.absolute())
+        assert document["settings"]["workers"] == document["workers"]
+        assert document["settings"]["init"] == INIT.tolist()
+
+    @pytest.mark.unit
+    def test_provenance_omits_the_source_when_git_is_not_on_path(
+        self, dataset, broken_search, monkeypatch
+    ):
+        # ``git`` is invoked by name, so an empty PATH is an installation with
+        # no checkout. The file is still written, without a source object.
+        monkeypatch.setenv("PATH", "")
+        with pytest.raises(RuntimeError, match="the search broke"):
+            dataset.calibrate(seed=1)
+
+        assert "source" not in _provenance(dataset.run_dir)
+
+
 class TestFailures:
+    @pytest.mark.unit
+    def test_an_invalid_strategy_leaves_the_run_directory_available_for_retry(self, dataset):
+        with pytest.raises(ValueError) as failure:
+            dataset.calibrate(strategy="best1expp")
+
+        assert not (dataset.run_dir / "provenance.json").exists()
+        assert "best1expp" in str(failure.value)
+        result = dataset.calibrate(maxiter=0)
+        assert result.result_json.is_file()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("blocked_directory", ["temp", "evaluations"])
+    def test_a_directory_creation_failure_leaves_the_run_directory_available_for_retry(
+        self, dataset, blocked_directory
+    ):
+        blocked = (
+            dataset.temp_dir if blocked_directory == "temp" else dataset.run_dir / "evaluations"
+        )
+        blocked.parent.mkdir(exist_ok=True)
+        blocked.touch()
+
+        with pytest.raises(CalibrationError) as failure:
+            dataset.calibrate()
+
+        assert str(blocked) in str(failure.value)
+        assert not (dataset.run_dir / "provenance.json").exists()
+        blocked.unlink()
+        result = dataset.calibrate(maxiter=0)
+        assert result.result_json.is_file()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("settings", "message"),
+        [
+            ({"mutation": (3, 3)}, "Mutation constants"),
+            ({"init": "foo"}, "initial population method"),
+            ({"init": INIT[:4]}, "at least five members"),
+        ],
+    )
+    def test_invalid_solver_settings_are_rejected_before_creating_artifacts(
+        self, dataset, settings, message
+    ):
+        with pytest.raises(ValueError, match=message):
+            dataset.calibrate(**settings)
+
+        assert not dataset.run_dir.exists()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("filename", ["provenance.json", "observed.csv", "result.json"])
+    def test_the_temp_directory_cannot_claim_an_output_file(self, dataset, filename):
+        with pytest.raises(CalibrationError, match=filename):
+            dataset.calibrate(temp_dir=str(dataset.run_dir / filename / "scratch"))
+
+        assert not dataset.run_dir.exists()
+
+    @pytest.mark.unit
+    def test_provenance_cannot_overwrite_the_configuration(self, dataset, progress_log):
+        dataset.run_dir.mkdir()
+        path = dataset.run_dir / "provenance.json"
+        original = dataset.config_file.read_bytes()
+        path.write_bytes(original)
+
+        with pytest.raises(CalibrationError, match="Choose an empty run directory"):
+            calibrate(path, dataset.observed, dataset.run_dir, dataset.settings(seed=None))
+
+        assert path.read_bytes() == original
+        assert list(dataset.run_dir.iterdir()) == [path]
+        assert not dataset.temp_dir.exists()
+        assert "drawn, none was given" not in progress_log.text
+
+    @pytest.mark.unit
+    def test_negative_seed_is_refused_before_creating_artifacts(self, dataset):
+        with pytest.raises(ValueError, match="seed must be non-negative"):
+            dataset.calibrate(seed=-1)
+        assert not dataset.run_dir.exists()
+
+    @pytest.mark.unit
+    def test_a_retry_preserves_the_provenance_of_an_interrupted_run(self, dataset, broken_search):
+        with pytest.raises(RuntimeError, match="the search broke"):
+            dataset.calibrate(seed=0)
+        provenance = dataset.run_dir / "provenance.json"
+        original = provenance.read_bytes()
+
+        with pytest.raises(CalibrationError, match="Choose an empty run directory"):
+            dataset.calibrate(seed=1)
+
+        assert provenance.read_bytes() == original
+
     @pytest.mark.unit
     def test_a_run_whose_evaluations_all_fail_is_reported_with_its_first_error(
         self, dataset, tmp_path
@@ -759,6 +959,17 @@ class TestObservedSeries:
 
 
 class TestSettings:
+    @pytest.mark.unit
+    def test_named_strategies_match_the_installed_scipy_solver(self):
+        # SciPy keeps its strategy tables private. Check them here so upgrades
+        # flag changes without coupling calibration startup to solver internals.
+        from scipy.optimize._differentialevolution import DifferentialEvolutionSolver
+
+        assert set(runner._STRATEGIES) == (
+            DifferentialEvolutionSolver._binomial.keys()
+            | DifferentialEvolutionSolver._exponential.keys()
+        )
+
     @pytest.mark.unit
     def test_the_default_decision_vector_is_the_configuration_under_calibration(self, dataset):
         vector = parameters_to_vector(dataset.parameters)

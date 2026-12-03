@@ -8,7 +8,8 @@ would accumulate the state of every run it made; ``spawn`` with
 ``max_tasks_per_child=1`` gives every evaluation a fresh interpreter.
 
 The run directory receives, before the search, ``observed.csv``, the coverage
-and the summary statistics of the observations over the compared steps, and
+and the summary statistics of the observations over the compared steps,
+plus ``provenance.json``, the environment and resolved search settings, and
 after it ``evaluations.csv``, one row per evaluation, ``stations.csv``, the
 goodness of fit of the best candidate at every station, ``best_<variable>.csv``,
 the observed and the simulated series of that candidate side by side,
@@ -49,13 +50,16 @@ import json
 import logging
 import math
 import multiprocessing
+import operator
 import os
+import secrets
 import shutil
 import sys
 import tempfile
+from collections.abc import Callable, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +72,8 @@ from ..configuration.model_configuration_file_v1 import (
     Aggregation,
     ModelConfigurationFileV1,
 )
+from . import InitMethod
+from ._provenance import write_provenance
 from ._worker import _INADMISSIBLE_ERROR, EvaluationContext, evaluate, simulate_best
 from .objective import Series, align_series, read_series, valid_mask
 from .parameters import (
@@ -92,6 +98,7 @@ EVALUATIONS_DIRNAME = "evaluations"
 """Name of the directory under the run directory that collects the JSON records."""
 
 EVALUATIONS_CSV = "evaluations.csv"
+PROVENANCE_JSON = "provenance.json"
 RESULT_JSON = "result.json"
 OBSERVED_CSV = "observed.csv"
 STATIONS_CSV = "stations.csv"
@@ -138,6 +145,14 @@ STATION_SEPARATOR = ";"
 """The separator of the per-station tables, the one the model writes its own tables with."""
 
 
+_STRATEGIES = tuple(
+    mutation + crossover
+    for mutation in ("best1", "best2", "rand1", "rand2", "randtobest1", "currenttobest1")
+    for crossover in ("bin", "exp")
+)
+"""Named strategies supported by SciPy's differential evolution solver."""
+
+
 class CalibrationError(RuntimeError):
     """A calibration that could not start, or that produced no usable evaluation."""
 
@@ -167,7 +182,7 @@ class CalibrationSettings:
     :type popsize: int
 
     :param seed: Seed of the random generator of the search, for a reproducible
-        calibration. ``None`` leaves the generator unseeded.
+        calibration. ``None`` draws a 32-bit seed at the start of each run.
     :type seed: int | None
 
     :param workers: Number of worker processes. ``None``, the default, resolves
@@ -185,8 +200,8 @@ class CalibrationSettings:
         for every parameter :attr:`fixed` takes out of the decision vector.
     :type init: str | numpy.ndarray
 
-    :param strategy: Differential evolution strategy.
-    :type strategy: str
+    :param strategy: A SciPy strategy name or a callable that builds a trial vector.
+    :type strategy: str | callable
 
     :param mutation: Mutation constant, a ``(min, max)`` pair for dithering.
     :type mutation: tuple[float, float]
@@ -235,7 +250,7 @@ class CalibrationSettings:
     workers: int | None = None
     temp_dir: str | None = None
     init: str | np.ndarray = "sobol"
-    strategy: str = "best1exp"
+    strategy: str | Callable[..., np.ndarray] = "best1exp"
     mutation: tuple[float, float] = (0.5, 1.0)
     recombination: float = 0.7
     polish: bool = False
@@ -381,6 +396,8 @@ def calibrate(
     observed_path: PathInput,
     run_dir: PathInput,
     settings: CalibrationSettings = CalibrationSettings(),
+    *,
+    argv: Sequence[str] = (),
 ) -> CalibrationResult:
     """Calibrate a configuration against an observed series and write the artifacts.
 
@@ -398,26 +415,31 @@ def calibrate(
     :param settings: How the search is run, defaults to :class:`CalibrationSettings`.
     :type settings: CalibrationSettings, optional
 
+    :param argv: Original invocation recorded in the provenance, including the
+        program name. A library call leaves this empty.
+
     :return: The best candidate and the artifacts of the run.
     :rtype: CalibrationResult
 
     :raises CalibrationError: If SciPy is not installed, if the configuration
         cannot be calibrated as asked, if the observed series shares no time
         step or no station with what the configuration will sample, if the
-        station selection names none of those stations, if a worker process
+        station selection names none of those stations, if the temporary or
+        evaluation directory cannot be created, if a worker process
         died before finishing its evaluation, or if every evaluation of the run
         failed. An interrupted or crashed search still leaves the table of the
         evaluations it made behind.
-    :raises ValueError: If the decision space the settings describe is not a
-        search (an unknown or derived parameter, a fixed value or an overridden
-        bound outside the range of the application settings, every parameter
-        fixed), or if an explicit initial population does not have one column per
-        free parameter.
+    :raises ValueError: If the search settings or initial population are invalid,
+        the seed is negative, or the decision space is invalid (an unknown or
+        derived parameter, a fixed value or an overridden bound outside the
+        range of the application settings, every parameter fixed).
     :raises ImportError: If PCRaster or GDAL are not installed.
     :raises FileNotFoundError: If the configuration or the observed series is
         not there.
     :raises ConfigurationError: If the configuration carries blocking problems.
     """
+    if isinstance(argv, str):
+        raise TypeError("Pass argv as a sequence of arguments, not a command string.")
     differential_evolution = _require_scipy()
 
     from ..api import Model
@@ -436,17 +458,8 @@ def calibrate(
             f"The calibration needs at least one worker process, got {settings.workers}."
         )
     _check_stations(settings.stations)
-
     space = decision_space(fixed=settings.fixed, bounds=settings.bounds)
-    if not isinstance(settings.init, str):
-        shape = np.shape(settings.init)
-        if len(shape) != 2 or shape[1] != space.dimension:
-            raise ValueError(
-                f"The initial population has the shape {shape} and the search has "
-                f"{space.dimension} free parameter(s) ({', '.join(space.free_names)}); it must "
-                f"be a two-dimensional array of {shape[0] if shape else 0} member(s) with one "
-                "column per free parameter."
-            )
+    _check_search_settings(settings, space)
 
     config_file = as_path(config_path).absolute()
     # The only validation of a whole calibration: the workers never revalidate,
@@ -460,7 +473,8 @@ def calibrate(
     file_v1 = _as_v1(configuration)
     _check_sample_locations(configuration, file_v1)
 
-    observed = read_series(observed_path)
+    observed_file = as_path(observed_path).absolute()
+    observed = read_series(observed_file)
     aggregation = file_v1.model_simulation_output.time_series_samples.aggregation
     sampled_ids = (
         None
@@ -485,7 +499,6 @@ def calibrate(
 
     run_directory = as_path(run_dir).absolute()
     evaluations_dir = run_directory / EVALUATIONS_DIRNAME
-    evaluations_dir.mkdir(parents=True, exist_ok=True)
     previous = _record_paths(evaluations_dir)
     if previous:
         raise CalibrationError(
@@ -493,19 +506,66 @@ def calibrate(
             "record(s) of an earlier calibration; consolidating both runs into one table "
             "would mix them. Choose an empty run directory."
         )
-    observed_csv = run_directory / OBSERVED_CSV
-    _write_observed_csv(observed_csv, observed, compared_steps, settings.stations)
-    _report_observed_coverage(observed, compared_steps, settings.stations)
     temp_dir = (
         as_path(settings.temp_dir).absolute()
         if settings.temp_dir is not None
         else Path(tempfile.gettempdir())
     )
-    temp_dir.mkdir(parents=True, exist_ok=True)
 
-    workers = (
-        settings.workers if settings.workers is not None else max(1, (os.cpu_count() or 2) - 1)
+    cpu_count = os.cpu_count()
+    workers = settings.workers if settings.workers is not None else max(1, (cpu_count or 2) - 1)
+    drawn = settings.seed is None
+    seed = secrets.randbits(32) if settings.seed is None else operator.index(settings.seed)
+    if seed < 0:
+        raise ValueError(f"The calibration seed must be non-negative, got {seed}.")
+    settings = replace(settings, seed=seed)
+
+    resolved_settings = _settings_document(settings, space, workers, temp_dir)
+    provenance_json = run_directory / PROVENANCE_JSON
+    observed_csv = run_directory / OBSERVED_CSV
+    evaluations_csv = run_directory / EVALUATIONS_CSV
+    result_json = run_directory / RESULT_JSON
+    calibrated_config = run_directory / f"{config_file.stem}-calibrated.json"
+    stations_csv = run_directory / STATIONS_CSV
+    best_series = run_directory / f"best_{settings.variable}.csv"
+    occupied = (
+        f"Cannot create {provenance_json}: the file already exists. Choose an empty run directory."
     )
+    if provenance_json.exists() or provenance_json.is_symlink():
+        raise CalibrationError(occupied)
+    scratch = temp_dir.resolve()
+    for artifact in (
+        provenance_json,
+        observed_csv,
+        evaluations_csv,
+        result_json,
+        calibrated_config,
+        stations_csv,
+        best_series,
+    ):
+        if scratch.is_relative_to(artifact.resolve()) or artifact.is_dir():
+            raise CalibrationError(f"The output file {artifact} cannot be used as a directory.")
+    for directory in (temp_dir, evaluations_dir):
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise CalibrationError(f"Cannot create directory {directory}: {error}") from error
+    try:
+        write_provenance(
+            provenance_json,
+            configuration=config_file,
+            observed=observed_file,
+            cpu_count=cpu_count,
+            settings=resolved_settings,
+            argv=argv,
+        )
+    except FileExistsError as error:
+        raise CalibrationError(occupied) from error
+
+    if drawn:
+        progress.info("Seed: %d (drawn, none was given)", seed)
+    _write_observed_csv(observed_csv, observed, compared_steps, settings.stations)
+    _report_observed_coverage(observed, compared_steps, settings.stations)
     context = EvaluationContext(
         document=file_v1.to_dict(),
         base_dir=configuration.base_dir,
@@ -554,7 +614,6 @@ def calibrate(
     }
     if constraint is not None:
         arguments["constraints"] = constraint
-    evaluations_csv = run_directory / EVALUATIONS_CSV
     try:
         try:
             optimum = differential_evolution(
@@ -603,10 +662,6 @@ def calibrate(
 
     best_parameters = space.to_parameters(optimum.x)
     best_objective = float(optimum.fun)
-    result_json = run_directory / RESULT_JSON
-    calibrated_config = run_directory / f"{config_file.stem}-calibrated.json"
-    stations_csv = run_directory / STATIONS_CSV
-    best_series = run_directory / f"best_{settings.variable}.csv"
     _write_stations_csv(stations_csv, best.get("station_metrics") or {}, settings.stations)
     _write_calibrated_config(calibrated_config, configuration, file_v1, best_parameters)
     _write_best_series(
@@ -627,14 +682,12 @@ def calibrate(
         best_nse=best["nse"],
         best_objective=best_objective,
         optimum=optimum,
-        settings=settings,
-        space=space,
-        workers=workers,
-        temp_dir=temp_dir,
+        settings=resolved_settings,
         population_size=population_size,
         artifacts={
             "evaluations_csv": str(evaluations_csv),
             "observed_csv": str(observed_csv),
+            "provenance_json": str(provenance_json),
             "stations_csv": str(stations_csv),
             "best_series": str(best_series),
             "calibrated_config": str(calibrated_config),
@@ -679,6 +732,34 @@ def _require_scipy():
     from scipy.optimize import differential_evolution
 
     return differential_evolution
+
+
+def _check_search_settings(settings: CalibrationSettings, space: DecisionSpace) -> None:
+    """Validate solver inputs before claiming the run directory."""
+    if not callable(settings.strategy) and settings.strategy not in _STRATEGIES:
+        raise ValueError(
+            f"Unknown differential evolution strategy {settings.strategy!r}. "
+            f"Choose one of {', '.join(_STRATEGIES)}."
+        )
+    if len(settings.mutation) != 2 or not all(0 <= value < 2 for value in settings.mutation):
+        raise ValueError(f"Mutation constants must be a pair in [0, 2), got {settings.mutation!r}.")
+    if isinstance(settings.init, str):
+        if settings.init not in InitMethod:
+            raise ValueError(
+                f"Unknown initial population method {settings.init!r}. "
+                f"Choose one of {', '.join(InitMethod)}."
+            )
+    else:
+        shape = np.asarray(settings.init, dtype=np.float64).shape
+        if len(shape) != 2 or shape[1] != space.dimension:
+            raise ValueError(
+                f"The initial population has the shape {shape} and the search has "
+                f"{space.dimension} free parameter(s) ({', '.join(space.free_names)}); it must "
+                f"be a two-dimensional array of {shape[0] if shape else 0} member(s) with one "
+                "column per free parameter."
+            )
+        if shape[0] < 5:
+            raise ValueError(f"The initial population needs at least five members, got {shape[0]}.")
 
 
 def _check_stations(stations: tuple[str, ...] | None) -> None:
@@ -1299,10 +1380,7 @@ def _write_result_json(
     best_nse: float | None,
     best_objective: float,
     optimum,
-    settings: CalibrationSettings,
-    space: DecisionSpace,
-    workers: int,
-    temp_dir: Path,
+    settings: dict[str, Any],
     population_size: int,
     artifacts: dict[str, str],
 ) -> None:
@@ -1320,10 +1398,22 @@ def _write_result_json(
         "success": bool(optimum.success),
         "message": str(optimum.message),
         "population_size": population_size,
-        "settings": _settings_document(settings, space, workers, temp_dir),
+        "settings": settings,
         "artifacts": artifacts,
     }
     path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+
+def _strategy_name(strategy: str | Callable[..., np.ndarray]) -> str:
+    """Identify the strategy in JSON without serializing user code or state."""
+    if isinstance(strategy, str):
+        return strategy
+    if isinstance(strategy, functools.partial):
+        return f"functools.partial({_strategy_name(strategy.func)})"
+    if not getattr(strategy, "__qualname__", None):
+        strategy = type(strategy)
+    module = getattr(strategy, "__module__", None)
+    return f"{module}.{strategy.__qualname__}" if module else strategy.__qualname__
 
 
 def _settings_document(
@@ -1347,7 +1437,7 @@ def _settings_document(
         "workers": workers,
         "temp_dir": str(temp_dir),
         "init": init,
-        "strategy": settings.strategy,
+        "strategy": _strategy_name(settings.strategy),
         "mutation": list(settings.mutation),
         "recombination": settings.recombination,
         "polish": settings.polish,
