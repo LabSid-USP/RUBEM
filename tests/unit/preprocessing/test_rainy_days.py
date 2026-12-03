@@ -195,7 +195,7 @@ def test_rejects_invalid_input(tmp_path, body, extra, diagnostic):
     source.write_text(body, encoding="utf-8")
 
     with pytest.raises(ValueError, match=f"(?i){diagnostic}"):
-        build_rainy_days(source, output, per_station=inspection, **extra)
+        build_rainy_days(source, output, inspection=inspection, **extra)
 
     assert not output.exists()
     assert not inspection.exists()
@@ -210,5 +210,5 @@ def test_rejects_overwriting_source_from_python(tmp_path, inspection_is_input):
     inspection = source if inspection_is_input else tmp_path / "inspection.csv"
 
     with pytest.raises(ValueError, match="overwrite an input"):
-        build_rainy_days(source, output, per_station=inspection)
+        build_rainy_days(source, output, inspection=inspection)
     assert source.read_bytes() == previous

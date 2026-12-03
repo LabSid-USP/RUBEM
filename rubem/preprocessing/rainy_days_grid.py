@@ -1,9 +1,10 @@
-"""Daily precipitation averaged over the true cells of the catchment clone."""
+"""Monthly rainy days counted at each active cell of the catchment clone."""
 
 import logging
-from collections.abc import Iterator
+from calendar import monthrange
 from dataclasses import replace
 from datetime import date
+from itertools import groupby
 from pathlib import Path
 
 import numpy as np
@@ -45,26 +46,59 @@ def _active_cells(clone: RasterData) -> np.ndarray:
     return active
 
 
-def grid_observations(
-    directory: PathInput, clone: PathInput, period: tuple[int, int] | None = None
-) -> Iterator[tuple[date, str, float | None]]:
-    """Yield one catchment mean per dated raster; a day without valid cells is missing."""
+def grid_cell_means(
+    directory: PathInput,
+    clone: PathInput,
+    threshold: float,
+    max_missing: float,
+    period: tuple[int, int] | None = None,
+) -> dict[int, np.ndarray]:
+    """Return, for each calendar month, the mean rainy days of each active cell.
+
+    Each active clone cell is counted as a station would be: a valid value at or
+    above the threshold is a rainy day, and an absent raster or an invalid cell
+    is a missing day of that cell. A cell-month enters the mean of its calendar
+    month only with at least one observed day and a missing fraction of at most
+    ``max_missing``. Each array holds the cells with at least one eligible year.
+    """
     if period and period[0] > period[1]:
         raise PreprocessingError("The period must give the first year before the last.")
     days = _daily_files(as_path(directory), as_path(clone).resolve(), period)
     reference = read_raster(clone, physical_values=True)
     active = _active_cells(reference)
-    for day, path in sorted(days.items()):
-        raster = read_raster(path, physical_values=True)
-        check_same_geometry(reference, raster, "Rainy days")
-        # A native PCRaster clone may lack a CRS. Keep the first known CRS for later days.
-        if not reference.projection and raster.projection:
-            reference = replace(reference, projection=raster.projection, source=raster.source)
-        values = raster.array[active & raster.mask()]
-        if (values < 0).any():
-            raise PreprocessingError(f"{path} holds negative precipitation inside the catchment.")
-        if not values.size:
-            logging.getLogger(__name__).warning(
-                "%s has no valid catchment cells and counts as missing.", path
-            )
-        yield day, "clone", float(values.mean()) if values.size else None
+    cells = int(active.sum())
+    # Rainy-day totals and eligible years of each cell, by calendar month.
+    totals = np.zeros((12, cells), dtype=np.int32)
+    years = np.zeros((12, cells), dtype=np.int32)
+
+    months = groupby(sorted(days.items()), key=lambda item: (item[0].year, item[0].month))
+    for (year, month), group in months:
+        rainy = np.zeros(cells, dtype=np.int64)
+        observed = np.zeros(cells, dtype=np.int64)
+        for _, path in group:
+            raster = read_raster(path, physical_values=True)
+            check_same_geometry(reference, raster, "Rainy days")
+            # A native PCRaster clone may lack a CRS. Keep the first known CRS for later days.
+            if not reference.projection and raster.projection:
+                reference = replace(reference, projection=raster.projection, source=raster.source)
+            values, valid = raster.array[active], raster.mask()[active]
+            if (values[valid] < 0).any():
+                raise PreprocessingError(
+                    f"{path} holds negative precipitation inside the catchment."
+                )
+            if not valid.any():
+                logging.getLogger(__name__).warning(
+                    "%s has no valid catchment cells and counts as missing.", path
+                )
+            observed += valid
+            rainy += valid & (values >= threshold)
+        length = monthrange(year, month)[1]
+        eligible = (observed > 0) & ((length - observed) / length <= max_missing)
+        totals[month - 1] += np.where(eligible, rainy, 0)
+        years[month - 1] += eligible
+
+    means = {}
+    for month in range(1, 13):
+        covered = years[month - 1] > 0
+        means[month] = totals[month - 1, covered] / years[month - 1, covered]
+    return means

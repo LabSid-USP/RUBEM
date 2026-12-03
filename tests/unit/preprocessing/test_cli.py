@@ -215,7 +215,7 @@ class TestPreprocessCommand:
                 str(source),
                 "-o",
                 str(output),
-                "--per-station",
+                "--inspection",
                 str(inspection),
                 *options,
             ]
@@ -224,7 +224,7 @@ class TestPreprocessCommand:
         build.assert_called_once_with(
             source,
             output,
-            per_station=inspection,
+            inspection=inspection,
             clone=None,
             period=(1991, 2020),
             delimiter=",",

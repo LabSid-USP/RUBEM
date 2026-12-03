@@ -62,7 +62,7 @@ class TestCliApp:
         transform = (0, 1, 0, 1, 0, -1)
         clone = tmp_path / "clone.map"
         write_pcraster_map(clone, np.array([[1, 1, 0]]), ValueScale.BOOLEAN, transform)
-        # The two active cells average to the threshold, while the third is outside.
+        # The second active cell rains on one day in 2020 and two in 2021, the first never.
         wet = np.array([[0.0, 2.0, 0.0]], dtype=np.float32)
         dry = np.array([[0.0, 0.0, 40.0]], dtype=np.float32)
         for month in range(1, 13):
@@ -85,7 +85,7 @@ class TestCliApp:
         )
         pcr.setclone(str(clone))
         for month in range(1, 13):
-            assert pcr.cellvalue(pcrfw.lookupscalar(str(table), month), 1) == (1.5, True)
+            assert pcr.cellvalue(pcrfw.lookupscalar(str(table), month), 1) == (0.75, True)
 
     @pytest.mark.integration
     def test_cli_app_help_ext(self):

@@ -6,7 +6,7 @@ import csv
 import math
 from calendar import monthrange
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import date
 from pathlib import Path
 from statistics import fmean
@@ -48,12 +48,13 @@ def _station_means(
     }
 
 
-def _monthly_means(station_means: dict[str, dict[int, float]]) -> dict[int, float]:
+def _monthly_means(values_by_month: dict[int, Sequence[float]]) -> dict[int, float]:
+    """Average the station or cell means of each calendar month with equal weight."""
     means = {}
     missing, zero = [], []
     for month in range(1, 13):
-        values = [months[month] for months in station_means.values() if month in months]
-        if not values:
+        values = values_by_month.get(month, ())
+        if not len(values):
             missing.append(month)
         else:
             means[month] = fmean(values)
@@ -70,59 +71,55 @@ def _monthly_means(station_means: dict[str, dict[int, float]]) -> dict[int, floa
     return means
 
 
-def write_rainy_days(
-    observations: Iterable[tuple[date, str, float | None]],
-    output: Path,
-    station_output: Path,
-    *,
-    threshold: float = 1.0,
-    max_missing: float = 0.0,
-) -> None:
-    """Write the twelve basin means and a CSV of the underlying station means.
-
-    Each observation is a date, station identifier and precipitation in mm/day.
-    At or above the threshold, a day counts as rainy. Missing dates and explicit
-    missing values count toward the missing fraction of a full calendar month.
-    An eligible month contributes its observed rainy-day count without scaling.
-    Each station contributes equally to the basin mean for months it covers.
-    """
+def _check_parameters(threshold: float, max_missing: float, period: tuple[int, int] | None) -> None:
     if not math.isfinite(threshold) or threshold <= 0:
         raise ValueError("The rainy-day threshold must be finite and positive.")
     if not 0 <= max_missing <= 1:
         raise ValueError("The maximum missing fraction must be between 0 and 1.")
+    if period is not None:
+        first, last = period
+        if not (isinstance(first, int) and isinstance(last, int) and 1 <= first <= last <= 9999):
+            raise ValueError("The period must be an inclusive range of calendar years.")
 
-    output, station_output = Path(output).resolve(), Path(station_output).resolve()
-    if output == station_output or (
-        output.exists() and station_output.exists() and output.samefile(station_output)
+
+def _check_outputs(output: Path, inspection: Path, inputs: Iterable[Path]) -> None:
+    if output == inspection or (
+        output.exists() and inspection.exists() and output.samefile(inspection)
     ):
-        raise ValueError("The lookup table and per-station CSV must have different output paths.")
-    if output in station_output.parents or station_output in output.parents:
+        raise ValueError("The lookup table and inspection CSV must have different output paths.")
+    if output in inspection.parents or inspection in output.parents:
         raise ValueError("An output file cannot be a parent directory of the other output.")
-    for target in (output, station_output):
+    for target in (output, inspection):
         if target.exists() and not target.is_file():
             raise ValueError(f"The output path must be a regular file: {target}")
+    for target in (output, inspection):
+        if target.exists() and any(path.exists() and target.samefile(path) for path in inputs):
+            raise ValueError(f"Output {target} would overwrite an input file.")
 
-    station_means = _station_means(observations, threshold, max_missing)
-    means = _monthly_means(station_means)
 
+def _write_tables(
+    means: dict[int, float],
+    output: Path,
+    inspection: Path,
+    header: Sequence[str],
+    rows: Iterable[Sequence[object]],
+) -> None:
     # Finish writing both tables before replacing either destination.
-    with AtomicOutput(output) as lookup_tmp, AtomicOutput(station_output) as station_tmp:
+    with AtomicOutput(output) as lookup_tmp, AtomicOutput(inspection) as inspection_tmp:
         lookup_tmp.write_text(
             "".join(f"{month} {mean}\n" for month, mean in means.items()), encoding="ascii"
         )
-        with station_tmp.open("w", encoding="utf-8", newline="") as stream:
+        with inspection_tmp.open("w", encoding="utf-8", newline="") as stream:
             writer = csv.writer(stream)
-            writer.writerow(("station", "month", "rainy_days"))
-            for station, months in sorted(station_means.items()):
-                for month in range(1, 13):
-                    writer.writerow((station, month, months.get(month)))
+            writer.writerow(header)
+            writer.writerows(rows)
 
 
 def build_rainy_days(
     source: PathInput,
     output: PathInput,
     *,
-    per_station: PathInput | None = None,
+    inspection: PathInput | None = None,
     clone: PathInput | None = None,
     delimiter: str = ";",
     threshold: float = 1.0,
@@ -131,43 +128,64 @@ def build_rainy_days(
 ) -> tuple[Path, Path]:
     """Build the model and inspection tables from a station CSV or directory of daily grids.
 
-    A grid directory requires a Boolean catchment clone. The optional period
-    selects whole years inclusively. Return the lookup and inspection paths,
-    defaulting the latter to ``<output stem>_stations.csv`` beside the lookup.
-    """
-    source, output = as_path(source), as_path(output)
-    station_output = (
-        as_path(per_station)
-        if per_station is not None
-        else output.with_name(f"{output.stem}_stations.csv")
-    )
-    if period is not None:
-        first, last = period
-        if not (isinstance(first, int) and isinstance(last, int) and 1 <= first <= last <= 9999):
-            raise ValueError("The period must be an inclusive range of calendar years.")
+    A day counts as rainy at or above the threshold in mm/day. Rainy days are
+    counted at each station, or at each active clone cell of gridded input, per
+    year and month. Missing dates and values count toward the missing fraction
+    of a full calendar month, and an eligible month contributes its observed
+    count without scaling. The means over the years of each station or cell
+    then enter the basin mean of the calendar month with equal weight.
 
-    if source.is_dir():
+    A grid directory requires a Boolean catchment clone. The optional period
+    selects whole years inclusively. Return the lookup and inspection paths.
+    The inspection CSV defaults to ``<output stem>_stations.csv`` with each
+    station's monthly means, or ``<output stem>_cells.csv`` with a monthly
+    summary over the cells for gridded input.
+    """
+    _check_parameters(threshold, max_missing, period)
+    source, output = as_path(source), as_path(output)
+    gridded = source.is_dir()
+    if inspection is not None:
+        inspection = as_path(inspection)
+    else:
+        inspection = output.with_name(f"{output.stem}_{'cells' if gridded else 'stations'}.csv")
+
+    if gridded:
         if clone is None:
             raise ValueError("A directory of daily GeoTIFFs requires a catchment clone.")
         if delimiter != ";":
             raise ValueError("A custom delimiter applies only to station CSV input.")
         require_runtime_deps()
         from .conversions import TIFF_SUFFIXES
-        from .rainy_days_grid import grid_observations
+        from .rainy_days_grid import grid_cell_means
 
         clone = as_path(clone)
-        observations = grid_observations(source, clone, period)
         inputs = (clone, *(p for p in source.iterdir() if p.suffix.lower() in TIFF_SUFFIXES))
+        _check_outputs(output.resolve(), inspection.resolve(), inputs)
+        cell_means = grid_cell_means(source, clone, threshold, max_missing, period)
+        means = _monthly_means({month: cells.tolist() for month, cells in cell_means.items()})
+        header = ("month", "cells", "rainy_days", "minimum", "maximum")
+        rows = [
+            (month, cells.size, means[month], float(cells.min()), float(cells.max()))
+            for month, cells in cell_means.items()
+        ]
     else:
         if clone is not None:
             raise ValueError("A clone applies only to a directory of daily GeoTIFFs.")
+        _check_outputs(output.resolve(), inspection.resolve(), (source,))
         observations = station_observations(source, delimiter, period)
-        inputs = (source,)
+        station_means = _station_means(observations, threshold, max_missing)
+        means = _monthly_means(
+            {
+                month: [months[month] for months in station_means.values() if month in months]
+                for month in range(1, 13)
+            }
+        )
+        header = ("station", "month", "rainy_days")
+        rows = [
+            (station, month, months.get(month))
+            for station, months in sorted(station_means.items())
+            for month in range(1, 13)
+        ]
 
-    for target in (output, station_output):
-        if target.exists() and any(path.exists() and target.samefile(path) for path in inputs):
-            raise ValueError(f"Output {target} would overwrite an input file.")
-    write_rainy_days(
-        observations, output, station_output, threshold=threshold, max_missing=max_missing
-    )
-    return output, station_output
+    _write_tables(means, output.resolve(), inspection.resolve(), header, rows)
+    return output, inspection

@@ -476,7 +476,7 @@ with no eligible years for that month is omitted from its mean. The model
 table preserves fractional values. If any month lacks coverage or has a
 zero overall mean, the command reports the month and stops before writing.
 The comma-separated companion ``rainy_days_stations.csv`` lists each station's mean for each
-month, with a blank for unavailable means. Use ``--per-station PATH`` to
+month, with a blank for unavailable means. Use ``--inspection PATH`` to
 choose its location.
 
 For daily gridded precipitation, supply a directory of GeoTIFFs named by
@@ -488,8 +488,15 @@ date (for example, ``2020-02-29.tif``) and the catchment mask:
 
 Supply single-band rasters of daily totals in mm, aligned to the clone grid.
 The reader honors the band's scale, offset, no-data value and validity mask. Clone cells
-with value 1 are inside the catchment. Each daily
-value is the arithmetic mean of valid precipitation cells inside the active
-clone mask. The command applies the rainy-day threshold to this daily mean.
-An absent raster or a day with no valid catchment cells is a missing day.
-The inspection CSV identifies this series as ``clone``.
+with value 1 are inside the catchment. Each of these cells is counted as a
+station: the command applies the threshold to the cell's daily value, so the
+table holds the mean number of rainy days at a point, as the model expects
+when it divides each cell's monthly precipitation by it. Averaging the
+catchment first would count a day on which half of the catchment rains as a
+rainy day everywhere, and could miss scattered storms entirely. An absent
+raster is a missing day for every cell, and a no-data or masked value is a
+missing day for its cell. ``--max-missing`` applies to each cell and month.
+For each calendar month, the cells with eligible years enter the mean with
+equal weight. The companion ``rainy_days_cells.csv`` summarizes each month
+with the number of those cells and the mean, minimum and maximum of their
+rainy days.

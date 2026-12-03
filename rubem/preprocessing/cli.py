@@ -367,12 +367,12 @@ def rainy_days_command(
         Path,
         typer.Option("-o", "--output", dir_okay=False, help="Monthly model lookup table to write."),
     ],
-    per_station: Annotated[
+    inspection: Annotated[
         Path | None,
         typer.Option(
-            "--per-station",
+            "--inspection",
             dir_okay=False,
-            help="Inspection CSV (default: <output stem>_stations.csv).",
+            help="Inspection CSV (default: <output stem>_stations.csv, or _cells.csv for grids).",
         ),
     ] = None,
     clone: Annotated[
@@ -396,7 +396,10 @@ def rainy_days_command(
     max_missing: Annotated[
         float,
         typer.Option(
-            "--max-missing", min=0, max=1, help="Maximum missing fraction of a station-month."
+            "--max-missing",
+            min=0,
+            max=1,
+            help="Maximum missing fraction of a station-month or cell-month.",
         ),
     ] = 0.0,
 ) -> None:
@@ -407,7 +410,7 @@ def rainy_days_command(
         lambda: build_rainy_days(
             source,
             output,
-            per_station=per_station,
+            inspection=inspection,
             clone=clone,
             delimiter=delimiter,
             threshold=threshold,
