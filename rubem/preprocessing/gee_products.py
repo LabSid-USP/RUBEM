@@ -1,6 +1,7 @@
 """Earth Engine image recipes and the provenance recorded for each RUBEM input."""
 
 import math
+import numbers
 from datetime import date
 
 from ._io import PreprocessingError
@@ -45,9 +46,15 @@ _UNITS = {
 # FAO Irrigation and Drainage Paper 56, equation 47, for z = 10 m.
 _WIND_10M_TO_2M = 4.87 / math.log(67.8 * 10 - 5.42)
 
+_DEFAULT_RAINY_DAY_THRESHOLD_MM = 0.1
 
-def product_info(variable, source=None, statistic=None, asset=None) -> dict:
-    """Validate a product selection and return its JSON-serializable recipe."""
+
+def product_info(variable, source=None, statistic=None, asset=None, threshold=None) -> dict:
+    """Validate a product selection and return its JSON-serializable recipe.
+
+    ``threshold`` is the daily precipitation in mm at or above which a day counts
+    as rainy. It applies only to ``rainy-days`` and defaults to 0.1 mm.
+    """
     if variable not in _SOURCES:
         raise PreprocessingError(f"Unknown Earth Engine variable: {variable!r}")
     options = _SOURCES[variable]
@@ -59,6 +66,8 @@ def product_info(variable, source=None, statistic=None, asset=None) -> dict:
         )
     if statistic is not None and variable != "ndvi":
         raise PreprocessingError("A statistic can only be selected for NDVI.")
+    if threshold is not None and variable != "rainy-days":
+        raise PreprocessingError("A threshold can only be selected for rainy days.")
     if variable == "soil":
         if not isinstance(asset, str) or not asset.strip():
             raise PreprocessingError(
@@ -104,7 +113,17 @@ def product_info(variable, source=None, statistic=None, asset=None) -> dict:
             info.update(scale_factor=0.00686666, offset=225, packed_zero=-32767)
             info["masks"].append("pr >= -32767")
         if variable == "rainy-days":
-            info["formula"] = "sum of days with decoded precipitation > 0 mm"
+            threshold = _DEFAULT_RAINY_DAY_THRESHOLD_MM if threshold is None else threshold
+            if (
+                isinstance(threshold, bool)
+                or not isinstance(threshold, numbers.Real)
+                or not math.isfinite(threshold)
+                or threshold <= 0
+            ):
+                raise PreprocessingError("The rainy-day threshold must be finite and positive.")
+            threshold = float(threshold)  # NumPy and Fraction values are not JSON numbers
+            info["threshold_mm"] = threshold
+            info["formula"] = f"sum of days with decoded precipitation >= {threshold} mm"
     elif variable == "pet":
         info.update(statistic="monthly source image", scale_factor=0.1)
     elif variable == "wind":
@@ -207,7 +226,7 @@ def build_image(ee, variable, info, region, start=None, end=None):
         days = (date.fromisoformat(end) - date.fromisoformat(start)).days
         complete = daily.count().eq(days)
         if variable == "rainy-days":
-            daily = daily.map(lambda image: image.gt(0))
+            daily = daily.map(lambda image: image.gte(info["threshold_mm"]))
         image = daily.sum().updateMask(complete)
     elif variable == "pet":
         image = collection.first().select("pet").multiply(info["scale_factor"])

@@ -115,11 +115,16 @@ def download(
     source: str | None = None,
     statistic: str | None = None,
     asset: str | None = None,
+    threshold: float | None = None,
 ) -> list[Path]:
-    """Download a static image or a half-open range of whole calendar months."""
+    """Download a static image or a half-open range of whole calendar months.
+
+    ``threshold`` is the rainy-day threshold in mm/day (``rainy-days`` only,
+    0.1 by default); a day counts when its precipitation is at or above it.
+    """
     if not project or not project.strip():
         raise PreprocessingError("A registered Earth Engine project is required.")
-    recipe = product_info(variable, source, statistic, asset)
+    recipe = product_info(variable, source, statistic, asset, threshold)
     periods = _periods(variable, start, end)
     prefix = _PREFIX[variable] if prefix is None else prefix
     if not prefix or any(char in prefix for char in ("/", "\\", ".", ":")):
