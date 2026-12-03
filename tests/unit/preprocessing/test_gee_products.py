@@ -42,7 +42,8 @@ class Pixel(float):
         return Pixel(int(self) & bits)
 
     def updateMask(self, valid):
-        return self if valid else Pixel(math.nan)
+        # A masked (NaN) mask masks the sample, as in Earth Engine.
+        return self if valid and not math.isnan(valid) else Pixel(math.nan)
 
     def where(self, test, value):
         return Pixel(value) if test else self
@@ -54,9 +55,10 @@ class Pixel(float):
         return self
 
 
-def granule(**bands):
+def granule(properties=None, **bands):
     image = Mock()
     image.select.side_effect = lambda name: Pixel(bands[name])
+    image.get.side_effect = lambda name: (properties or {})[name]
 
     def ndvi(names):
         nir, red = (bands[name] for name in names)
@@ -94,6 +96,7 @@ def collection(images):
 
 def monthly(variable, images, *, source=None, statistic=None, end="2024-03-01", **options):
     ee = Mock()
+    ee.Number.side_effect = Pixel
     observations = collection(images)
     ee.ImageCollection.return_value = observations
     info = product_info(variable, source, statistic, **options)
@@ -188,6 +191,46 @@ def test_br_dwgd_unpacks_each_day_and_treats_quantized_zero_as_dry(variable, opt
     assert math.isnan(
         monthly(variable, images[:-1] + [granule(pr=-32768)], source="br-dwgd", **options)
     )
+
+
+# Packing of BR-DWGD v3.2.4: unsigned bytes, 0 is the fill value.
+BR_DWGD_PACKING = {
+    "u2": (0.0590551181102362, -0.0590551181102362),
+    "RH": (0.393700787401575, -0.393700787401575),
+}
+
+
+def packed_day(band, raw, step=1):
+    mult, add = (value * step for value in BR_DWGD_PACKING[band])
+    return granule({f"BAND_{band}_MULT": mult, f"BAND_{band}_ADD": add}, **{band: raw})
+
+
+@pytest.mark.parametrize(("variable", "band"), [("wind", "u2"), ("relative-humidity", "RH")])
+def test_br_dwgd_averages_daily_values_decoded_with_each_image_packing(variable, band):
+    mult, _ = BR_DWGD_PACKING[band]
+    calm = packed_day(band, 1)  # decodes to zero and stays valid
+    finer = packed_day(band, 69, step=0.5)  # its own packing decodes it to 34 steps
+    images = [packed_day(band, 35)] * 27 + [finer, calm]
+    expected = 28 * 34 * mult / 29
+    assert monthly(variable, images, source="br-dwgd") == pytest.approx(expected)
+    assert math.isnan(monthly(variable, images[:-1], source="br-dwgd"))
+    fill = packed_day(band, 0)
+    assert math.isnan(monthly(variable, images[:-1] + [fill], source="br-dwgd"))
+
+
+@pytest.mark.parametrize(
+    ("variable", "band", "units"), [("wind", "u2", "m/s"), ("relative-humidity", "RH", "%")]
+)
+def test_br_dwgd_daily_recipe_names_band_and_per_image_packing(variable, band, units):
+    info = product_info(variable, "br-dwgd")
+    assert info["collection"] == "projects/ee-alexandrexavier/assets/BR-DWGD"
+    assert info["bands"] == [band]
+    assert info["units"] == units
+    assert info["statistic"] == "mean of the daily values"
+    assert info["scale_factor"] == f"BAND_{band}_MULT property of each image"
+    assert info["offset"] == f"BAND_{band}_ADD property of each image"
+    assert "height_conversion_factor" not in info
+    assert json.loads(json.dumps(info)) == info
 
 
 def test_pet_scales_monthly_depth_to_mm():
