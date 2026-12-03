@@ -77,12 +77,15 @@ def collection(images):
         size=lambda: Mock(getInfo=lambda: min(n, len(images)))
     )
     result.select.return_value = result
+    result.sort.return_value = result  # fixtures are listed in time order
     result.map.side_effect = lambda function: collection([function(image) for image in images])
     if images:
         result.first.return_value = images[0]
     if all(isinstance(image, Pixel) for image in images):
         valid = [value for value in images if math.isfinite(value)]
         result.count.return_value = Pixel(len(valid))
+        # The mosaic shows the last valid value, as later images are on top.
+        result.mosaic.return_value = Pixel(valid[-1] if valid else math.nan)
         for name, reducer in [
             ("mean", mean),
             ("median", median),
@@ -334,15 +337,21 @@ def test_static_and_monthly_dates_are_distinct(variable, start, end):
 def test_sentinel_defaults_to_median_and_can_use_most_recent_scene():
     info = product_info("ndvi", "sentinel-2")
     assert info["statistic"] == "median" and info["scale_factor"] == 1
-    scene = granule(B8=3000, B4=1000)
-    assert monthly("ndvi", [scene], source="sentinel-2") == 0.5
+    older, newer = granule(B8=3000, B4=1000), granule(B8=4000, B4=1000)
+    assert monthly("ndvi", [older], source="sentinel-2") == 0.5
+    latest = {"source": "sentinel-2", "statistic": "latest"}
+    assert monthly("ndvi", [older, newer], **latest) == pytest.approx(0.6)
+    # A cell the newest scene does not cover keeps the previous scene's value.
+    assert monthly("ndvi", [older, granule(B8=0, B4=0)], **latest) == 0.5
+
+
+def test_latest_sentinel_value_sorts_scenes_oldest_first():
     ee = Mock()
-    images = collection([scene])
-    images.sort.return_value.first.return_value = scene
+    images = collection([granule(B8=3000, B4=1000)])
     ee.ImageCollection.return_value = images
     info = product_info("ndvi", "sentinel-2", "latest")
-    assert build_image(ee, "ndvi", info, "region", "2020-01-01", "2020-02-01") == 0.5
-    images.sort.assert_called_once_with("system:time_start", False)
+    build_image(ee, "ndvi", info, "region", "2020-01-01", "2020-02-01")
+    images.sort.assert_called_once_with("system:time_start")
 
 
 @pytest.mark.parametrize("variable", ["pet", "relative-humidity"])
