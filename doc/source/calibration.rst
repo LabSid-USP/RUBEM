@@ -462,10 +462,9 @@ committed to it:
 
    Calibrating 8 free parameter(s) with 128 population member(s) per generation and at most 100 generation(s): up to 12928 model run(s), on 15 worker process(es).
 
-The size of the population the search actually built is recorded as
-``population_size`` in :file:`result.json`, together with the number of
-evaluations and of generations it really spent. That number, and not the
-announced one, is what ran.
+In :file:`result.json`, ``population_size`` gives the size of the population
+returned by the optimizer. A search that ends early reports the announced
+size, since the optimizer did not return a population.
 
 Inputs
 ------
@@ -673,19 +672,17 @@ with; :file:`evaluations.csv` is comma-separated.
    compared, and a value either series does not offer is left as an empty cell.
    The search keeps no output of its own — every evaluation writes into a
    temporary directory that is removed again — so the winning candidate is run
-   once more, after the search, to produce this table. It is the last thing the
-   run does before the summary, so a failure of that final run is reported with
-   :file:`stations.csv` and the calibrated configuration already written and
-   :file:`result.json` not written at all; the search itself has finished and
-   its table is complete.
+   once more, after the search, to produce this table. The runner writes
+   :file:`result.json` before starting the re-run and adds ``best_series`` to
+   its artifacts once the table is complete. If the re-run fails, the summary,
+   station metrics and calibrated configuration are already available.
 
 :file:`result.json`
    The summary: ``best_parameters`` (the nine parameters, the derived ``w_3``
-   included), ``best_nse``, ``best_objective``, ``nfev`` and ``nit`` (the
-   evaluations and generations the search spent), ``success`` and ``message``
-   from the optimizer, ``population_size``, an ``artifacts`` object naming
-   every file above, :file:`provenance.json` included, and a ``settings``
-   object with ``variable``,
+   included), ``best_nse``, ``best_objective``, ``termination``, ``success``,
+   ``message``, ``nfev``, ``nit``, ``population_size``, an ``artifacts``
+   object naming every file that was written, :file:`provenance.json`
+   included, and a ``settings`` object with ``variable``,
    ``spinup_steps``, ``maxiter``, ``popsize``, ``seed``, ``workers``,
    ``temp_dir``, ``init``, ``strategy``, ``mutation``, ``recombination``,
    ``polish``, ``bounds``, ``fixed`` and ``stations``. The workers, the
@@ -693,6 +690,15 @@ with; :file:`evaluations.csv` is comma-separated.
    — the bounds one entry per searched parameter, the settings ranges already
    narrowed — and not the defaults left unset on the command line, so the
    summary describes a calibration that can be repeated.
+
+   ``termination`` is ``finished`` when SciPy returns. In that case ``success``,
+   ``message``, ``nfev`` and ``nit`` are SciPy's values, including when it
+   reaches the generation limit. An exception sets ``termination`` to
+   ``interrupted`` for Ctrl+C, ``worker_died`` for a broken worker pool, or
+   ``error`` for another exception. Then ``success`` is false, ``message``
+   describes the exception, ``nfev`` counts the recorded evaluations and
+   ``nit`` is the last generation reported by the callback (zero before the
+   first callback).
 
 :file:`<config>-calibrated.json`
    The calibrated configuration: the input document with the best parameters
@@ -710,24 +716,44 @@ behaving differently from the others, for a candidate that is not the best one.
 
 .. warning::
 
-   Use a fresh run directory for each calibration. RUBEM refuses a directory
-   that already contains :file:`provenance.json` or evaluation records. This
-   preserves the original settings even if the search stopped before its first
-   evaluation.
+   Use a fresh run directory for each calibration. Output files must have
+   different paths from the input configuration and observations. RUBEM refuses
+   a directory that already contains :file:`provenance.json` or evaluation
+   records. This preserves the original settings even if the search stopped
+   before its first evaluation.
 
 An interrupted run
 ``````````````````
 
-A search that is interrupted, or that dies, after its first evaluation still
-leaves the evaluations it made: the records are already on disk, and they are
-consolidated into :file:`evaluations.csv` on the way out, with a message saying
-where they are. Together with the :file:`observed.csv` and
-:file:`provenance.json` written before the search and the records themselves,
-that is the whole history of the run. What needs the finished search is not
-written: :file:`result.json`,
-:file:`stations.csv`, :file:`best_<variable>.csv` and the calibrated
-configuration. Since a run directory is never reused, an interrupted run is
-read from its table and a new directory is used for the next attempt.
+Before the search starts, the runner creates :file:`evaluations.csv` with
+its column headers. After each generation, it atomically replaces the table
+with all evaluations recorded so far. If the parent process is killed, the
+last published table remains available. Evaluations completed since that
+update can be found in :file:`evaluations/`. A hidden staging directory
+left by an abrupt stop may hold an unfinished copy. The runner flushes the
+CSV to storage before replacement and syncs the run directory where supported.
+Recovery after a power loss depends on the filesystem and backing storage.
+
+When the search returns or raises an exception, the runner updates the table
+with the remaining records. If a checkpoint write fails, the runner logs a
+warning and retries at the next update. On Windows, opening
+:file:`evaluations.csv` in a spreadsheet viewer can block its replacement.
+Close the CSV in that program to allow the next update. If the final update
+fails, the runner still saves a usable best candidate. Its summary links to
+the worker records in ``artifacts.evaluations_dir`` and omits
+``artifacts.evaluations_csv``.
+
+On a search exception, if any evaluation produced a usable objective, the
+runner writes :file:`result.json`, :file:`stations.csv` and
+:file:`<config>-calibrated.json` from the best record. The recovery log names
+the saved table and summary. Recovery uses the recorded parameters and station
+metrics, so it skips the model re-run and omits ``best_series`` from the summary.
+
+If every recorded evaluation failed, the table contains the errors and there
+is no best candidate to summarize. If no evaluation was recorded,
+:file:`evaluations.csv` contains only its header.
+For another attempt, use a new run directory. When a calibrated configuration
+was recovered, pass it with ``-c`` to start from those parameters.
 
 Process model of the calibration
 --------------------------------
@@ -804,8 +830,8 @@ When a worker is killed
 A worker that disappears before it finishes its evaluation ends the
 calibration, and the most common reason is the system killing it for lack of
 memory: every worker holds the rasters of one model run. The message says so,
-advises a lower ``--workers`` and names the table of the evaluations made up to
-that point, which is written on the way out.
+advises a lower ``--workers`` and names what the run saved on its way out;
+`An interrupted run`_ describes exactly what that is.
 
 Definitions worth knowing
 -------------------------

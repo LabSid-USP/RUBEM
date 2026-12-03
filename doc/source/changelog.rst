@@ -37,6 +37,14 @@ Added
   and software environment before the search starts, including for interrupted
   runs. Completed runs link to it from :file:`result.json`
   (`#358 <https://github.com/LabSid-USP/RUBEM/issues/358>`__).
+- Calibrations now publish :file:`evaluations.csv` before the search and
+  refresh it atomically after each generation.
+  Interrupted or failed calibration searches save the best recorded
+  parameters, station metrics and calibrated configuration. The new
+  ``termination`` field in :file:`result.json` identifies how the search
+  ended. A finished search also preserves its summary if the final model
+  run for ``best_<variable>.csv`` fails
+  (`#359 <https://github.com/LabSid-USP/RUBEM/issues/359>`__).
 - Added ``rubem run --allow-blocking-problems``, which runs the model even when the input
   validation finds blocking problems: the same checks run, every problem is still reported
   (the non-blocking ones as warnings, the blocking ones as errors, followed by one error line
