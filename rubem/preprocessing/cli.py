@@ -389,7 +389,7 @@ def rainy_days_command(
         typer.Option(
             "--threshold", min=0, help="Positive rainfall threshold for a rainy day (mm/day)."
         ),
-    ] = 1.0,
+    ] = 0.1,
     period: Annotated[
         str | None, typer.Option("--period", help="Inclusive range of years, YYYY-YYYY.")
     ] = None,

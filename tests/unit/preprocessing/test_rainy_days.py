@@ -2,7 +2,8 @@
 
 Station 1 averages January 10 and 11 (10.5) and station 2 has only 6, so the
 basin mean is 8.25. February counts 2020-02-29. March leaves out station 2,
-whose missing share is 10/31. April counts a 1 mm day and ignores 0.999 mm.
+whose missing share is 10/31. With a 1 mm threshold, April counts a 1 mm day
+and ignores 0.999 mm.
 The long file is ``date;Station;Value`` with those numeric station ids.
 """
 
@@ -79,6 +80,7 @@ def inspection_table(path):
 def run(tmp_path, layout="long", **options):
     source = tmp_path / "precip.csv"
     write_series(source, layout)
+    options.setdefault("threshold", 1.0)
     return build_rainy_days(source, tmp_path / "rainydays.txt", **options)
 
 
@@ -135,7 +137,7 @@ def test_comma_delimiter(tmp_path):
     source.write_text(source.read_text(encoding="utf-8").replace(";", ","), encoding="utf-8")
     output = tmp_path / "rainydays.txt"
 
-    assert build_rainy_days(source, output, delimiter=",") == (
+    assert build_rainy_days(source, output, delimiter=",", threshold=1.0) == (
         output,
         tmp_path / "rainydays_stations.csv",
     )
@@ -149,6 +151,18 @@ def _year(header, cells):
         for day in range(1, calendar.monthrange(2019, month)[1] + 1):
             lines.append(f"2019-{month:02d}-{day:02d};{cells(day)}")
     return "\n".join(lines) + "\n"
+
+
+def test_default_threshold_counts_a_tenth_of_a_millimetre(tmp_path):
+    source = tmp_path / "precip.csv"
+    readings = {1: "0.1", 2: "0.09"}
+    source.write_text(
+        _year("date;Station;Value", lambda day: f"1;{readings.get(day, '0')}"), encoding="utf-8"
+    )
+
+    output, _inspection = build_rainy_days(source, tmp_path / "rainydays.txt")
+
+    assert model_means(output) == dict.fromkeys(range(1, 13), 1.0)
 
 
 @pytest.mark.parametrize(

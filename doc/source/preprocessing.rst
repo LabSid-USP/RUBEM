@@ -463,7 +463,9 @@ the model table path followed by the inspection CSV path:
        "stations.csv", "rainy_days.txt", period=(1991, 2020), max_missing=0.10
    )
 
-A day counts when its total reaches the positive ``--threshold`` (default 1.0 mm/day).
+A day counts when its total reaches the positive ``--threshold`` in mm/day. The default,
+0.1 mm/day, counts every day with measurable rainfall and reproduces the monthly
+rainy-day count (``NumDiasDeChuva``) of ANA HidroWeb station records.
 Within the inclusive period, the command counts rainy days separately for
 each station, year and month. By default it uses only complete months.
 With ``--max-missing 0.10``, it accepts a month with at most 10% missing

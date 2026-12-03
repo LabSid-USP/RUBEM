@@ -122,7 +122,7 @@ def build_rainy_days(
     inspection: PathInput | None = None,
     clone: PathInput | None = None,
     delimiter: str = ";",
-    threshold: float = 1.0,
+    threshold: float = 0.1,
     period: tuple[int, int] | None = None,
     max_missing: float = 0.0,
 ) -> tuple[Path, Path]:
