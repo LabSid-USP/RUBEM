@@ -35,6 +35,7 @@ warnings.warn(
 import errno
 import glob
 import os
+import stat
 
 import numpy as np
 from osgeo import gdal
@@ -67,15 +68,13 @@ class Tif2pcrTss(DynamicModel):
     def initial(self):
         """Prepare the set of input variables to run the timestep 1"""
 
-        # Reject a missing path or a regular file before the first time step.
-        if not os.path.isdir(self.Raster_path):
-            if os.path.exists(self.Raster_path):
-                raise NotADirectoryError(
-                    errno.ENOTDIR, os.strerror(errno.ENOTDIR), self.Raster_path
-                )
-            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), self.Raster_path)
+        # Resolve the directory once: the time steps neither depend on the caller's
+        # working directory nor start from a path that is not a directory.
+        if not stat.S_ISDIR(os.stat(self.Raster_path).st_mode):
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), self.Raster_path)
+        self._directory = os.path.realpath(self.Raster_path)
         # files
-        self.Raster_files = glob.glob(os.path.join(self.Raster_path, "*.tif"))
+        self.Raster_files = glob.glob(os.path.join(self._directory, "*.tif"))
 
     def dynamic(self):
         """Return PCRaster MAP Series files from .tif format files
@@ -92,7 +91,7 @@ class Tif2pcrTss(DynamicModel):
 
         pcr_file = numpy2pcr(Scalar, file_array, -999)
 
-        self.report(pcr_file, os.path.join(self.Raster_path, self.file_name))
+        self.report(pcr_file, os.path.join(self._directory, self.file_name))
 
 
 if __name__ == "__main__":

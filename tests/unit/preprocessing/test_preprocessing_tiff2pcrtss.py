@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import numpy as np
@@ -6,6 +7,13 @@ from pcraster.framework import DynamicFramework
 
 from rubem.preprocessing._io import ValueScale, read_raster, write_geotiff, write_pcraster_map
 from tests.helpers.compare import ensure_gdal_drivers
+
+
+def chdir_error(path):
+    """Return the error type ``os.chdir()``, which the legacy model called, raises for ``path``."""
+    with pytest.raises(OSError) as error:
+        os.chdir(path)
+    return type(error.value)
 
 
 @pytest.mark.unit
@@ -29,18 +37,44 @@ def test_legacy_tif_series_runs_from_a_relative_input_directory(tmp_path, monkey
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "kind, error", [("file", NotADirectoryError), ("missing", FileNotFoundError)]
-)
-def test_legacy_tif_series_rejects_an_input_path_that_is_not_a_directory(tmp_path, kind, error):
+@pytest.mark.parametrize("kind", ["file", "missing", "below a file"])
+def test_legacy_tif_series_rejects_an_input_path_that_is_not_a_directory(tmp_path, kind):
     from rubem.preprocessing.tif2pcrtss import Tif2pcrTss
 
     ensure_gdal_drivers()
     clone = write_pcraster_map(
         tmp_path / "clone.map", np.ones((2, 2)), ValueScale.SCALAR, (0, 1, 0, 2, 0, -1)
     )
-    directory = clone if kind == "file" else tmp_path / "missing"
+    directory = {"file": clone, "missing": tmp_path / "missing", "below a file": clone / "sub"}[
+        kind
+    ]
     model = Tif2pcrTss(str(directory), "etp", str(clone))
 
-    with pytest.raises(error):
+    with pytest.raises(chdir_error(directory)):
         model.initial()
+
+
+@pytest.mark.unit
+def test_legacy_tif_series_keeps_its_directory_when_the_caller_moves(tmp_path, monkeypatch):
+    from rubem.preprocessing.tif2pcrtss import Tif2pcrTss
+
+    ensure_gdal_drivers()
+    transform = (0, 1, 0, 2, 0, -1)
+    values = np.array([[1, 2], [3, 4]], np.float32)
+    clone = write_pcraster_map(tmp_path / "clone.map", values, ValueScale.SCALAR, transform)
+    write_geotiff(tmp_path / "inputs" / "one.tif", values, transform)
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path)
+    model = Tif2pcrTss("inputs", "etp", str(clone))
+    initial = model.initial
+
+    def initial_then_move():
+        initial()
+        monkeypatch.chdir(tmp_path / "elsewhere")
+
+    model.initial = initial_then_move
+    framework = DynamicFramework(model, 1)
+    framework.setQuiet()
+    framework.run()
+
+    np.testing.assert_array_equal(read_raster(tmp_path / "inputs" / "etp00000.001").array, values)

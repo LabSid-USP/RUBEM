@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import numpy as np
@@ -6,6 +7,13 @@ from pcraster.framework import DynamicFramework
 
 from rubem.preprocessing._io import ValueScale, read_raster, write_pcraster_map
 from tests.helpers.compare import ensure_gdal_drivers
+
+
+def chdir_error(path):
+    """Return the error type ``os.chdir()``, which the legacy model called, raises for ``path``."""
+    with pytest.raises(OSError) as error:
+        os.chdir(path)
+    return type(error.value)
 
 
 @pytest.mark.unit
@@ -39,10 +47,8 @@ def test_legacy_kriging_resolves_relative_station_file_in_output_directory(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "kind, error", [("file", NotADirectoryError), ("missing", FileNotFoundError)]
-)
-def test_legacy_kriging_rejects_an_output_path_that_is_not_a_directory(tmp_path, kind, error):
+@pytest.mark.parametrize("kind", ["file", "missing", "below a file"])
+def test_legacy_kriging_rejects_an_output_path_that_is_not_a_directory(tmp_path, kind):
     pytest.importorskip("pykrige")
     pytest.importorskip("skgstat")
     from rubem.preprocessing.kriging import Krige_Interpolation
@@ -51,8 +57,10 @@ def test_legacy_kriging_rejects_an_output_path_that_is_not_a_directory(tmp_path,
     clone = write_pcraster_map(
         tmp_path / "clone.map", np.ones((2, 2)), ValueScale.SCALAR, (0, 1, 0, 2, 0, -1)
     )
-    directory = clone if kind == "file" else tmp_path / "missing"
+    directory = {"file": clone, "missing": tmp_path / "missing", "below a file": clone / "sub"}[
+        kind
+    ]
     model = Krige_Interpolation(str(directory), str(clone), "stations.csv")
 
-    with pytest.raises(error):
+    with pytest.raises(chdir_error(directory)):
         model.initial()

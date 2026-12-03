@@ -44,3 +44,16 @@ def test_expected_directory_rejects_a_regular_file(tmp_path):
     regular_file.touch()
     with pytest.raises(NotADirectoryError):
         tif2map(regular_file)
+
+
+@pytest.mark.unit
+def test_an_empty_directory_name_is_not_the_working_directory(tmp_path, monkeypatch):
+    from rubem.preprocessing.tif2map import tif2map
+
+    ensure_gdal_drivers()
+    write_geotiff(tmp_path / "ids.tif", np.array([[1]], np.int32), (0, 1, 0, 1, 0, -1))
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(FileNotFoundError):
+        tif2map("")
+    assert not (tmp_path / "ids.map").exists()

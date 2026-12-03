@@ -34,6 +34,7 @@ warnings.warn(
 
 import errno
 import os
+import stat
 
 import numpy as np
 import pykrige.kriging_tools as kt
@@ -75,11 +76,12 @@ class Krige_Interpolation(DynamicModel):
         lry = uly + (ds.RasterYSize * yres)
         self.gridx = np.arange(ulx + (xres / 2), lrx, xres)
         self.gridy = np.arange(lry + (-yres / 2), uly, -yres)
-        # Reject a missing path or a regular file before the first time step.
-        if not os.path.isdir(self.Files_path):
-            if os.path.exists(self.Files_path):
-                raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), self.Files_path)
-            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), self.Files_path)
+        # Resolve the directory once: the time steps neither depend on the caller's
+        # working directory nor start from a path that is not a directory.
+        if not stat.S_ISDIR(os.stat(self.Files_path).st_mode):
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), self.Files_path)
+        self._directory = os.path.realpath(self.Files_path)
+        self.rain_file = os.path.realpath(self.rain_file)
 
         # User must define Number of lags (depends on the number of stations)
         self.n_lags = 25
@@ -125,7 +127,7 @@ class Krige_Interpolation(DynamicModel):
         self.rain = numpy2pcr(Scalar, self.z1, -999)
 
         # Second argument correspond to files prefix (e.g. 'prec','etp','kp')
-        self.report(self.rain, os.path.join(self.Files_path, "prec"))
+        self.report(self.rain, os.path.join(self._directory, "prec"))
 
 
 def main(output_dir, dem, stations, timesteps):
