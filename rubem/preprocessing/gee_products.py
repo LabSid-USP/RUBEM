@@ -120,7 +120,8 @@ def product_info(variable, source=None, statistic=None, asset=None, threshold=No
         info["statistic"] = "sum"
         info["masks"].append("every day in the requested window has valid precipitation")
         if source == "br-dwgd":
-            info.update(scale_factor=0.00686666, offset=225, packed_zero=-32767)
+            # scale_factor of the BR-DWGD v3.2.4 files, 225 / 32767: packed -32767 is 0 mm.
+            info.update(scale_factor=0.00686666463209937, offset=225, packed_zero=-32767)
             info["masks"].append("pr >= -32767")
         if variable == "rainy-days":
             threshold = _DEFAULT_RAINY_DAY_THRESHOLD_MM if threshold is None else threshold
@@ -184,7 +185,7 @@ def _sentinel_ndvi(image):
 
 
 def _decode_br_dwgd(image, info):
-    # Xavier's rounded scale gives the packed zero a small positive residual.
+    # Floating point leaves a residual of about 1e-13 on the packed zero; keep it dry.
     raw = image.select("pr")
     decoded = raw.multiply(info["scale_factor"]).add(info["offset"])
     return decoded.where(raw.eq(info["packed_zero"]), 0).updateMask(raw.gte(info["packed_zero"]))

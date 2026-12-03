@@ -180,7 +180,7 @@ def test_invalid_rainy_day_threshold(variable, threshold, message):
 @pytest.mark.parametrize(
     ("variable", "options", "expected"),
     [
-        ("precipitation", {}, 225.00701844),
+        ("precipitation", {}, 225 + 225 / 32767),
         ("rainy-days", {}, 1),
         ("rainy-days", {"threshold": 0.005}, 2),
     ],
@@ -191,6 +191,15 @@ def test_br_dwgd_unpacks_each_day_and_treats_quantized_zero_as_dry(variable, opt
     assert math.isnan(
         monthly(variable, images[:-1] + [granule(pr=-32768)], source="br-dwgd", **options)
     )
+
+
+def test_br_dwgd_precipitation_uses_the_exact_packing_scale():
+    # Sixteen steps above the packed zero: 0.10987 mm with 225 / 32767, while the
+    # rounded scale 0.00686666 would give 0.11002 mm and count a rainy day at 0.11 mm.
+    images = [granule(pr=-32767)] * 28 + [granule(pr=-32751)]
+    precipitation = monthly("precipitation", images, source="br-dwgd")
+    assert precipitation == pytest.approx(16 * 225 / 32767, abs=1e-9)
+    assert monthly("rainy-days", images, source="br-dwgd", threshold=0.11) == 0
 
 
 # Packing of BR-DWGD v3.2.4: unsigned bytes, 0 is the fill value.
