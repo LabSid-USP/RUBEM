@@ -351,6 +351,15 @@ def write_geotiff(
     )
     if not type_code:
         raise PreprocessingError(f"Unsupported data type for GeoTIFF: {gdal_type or array.dtype}")
+    if (
+        nodata is not None
+        and type_code in (gdal.GDT_Int64, gdal.GDT_UInt64)
+        and not _fits_64_bit_integer(nodata, type_code == gdal.GDT_UInt64)
+    ):
+        raise PreprocessingError(
+            f"A 64-bit integer GeoTIFF needs an integer no-data value within its range, "
+            f"not {nodata}."
+        )
     with AtomicOutput(destination) as temporary:
         # GDAL derives the driver from the extension of the final name; the
         # temporary file keeps it after the destination name.
@@ -360,7 +369,9 @@ def write_geotiff(
         try:
             band = dataset.GetRasterBand(1)
             if nodata is not None:
-                band.SetNoDataValue(float(nodata))
+                band.SetNoDataValue(
+                    int(nodata) if type_code in (gdal.GDT_Int64, gdal.GDT_UInt64) else float(nodata)
+                )
             band.WriteArray(array)
             dataset.SetGeoTransform(tuple(float(v) for v in geotransform))
             if projection:
@@ -369,6 +380,15 @@ def write_geotiff(
         finally:
             dataset = None
     return as_path(destination)
+
+
+def _fits_64_bit_integer(value, unsigned: bool) -> bool:
+    try:
+        integral = int(value)
+    except (OverflowError, ValueError):
+        return False
+    low, high = (0, 2**64 - 1) if unsigned else (-(2**63), 2**63 - 1)
+    return integral == value and low <= integral <= high
 
 
 def write_pcraster_map(
