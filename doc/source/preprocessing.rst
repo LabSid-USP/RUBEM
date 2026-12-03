@@ -27,12 +27,12 @@ They write a new manifest with source and target columns after all members
 have been processed. If validation fails before writing starts, an earlier
 manifest may still be present.
 
-Except for ``align``, the commands read only the first band of each raster.
-Extract any other band into its own file first, for example with
-``gdal_translate -b 3 humidity.tif humidity_03.tif``. They also treat a cell
-as missing only when its value is not finite or equals the no-data value its
-band declares, and they ignore GDAL mask bands. Write a declared no-data value
-into any cell that only a mask excludes before using these commands.
+Except for ``align``, the commands read only the first band of each input
+raster. Extract any other band into its own file first, for example with
+``gdal_translate -b 3 humidity.tif humidity_03.tif``. They do not read GDAL
+mask bands. To exclude a cell that only a mask marks as missing, first write
+into it a value that the band declares as no-data. ``krige`` uses only the
+grid of its clone, not its cell values.
 
 info
 ----
@@ -219,9 +219,9 @@ range used to fit the formula produce a warning.
 
 By default, each pair produces one PCRaster map, for example
 :file:`kp/kp000000.001`. ``--first-step`` (default ``1``) sets the step number
-of the first member, and ``--nodata`` (default ``-9999``) sets the output
-no-data value. PCRaster output requires a north-up grid with square cells and
-eastward-increasing column coordinates. Use ``--format tif`` to produce
+of the first member, and ``--nodata`` (default ``-9999``) sets the no-data
+value of GeoTIFF members. PCRaster output requires a north-up grid with square
+cells and eastward-increasing column coordinates. Use ``--format tif`` to produce
 GeoTIFFs such as :file:`kp/kp00000001.tif`. The manifest records the wind
 and humidity inputs for each output.
 
