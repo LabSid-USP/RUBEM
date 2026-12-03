@@ -27,6 +27,13 @@ They write a new manifest with source and target columns after all members
 have been processed. If validation fails before writing starts, an earlier
 manifest may still be present.
 
+Except for ``align``, the commands read only the first band of each raster.
+Extract any other band into its own file first, for example with
+``gdal_translate -b 3 humidity.tif humidity_03.tif``. They also treat a cell
+as missing only when its value is not finite or equals the no-data value its
+band declares, and they ignore GDAL mask bands. Write a declared no-data value
+into any cell that only a mask excludes before using these commands.
+
 info
 ----
 
@@ -149,7 +156,7 @@ this example supplies five stations and two steps:
    1250;1250;20;1
    250;250;30;1
    1250;250;40;1
-   750;750;50;1
+   1100;700;50;1
 
 For one observation per row, use ``--stations-format long`` and the header
 ``step;id;x;y;value``. Steps in that file start at 1 and have no gaps. Each
@@ -211,8 +218,9 @@ in a fetch raster must be positive. Fetch distances outside the 20 to 30 m
 range used to fit the formula produce a warning.
 
 By default, each pair produces one PCRaster map, for example
-:file:`kp/kp000000.001`.
-PCRaster output requires a north-up grid with square cells and
+:file:`kp/kp000000.001`. ``--first-step`` (default ``1``) sets the step number
+of the first member, and ``--nodata`` (default ``-9999``) sets the output
+no-data value. PCRaster output requires a north-up grid with square cells and
 eastward-increasing column coordinates. Use ``--format tif`` to produce
 GeoTIFFs such as :file:`kp/kp00000001.tif`. The manifest records the wind
 and humidity inputs for each output.
@@ -262,9 +270,11 @@ Python callers can use the same operation directly. The return value is the list
 
     rainfall_files = align("rainfall", "clone.tif", "rainfall_aligned", resampling="average")
 
+``rubem.preprocessing`` is not part of the stable ``rubem.api`` surface (see :doc:`api`) and may change without a minor version bump.
+
 Use the CRS that describes the clone's existing coordinates. ``--clone-crs`` and ``--source-crs`` supply missing metadata. When both inputs have a CRS, the source is reprojected as needed. When neither has a CRS, the tool assumes the same local coordinate system. If only one has a CRS, supply the missing one.
 
-Set ``--value-scale`` for untagged class rasters. A PCRaster value-scale tag supplies the default when present. A tag that RUBEM does not recognize, such as ``VS_NOTDETERMINED``, needs ``--value-scale``. Other sources default to ``scalar``.
+Set ``--value-scale`` for untagged class rasters. A recognized PCRaster value-scale tag sets the value scale, and a different ``--value-scale`` is rejected. A tag that RUBEM does not recognize, such as ``VS_NOTDETERMINED``, needs ``--value-scale``. Other sources default to ``scalar``.
 
 - Scalar values default to ``bilinear``. Use ``average`` to aggregate continuous observations onto coarser cells, or choose ``cubic``, ``nearest``, or ``mode``.
 - Boolean, nominal, ordinal, and directional values default to ``nearest`` and also accept ``mode``. Both methods select existing values.
@@ -273,7 +283,7 @@ Set ``--value-scale`` for untagged class rasters. A PCRaster value-scale tag sup
 Interpolation mixes neighboring cells
 """""""""""""""""""""""""""""""""""""
 
-``bilinear``, the default for scalar data, ``cubic``, and ``average`` compute an aligned cell from several source cells. Check that this is what you want for your dataset. A source that stores missing values as an ordinary number, such as 0 over the sea, has those values mixed into valid cells, for example along a coast. The altered values no longer equal the marker, so they cannot be masked afterwards. The command logs a warning whenever it uses one of these methods.
+``bilinear``, the default for scalar data, ``cubic``, and ``average`` compute an aligned cell from several source cells. Check that this is what you want for your dataset. A source that stores missing values as an ordinary number, such as 0 over the sea, has those values mixed into valid cells, for example along a coast. The altered values no longer equal the marker, so they cannot be masked afterwards. The command logs a warning once per run for each of these methods it uses.
 
 Before aligning, declare the marker as the no-data value or mask those cells; GDAL then leaves them out of the interpolation. For a source that uses 0 only to mark missing data:
 
