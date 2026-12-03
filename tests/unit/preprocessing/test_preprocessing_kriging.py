@@ -12,8 +12,12 @@ from tests.helpers.compare import ensure_gdal_drivers
 
 def chdir_error(path):
     """Return the error type ``os.chdir()``, which the legacy model called, raises for ``path``."""
-    with pytest.raises(OSError) as error:
-        os.chdir(path)
+    cwd = os.getcwd()
+    try:
+        with pytest.raises(OSError) as error:
+            os.chdir(path)
+    finally:
+        os.chdir(cwd)
     return type(error.value)
 
 

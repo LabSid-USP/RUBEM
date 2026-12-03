@@ -52,9 +52,11 @@ def _resolve_directory(path):
     :raises NotADirectoryError: If the path is not a directory.
     :raises PermissionError: If the process may not search the directory.
     """
+    path = os.fspath(path)
     if not stat.S_ISDIR(os.stat(path).st_mode):
         raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
-    if not os.access(path, os.X_OK):
+    # os.chdir() checks the effective ids; os.access() checks the real ones by default.
+    if not os.access(path, os.X_OK, effective_ids=os.access in os.supports_effective_ids):
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
     return os.path.realpath(path)
 
