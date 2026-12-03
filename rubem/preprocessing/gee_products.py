@@ -248,7 +248,8 @@ def build_image(ee, variable, info, region, start=None, end=None):
         raise PreprocessingError(f"Expected one monthly image from {dataset} in [{start}, {end}).")
 
     if info.get("statistic") == "latest":
-        image = _sentinel_ndvi(collection.sort("system:time_start", False).first())
+        # The mosaic puts later scenes on top; masked cells show the previous scene.
+        image = collection.sort("system:time_start").map(_sentinel_ndvi).mosaic()
     elif variable == "ndvi":
         if source == "modis":
             observations = collection.map(lambda image: _modis_ndvi(image, info["scale_factor"]))
