@@ -75,6 +75,20 @@ class TestCliRun:
         assert error.value.code == _deps.runtime_deps_message(["pcraster"])
 
     @pytest.mark.unit
+    def test_an_unexpected_import_error_propagates(self, config_path, monkeypatch, restore_logging):
+        failure = ImportError("unexpected import failure")
+
+        def fail():
+            raise failure
+
+        monkeypatch.setattr("rubem.cli.require_runtime_deps", fail)
+
+        with pytest.raises(ImportError) as error:
+            main(["run", "-c", str(config_path)])
+
+        assert error.value is failure
+
+    @pytest.mark.unit
     def test_run_prints_the_documented_progress(
         self, tmp_path, config_path, capsys, restore_logging
     ):
@@ -472,6 +486,37 @@ class TestConfigSchema:
         assert error.value.code == 2
         assert f'Specified file path "{missing}" does not exist.' in captured.err
         assert "Loading configuration" not in captured.out
+
+    @pytest.mark.unit
+    def test_a_configuration_file_the_system_cannot_inspect_is_a_usage_error(
+        self, config_path, monkeypatch, capsys, restore_logging
+    ):
+        def deny(path):
+            raise PermissionError(f"Permission denied: '{path}'")
+
+        monkeypatch.setattr("rubem.cli.validate_config_path", deny)
+
+        with pytest.raises(SystemExit) as error:
+            main(["run", "-c", str(config_path)])
+
+        assert error.value.code == 2
+        assert "Permission denied" in capsys.readouterr().err
+
+    @pytest.mark.unit
+    def test_an_unexpected_error_checking_the_configuration_file_propagates(
+        self, config_path, monkeypatch, restore_logging
+    ):
+        failure = RuntimeError("unexpected failure")
+
+        def fail(path):
+            raise failure
+
+        monkeypatch.setattr("rubem.cli.validate_config_path", fail)
+
+        with pytest.raises(RuntimeError) as error:
+            main(["run", "-c", str(config_path)])
+
+        assert error.value is failure
 
 
 class TestCliSettings:

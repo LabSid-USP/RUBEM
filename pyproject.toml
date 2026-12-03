@@ -146,7 +146,7 @@ select = [
 "rubem.__main__".msg = "Call the underlying library operation directly."
 "rubem.cli".msg = "Call the underlying library operation directly."
 "rubem.preprocessing.cli".msg = "Call the preprocessing operation directly."
-"rubem.validation.cli_validators".msg = "Use library validation for Python inputs."
+"rubem.validation.cli_validators".msg = "Use rubem.validation.config_path for Python inputs."
 
 [tool.ruff.lint.isort]
 known-first-party = ["rubem", "tests"]

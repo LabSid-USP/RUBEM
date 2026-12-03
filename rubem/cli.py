@@ -28,7 +28,7 @@ from .calibration import InitMethod
 from .configuration._problems import ConfigurationError
 from .configuration.app_settings import AppSettings
 from .preprocessing.cli import app as preprocess_app
-from .validation.cli_validators import file_path_cli_arg_validator
+from .validation.config_path import validate_config_path
 
 logger = logging.getLogger(__name__)
 
@@ -181,8 +181,8 @@ def _version_callback(value: bool) -> None:
 
 def _configfile_callback(value: Path) -> Path:
     try:
-        file_path_cli_arg_validator(str(value))
-    except Exception as e:  # argparse.ArgumentTypeError carries the message
+        validate_config_path(value)
+    except (ValueError, OSError) as e:
         raise typer.BadParameter(str(e)) from e
     return value
 

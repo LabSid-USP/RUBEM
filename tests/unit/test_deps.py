@@ -72,9 +72,10 @@ class TestRequireCalibrationDeps:
 
 
 @pytest.mark.unit
-def test_broken_kriging_dependency_gives_installation_guidance(monkeypatch):
+@pytest.mark.parametrize("failure", [ImportError, ValueError])
+def test_broken_kriging_dependency_gives_installation_guidance(monkeypatch, failure):
     def broken_spec(name):
-        raise ImportError(name)
+        raise failure(name)
 
     monkeypatch.setattr(_deps.importlib.util, "find_spec", broken_spec)
     with pytest.raises(ImportError, match="pykrige, skgstat") as error:
