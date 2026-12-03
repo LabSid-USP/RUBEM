@@ -78,25 +78,32 @@ def _periods(variable, start, end):
     return periods
 
 
-def _rainy_days_table(directory, members):
-    """Average wet-day counts across years at each cell, then across valid grid cells."""
+def _rainy_days_table(directory, members, inside):
+    """Average wet-day counts across years at each cell, then across the clone's cells.
+
+    ``inside`` marks the cells the clone defines. Cells outside it, and cells
+    without a count in any year (outside ``--area`` or masked by the source),
+    do not enter the mean.
+    """
     by_month = defaultdict(list)
     for start, name in members:
         by_month[date.fromisoformat(start).month].append(directory / name)
-    with (directory / "rainy_days.txt").open("w", encoding="ascii") as table:
-        for month, files in sorted(by_month.items()):
-            total = count = None
-            for file in files:
-                raster = read_raster(file)
-                if total is None:
-                    total = np.zeros(raster.array.shape, dtype=np.float64)
-                    count = np.zeros(raster.array.shape, dtype=np.int32)
-                valid = raster.mask()
-                total[valid] += raster.array[valid]
-                count[valid] += 1
-            covered = count > 0
-            mean = np.mean(total[covered] / count[covered])
-            table.write(f"{month} {mean:.12g}\n")
+    lines = []
+    for month, files in sorted(by_month.items()):
+        total = np.zeros(inside.shape, dtype=np.float64)
+        count = np.zeros(inside.shape, dtype=np.int32)
+        for file in files:
+            raster = read_raster(file)
+            valid = raster.mask()
+            total[valid] += raster.array[valid]
+            count[valid] += 1
+        covered = (count > 0) & inside
+        if not covered.any():
+            raise PreprocessingError(
+                f"rainy-days month {month}: no cell defined in the clone has a count."
+            )
+        lines.append(f"{month} {np.mean(total[covered] / count[covered]):.12g}\n")
+    (directory / "rainy_days.txt").write_text("".join(lines), encoding="ascii")
 
 
 def download(
@@ -149,6 +156,10 @@ def download(
     if destination.exists() or destination.is_symlink():
         raise PreprocessingError(f"Choose a new output directory: {destination} already exists.")
     grid = read_raster(clone)
+    # Only the rainy-days table reads the clone's values; the other products use its grid.
+    defined = grid.mask() if variable == "rainy-days" else None
+    if defined is not None and not defined.any():
+        raise PreprocessingError("The clone defines no cells for the rainy-days table.")
     crs = grid.projection
     if georeference:
         reference = read_raster(georeference)
@@ -177,9 +188,14 @@ def download(
             for (begin, stop), name in zip(periods, names, strict=True):
                 image = build_image(ee, variable, recipe, region, begin, stop)
                 data = download_grid(image, grid, crs)
-                if not np.any(np.isfinite(data) & (data != MISSING)):
+                valid = np.isfinite(data) & (data != MISSING)
+                if not valid.any():
                     raise PreprocessingError(
                         f"{variable} {begin or name}: no valid cells on the clone."
+                    )
+                if defined is not None and not (valid & defined).any():
+                    raise PreprocessingError(
+                        f"{variable} {begin}: no valid cells where the clone is defined."
                     )
                 if output_format == "map":
                     write_pcraster_map(
@@ -194,7 +210,7 @@ def download(
 
         members = [(begin, name) for (begin, _), name in zip(periods, names, strict=True)]
         if variable == "rainy-days":
-            _rainy_days_table(staging, members)
+            _rainy_days_table(staging, members, defined)
         provenance = {
             "variable": variable,
             "recipe": recipe,

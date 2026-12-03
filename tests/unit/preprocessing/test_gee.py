@@ -10,7 +10,13 @@ from osgeo import osr
 
 from rubem.cli import main
 from rubem.preprocessing import gee
-from rubem.preprocessing._io import PreprocessingError, read_raster, write_geotiff
+from rubem.preprocessing._io import (
+    PreprocessingError,
+    ValueScale,
+    read_raster,
+    write_geotiff,
+    write_pcraster_map,
+)
 
 pytestmark = pytest.mark.unit
 TRANSFORM = (-46.7, 0.01, 0, -23.5, 0, -0.01)
@@ -85,8 +91,49 @@ def test_rainy_days_averages_across_years_per_cell_first(tmp_path):
         write_geotiff(
             tmp_path / f"{year}.tif", np.array(values, dtype=np.float32), TRANSFORM, nodata=-9999
         )
-    gee._rainy_days_table(tmp_path, [("2001-02-01", "2001.tif"), ("2002-02-01", "2002.tif")])
+    members = [("2001-02-01", "2001.tif"), ("2002-02-01", "2002.tif")]
+    gee._rainy_days_table(tmp_path, members, np.ones((1, 2), bool))
     assert (tmp_path / "rainy_days.txt").read_text().strip() == "2 12.5"
+
+
+def test_rainy_days_table_averages_only_cells_defined_in_the_clone(tmp_path):
+    write_geotiff(
+        tmp_path / "2001.tif", np.array([[3, 9], [5, 7]], dtype=np.float32), TRANSFORM, nodata=-9999
+    )
+    gee._rainy_days_table(tmp_path, [("2001-04-01", "2001.tif")], np.array([[1, 0], [1, 0]], bool))
+    assert (tmp_path / "rainy_days.txt").read_text().strip() == "4 4"
+
+
+def test_rainy_days_table_refuses_a_month_without_clone_cells(tmp_path):
+    write_geotiff(
+        tmp_path / "2001.tif", np.array([[3, -9999]], dtype=np.float32), TRANSFORM, nodata=-9999
+    )
+    with pytest.raises(PreprocessingError, match="month 4: no cell defined in the clone"):
+        gee._rainy_days_table(tmp_path, [("2001-04-01", "2001.tif")], np.array([[0, 1]], bool))
+    assert not (tmp_path / "rainy_days.txt").exists()
+
+
+def test_cli_table_leaves_out_cells_missing_in_the_clone(
+    tmp_path, client, monkeypatch, restore_logging
+):
+    osr.UseExceptions()
+    crs = osr.SpatialReference()
+    crs.ImportFromEPSG(4326)
+    basin = np.array([[1, 1], [1, -9999]], dtype=np.float32)
+    clone = write_geotiff(tmp_path / "basin.tif", basin, TRANSFORM, crs.ExportToWkt(), -9999)
+    counts = [np.array([[12, 30], [18, 31]], dtype=np.float32), np.full((2, 2), 4, np.float32)]
+    monkeypatch.setattr(gee, "download_grid", Mock(side_effect=counts))
+    destination = tmp_path / "result"
+    gee.download(
+        "rainy-days",
+        project="example",
+        clone=clone,
+        output_dir=destination,
+        start="2023-12-01",
+        end="2024-02-01",
+    )
+    # December averages 12, 30 and 18; the clone leaves out the 31 at its missing cell.
+    assert (destination / "rainy_days.txt").read_text().splitlines() == ["1 4", "12 20"]
 
 
 @pytest.mark.parametrize(
@@ -348,3 +395,62 @@ def test_cli_rejects_a_threshold_that_is_not_positive(
     assert "finite and positive" in capsys.readouterr().err
     client.Initialize.assert_not_called()
     assert not output.exists()
+
+
+def test_rainy_days_needs_a_clone_with_defined_cells(clone, tmp_path, client):
+    crs = read_raster(clone).projection
+    empty = write_geotiff(tmp_path / "empty.tif", np.full((2, 2), -9999.0), TRANSFORM, crs, -9999)
+    with pytest.raises(PreprocessingError, match="clone defines no cells"):
+        gee.download(
+            "rainy-days",
+            project="example",
+            clone=empty,
+            output_dir=tmp_path / "out",
+            start="2024-01-01",
+            end="2024-02-01",
+        )
+    client.Initialize.assert_not_called()
+
+
+def test_rainy_days_member_without_values_in_the_clone_stops_the_run(
+    clone, tmp_path, client, monkeypatch
+):
+    basin = np.array([[1, -9999], [-9999, -9999]], dtype=np.float32)
+    crs = read_raster(clone).projection
+    clone = write_geotiff(tmp_path / "basin.tif", basin, TRANSFORM, crs, -9999)
+    outside_only = np.array([[-9999, 5], [6, 7]], dtype=np.float32)
+    monkeypatch.setattr(
+        gee, "download_grid", Mock(side_effect=[np.full((2, 2), 3, np.float32), outside_only])
+    )
+    destination = tmp_path / "out"
+    with pytest.raises(PreprocessingError, match="2024-02-01: no valid cells where the clone"):
+        gee.download(
+            "rainy-days",
+            project="example",
+            clone=clone,
+            output_dir=destination,
+            start="2024-01-01",
+            end="2024-03-01",
+        )
+    assert not destination.exists()
+
+
+def test_pcraster_clone_missing_values_stay_out_of_the_table(clone, tmp_path, client, monkeypatch):
+    basin = np.array([[1, 1], [1, -9999]], dtype=np.float32)
+    pcraster_clone = write_pcraster_map(
+        tmp_path / "basin.map", basin, ValueScale.BOOLEAN, TRANSFORM, -9999
+    )
+    counts = np.array([[2, 4], [6, 30]], dtype=np.float32)
+    monkeypatch.setattr(gee, "download_grid", Mock(return_value=counts))
+    destination = tmp_path / "out"
+    gee.download(
+        "rainy-days",
+        project="example",
+        clone=pcraster_clone,
+        georeference=clone,
+        output_dir=destination,
+        start="2024-05-01",
+        end="2024-06-01",
+        output_format="map",
+    )
+    assert (destination / "rainy_days.txt").read_text().splitlines() == ["5 4"]

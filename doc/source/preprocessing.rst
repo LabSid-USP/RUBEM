@@ -572,7 +572,7 @@ Set common options **before** the variable name, and source-specific options aft
       - ``--asset IMAGE_ID``
       - One static single-band image in the units supplied by its owner. Provide an image readable by your account.
 
-The rainy-day run also writes :file:`rainy_days.txt` with two space-separated columns (calendar month and average wet-day count). Within each calendar month RUBEM first averages across years per cell, then averages the covered cells of the output grid with equal weight. Use an equal-area grid for an area-weighted basin mean. To use the table as a model lookup, the period must cover all twelve months and each mean must be positive.
+The rainy-day run also writes :file:`rainy_days.txt` with two space-separated columns (calendar month and average wet-day count). Within each calendar month RUBEM first averages across years per cell, then averages with equal weight the cells that the clone defines and that have a count (inside ``--area`` when given). Cells missing in the clone (its no-data value, or the PCRaster missing value) stay in the downloaded rasters but do not enter the table. Use an equal-area grid for an area-weighted basin mean. To use the table as a model lookup, the period must cover all twelve months and each mean must be positive.
 
 To compute the Class A pan coefficient, download wind and humidity as GeoTIFFs for the same period, then run the existing ``kp`` command. The wind adjustment multiplies by approximately 0.748 using the short-grass reference profile in `FAO-56, equation 47 <https://www.fao.org/4/x0490e/x0490e07.htm>`__. Confirm that assumption for the study area.
 
