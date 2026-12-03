@@ -79,7 +79,9 @@ class TestReadWrite:
     def test_statistics_use_only_valid_cells(self, values, expected):
         data = RasterData(np.array([values]), -9999, TRANSFORM, "")
         stats = data.statistics()
-        assert (stats.valid_cells, stats.minimum, stats.maximum) == expected
+        # ``item()`` keeps the exact value, so a range that went through float64 fails.
+        extrema = [None if v is None else v.item() for v in (stats.minimum, stats.maximum)]
+        assert (stats.valid_cells, *extrema) == expected
 
     @pytest.mark.unit
     def test_geotiff_round_trip_keeps_values_geometry_and_nodata(self, tmp_path):
