@@ -188,7 +188,6 @@ class TestTif2Map:
         [
             ("Byte", ["NBITS=1"], "255", "does not fit in its 1-bit Byte data type", "1"),
             ("UInt16", ["NBITS=12"], "65535", "does not fit in its 12-bit UInt16 data type", "1"),
-            ("CInt16", [], "1", "does not support its CInt16 data type", None),
         ],
     )
     def test_override_must_fit_the_band_storage(
@@ -283,36 +282,87 @@ class TestTif2Map:
         np.testing.assert_array_equal(read_raster(target).array, [[-10000, 5]])
 
     @pytest.mark.unit
-    # The PCRaster writer keeps the real part of each cell.
-    @pytest.mark.filterwarnings("ignore:Casting complex values to real")
-    def test_a_complex_band_reports_minus_9999_cells(self, tmp_path):
+    @pytest.mark.parametrize(
+        "cell, declared_value, restored",
+        [
+            # The band compares -9999 as a Float16, -10000, so the header masked this cell.
+            (-10000, -9999.0, True),
+            # 100000 overflows a Float16 to inf, but an infinite cell stays missing.
+            pytest.param(
+                np.inf, 100000.0, False, marks=pytest.mark.filterwarnings("error::RuntimeWarning")
+            ),
+        ],
+    )
+    def test_a_float16_band_reports_the_cells_the_override_restores(
+        self, tmp_path, caplog, cell, declared_value, restored
+    ):
+        from osgeo import gdal
+
+        require_band_type(np.float16)
+        ensure_gdal_drivers()
+        src = tmp_path / "half.tif"
+        dataset = gdal.GetDriverByName("GTiff").Create(str(src), 2, 1, 1, gdal.GDT_Float16)
+        dataset.GetRasterBand(1).SetNoDataValue(declared_value)
+        dataset.GetRasterBand(1).WriteArray(np.array([[cell, 5]], np.float16))
+        dataset.SetGeoTransform(TRANSFORM)
+        dataset = None
+        with np.errstate(over="ignore"):
+            assert not read_raster(src).mask()[0, 0]
+
+        with caplog.at_level("WARNING"):
+            (target,) = tif2map([src], nodata=Decimal(0))
+
+        np.testing.assert_array_equal(read_raster(target).mask(), [[restored, True]])
+        report = f"kept 1 cell(s) with the declared no-data value {declared_value} as data"
+        assert (report in caplog.text) is restored
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("command", ["tif2map", "tif2mapseries"])
+    @pytest.mark.parametrize("gdal_type", ["CInt16", "CFloat32"])
+    @pytest.mark.parametrize("override", [None, Decimal(-9999)], ids=["band-nodata", "override"])
+    def test_a_complex_band_is_refused_before_writing(self, tmp_path, command, gdal_type, override):
         from osgeo import gdal
 
         ensure_gdal_drivers()
-        src = tmp_path / "grid.tif"
-        dataset = gdal.GetDriverByName("GTiff").Create(str(src), 2, 1, 1, gdal.GDT_CFloat32)
-        dataset.GetRasterBand(1).WriteArray(np.array([[-9999, 1]], np.complex64))
+        inputs, output = tmp_path / "in", tmp_path / "out"
+        write_geotiff(inputs / "a.tif", np.array([[1, 2]], np.float32), TRANSFORM)
+        src = inputs / "b.tif"
+        dataset = gdal.GetDriverByName("GTiff").Create(
+            str(src), 2, 1, 1, gdal.GetDataTypeByName(gdal_type)
+        )
+        # Neither the imaginary part nor the reserved int32 value may reach the map.
+        dataset.GetRasterBand(1).WriteArray(np.array([[-(2**31) + 1j, -9999 + 1j]]))
         dataset.SetGeoTransform(TRANSFORM)
         dataset = None
+        output.mkdir()
+        manifest = output / "manifest.csv"
+        manifest.write_text("source,target\n", encoding="utf-8")
 
-        with pytest.raises(PreprocessingError, match="-9999 is invalid for a boolean map"):
-            tif2map([src], value_scale=ValueScale.BOOLEAN)
-        # --nodata does not support the band, so its error points to the header instead.
-        with pytest.raises(PreprocessingError, match=r"CFloat32 data type\. Declare the no-data"):
-            tif2map([src], value_scale=ValueScale.BOOLEAN, nodata=-9999)
-        assert not src.with_suffix(".map").exists()
+        with pytest.raises(PreprocessingError) as error:
+            if command == "tif2map":
+                tif2map([inputs], output, ValueScale.NOMINAL, nodata=override)
+            else:
+                tif2mapseries(
+                    inputs, "grid", output, value_scale=ValueScale.NOMINAL, nodata=override
+                )
 
-        dataset = gdal.Open(str(src), gdal.GA_Update)
-        dataset.GetRasterBand(1).SetNoDataValue(-9999)
-        dataset = None
-        (target,) = tif2map([src], value_scale=ValueScale.BOOLEAN)
-        np.testing.assert_array_equal(read_raster(target).mask(), [[False, True]])
+        assert str(error.value).startswith(
+            f"{src}: PCRaster maps cannot store the complex cells of its {gdal_type} data type."
+        )
+        assert sorted(path.name for path in output.iterdir()) == ["manifest.csv"]
+        assert manifest.read_text(encoding="utf-8") == "source,target\n"
 
     @pytest.mark.unit
-    def test_an_unknown_float_bit_depth_rejects_the_override(self):
-        band = BandType(np.dtype(np.float32), "Float32", bits=24)
-
-        with pytest.raises(PreprocessingError, match="does not support its 24-bit Float32"):
+    @pytest.mark.parametrize(
+        "band",
+        [
+            BandType(np.dtype(np.float32), "Float32", bits=24),
+            BandType(np.dtype(np.complex64), "CFloat32"),
+        ],
+        ids=str,
+    )
+    def test_an_unsupported_band_type_rejects_the_override(self, band):
+        with pytest.raises(PreprocessingError, match=f"does not support its {band} data type"):
             _band_nodata(Decimal(1), band, "grid.tif")
 
 

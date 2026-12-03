@@ -179,6 +179,16 @@ class TestReadWrite:
         )
 
     @pytest.mark.unit
+    def test_complex_cells_are_refused(self, tmp_path):
+        # Ordering compares complex values by their real part first, so a range check
+        # alone would let this cell through and its real part would become missing.
+        array = np.array([[-(2**31) + 1j, 7]])
+        target = tmp_path / "ids.map"
+        with pytest.raises(PreprocessingError, match="cannot store complex cells"):
+            write_pcraster_map(target, array, ValueScale.NOMINAL, TRANSFORM)
+        assert not target.exists()
+
+    @pytest.mark.unit
     def test_wide_integer_cannot_wrap_to_missing(self, tmp_path):
         array = np.array([[2**31, 7]], dtype=np.uint32)
         with pytest.raises(PreprocessingError, match="outside the usable int32 range"):

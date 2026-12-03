@@ -153,20 +153,17 @@ def _band_nodata(value: float | Decimal, band: BandType, source: str) -> int | f
     return stored
 
 
-def _check_nodata_fits(files: Sequence[Path], nodata: float | Decimal | None) -> None:
-    """Reject a ``--nodata`` override that an input cannot store before writing any output."""
-    if nodata is not None:
-        for file in files:
-            _band_nodata(nodata, read_band_type(file), str(file))
-
-
-def _kept_cells(data: RasterData, marker: float | None) -> int:
-    if marker is None or marker == data.nodata or not np.isfinite(marker):
-        return 0
-    matches = data.array == marker
-    if data.nodata is not None:
-        matches &= data.array != data.nodata
-    return int(np.count_nonzero(matches))
+def _check_inputs(files: Sequence[Path], nodata: float | Decimal | None) -> None:
+    """Before writing anything, reject a complex band or one that cannot store ``nodata``."""
+    for file in files:
+        band = read_band_type(file)
+        if band.dtype.kind == "c":
+            raise PreprocessingError(
+                f"{file}: PCRaster maps cannot store the complex cells of its {band} data "
+                "type. Convert the band to a real data type first."
+            )
+        if nodata is not None:
+            _band_nodata(nodata, band, str(file))
 
 
 def _convert_map(
@@ -187,9 +184,11 @@ def _convert_map(
     )
     if not apply_all_nodata_policy(data, all_nodata, label):
         return False
-    # Compare as a double, so that a Float16 band does not round -9999 to its -10000 cells
-    # and a complex band still counts its -9999 + 0j cells.
-    kept = _kept_cells(data, np.float64(-9999))
+    # The cells the writer keeps, which it compares with the no-data value as mask() does.
+    valid = data.mask()
+    # Compare as a double, so that a Float16 band does not round -9999 to its -10000 cells.
+    minus_9999 = data.array == np.float64(-9999)
+    kept = int(np.count_nonzero(valid & minus_9999))
     if kept and value_scale in (ValueScale.BOOLEAN, ValueScale.LDD):
         raise PreprocessingError(
             f"{source.source}: -9999 is invalid for a {value_scale} map. "
@@ -203,8 +202,12 @@ def _convert_map(
             data.source,
             kept,
         )
-    if nodata is not None and source.nodata != -9999:
-        restored = _kept_cells(data, source.nodata)
+    if nodata is not None:
+        # The cells the declared value masked and the override keeps, other than the -9999
+        # cells reported above. A declared value that overflows the band's type to infinity
+        # matches only infinite cells, which stay missing.
+        with np.errstate(over="ignore"):
+            restored = int(np.count_nonzero(valid & ~source.mask() & ~minus_9999))
         if restored:
             logger.warning(
                 "%s: kept %d cell(s) with the declared no-data value %s as data "
@@ -229,7 +232,8 @@ def tif2map(
     Each output is named after its input with the ``.map`` suffix, in
     ``output_dir`` (default: next to the input). The value scale decides the
     PCRaster type. Supplying ``nodata`` replaces each source's no-data value;
-    every source must be able to hold it, or nothing is written.
+    every source must be able to hold it, or nothing is written. A complex
+    source is refused before anything is written.
 
     :return: The maps written, in order.
     """
@@ -242,7 +246,7 @@ def tif2map(
         for file in files
     ]
     check_no_collisions(targets)
-    _check_nodata_fits(files, nodata)
+    _check_inputs(files, nodata)
     written: list[Path] = []
     for source, target in targets:
         data = read_raster(source)
@@ -270,7 +274,8 @@ def tif2mapseries(
     file order, but no map is left at its target. ``manifest.csv`` is written
     last, after removing any leftover from an earlier run, so its presence
     means the run completed. Supplying ``nodata`` replaces each source's no-data
-    value; every source must be able to hold it, or nothing is written.
+    value; every source must be able to hold it, or nothing is written. A
+    complex source is refused before anything is written.
 
     :return: The maps written, in order.
     """
@@ -284,7 +289,7 @@ def tif2mapseries(
     check_no_collisions(targets)
     check_not_manifest(input_dir, destination, "The input")
     check_not_manifest(clone, destination, "The clone")
-    _check_nodata_fits(files, nodata)
+    _check_inputs(files, nodata)
     remove_stale_manifest(destination)
     written: list[Path] = []
     manifest: list[tuple[str, str]] = []

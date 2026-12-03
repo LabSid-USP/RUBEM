@@ -242,7 +242,7 @@ Changed
 Fixed
 `````
 
-- Kept valid ``-9999`` cells as data in ``rubem preprocess tif2map`` and ``tif2mapseries``, which used ``-9999`` as their own missing-value marker and erased those cells even when the GeoTIFF declared another no-data value or none. Both commands now log, per file, the number of ``-9999`` cells kept as data, Boolean and LDD maps reject them, and integer maps reject values that overflow a signed 32-bit integer or equal its reserved missing value (`#388 <https://github.com/LabSid-USP/RUBEM/issues/388>`__).
+- Kept valid ``-9999`` cells as data in ``rubem preprocess tif2map`` and ``tif2mapseries``, which used ``-9999`` as their own missing-value marker and erased those cells even when the GeoTIFF declared another no-data value or none. Both commands now log, per file, the number of ``-9999`` cells kept as data, Boolean and LDD maps reject them, and integer maps reject values that overflow a signed 32-bit integer or equal its reserved missing value. Both commands also reject a complex input before writing any map, where they used to drop its imaginary part (`#388 <https://github.com/LabSid-USP/RUBEM/issues/388>`__).
 - Corrected the Gaussian variogram range in ``rubem preprocess krige`` so
   interpolation uses the curve fitted to the station data
   (`#387 <https://github.com/LabSid-USP/RUBEM/issues/387>`__).

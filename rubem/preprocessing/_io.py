@@ -404,10 +404,12 @@ def write_pcraster_map(
     (``cell_x > 0``, ``cell_y < 0``); a rotated, sheared, south-up or mirrored
     transform is refused. Cells equal to ``nodata`` (or not finite) become
     missing values. A valid cell that would overflow int32 or use PCRaster's
-    reserved integer missing value is refused.
+    reserved integer missing value is refused, and so is a complex array.
     """
     import pcraster as pcr
 
+    if np.iscomplexobj(array):
+        raise PreprocessingError(f"{destination}: a PCRaster map cannot store complex cells.")
     west, cell, rotation_x, north, rotation_y, cell_y = (float(v) for v in geotransform)
     if rotation_x != 0 or rotation_y != 0:
         raise PreprocessingError("PCRaster maps are north-up only; the geometry is rotated.")
