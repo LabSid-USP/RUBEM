@@ -1,0 +1,225 @@
+"""Earth Engine image recipes and the provenance recorded for each RUBEM input."""
+
+import math
+from datetime import date
+
+from ._io import PreprocessingError
+
+_SOURCES = {
+    "ndvi": ("modis", "sentinel-2"),
+    "precipitation": ("chirps", "br-dwgd"),
+    "rainy-days": ("chirps", "br-dwgd"),
+    "pet": ("terraclimate",),
+    "relative-humidity": ("fldas",),
+    "wind": ("era5-land",),
+    "dem": ("srtm", "glo30"),
+    "soil": ("asset",),
+}
+
+_DATASETS = {
+    "modis": ("MODIS/061/MOD13Q1", ["NDVI", "SummaryQA", "DetailedQA"]),
+    "sentinel-2": ("COPERNICUS/S2_SR_HARMONIZED", ["B8", "B4"]),
+    "chirps": ("UCSB-CHG/CHIRPS/DAILY", ["precipitation"]),
+    "br-dwgd": ("projects/ee-alexandrexavier/assets/BR-DWGD", ["pr"]),
+    "terraclimate": ("IDAHO_EPSCOR/TERRACLIMATE", ["pet"]),
+    "fldas": ("NASA/FLDAS/NOAH01/C/GL/M/V001", ["Tair_f_tavg", "Qair_f_tavg", "Psurf_f_tavg"]),
+    "era5-land": (
+        "ECMWF/ERA5_LAND/MONTHLY_BY_HOUR",
+        ["u_component_of_wind_10m", "v_component_of_wind_10m"],
+    ),
+    "srtm": ("USGS/SRTMGL1_003", ["elevation"]),
+    "glo30": ("COPERNICUS/DEM/GLO30_2024_1", ["DEM"]),
+}
+
+_UNITS = {
+    "ndvi": "1",
+    "precipitation": "mm",
+    "rainy-days": "days",
+    "pet": "mm",
+    "relative-humidity": "%",
+    "wind": "m/s",
+    "dem": "m",
+    "soil": "as supplied",
+}
+
+# FAO Irrigation and Drainage Paper 56, equation 47, for z = 10 m.
+_WIND_10M_TO_2M = 4.87 / math.log(67.8 * 10 - 5.42)
+
+
+def product_info(variable, source=None, statistic=None, asset=None) -> dict:
+    """Validate a product selection and return its JSON-serializable recipe."""
+    if variable not in _SOURCES:
+        raise PreprocessingError(f"Unknown Earth Engine variable: {variable!r}")
+    options = _SOURCES[variable]
+    if source is None:
+        source = options[0]
+    if source not in options:
+        raise PreprocessingError(
+            f"Unknown source {source!r} for {variable}. Choose {', '.join(options)}."
+        )
+    if statistic is not None and variable != "ndvi":
+        raise PreprocessingError("A statistic can only be selected for NDVI.")
+    if variable == "soil":
+        if not isinstance(asset, str) or not asset.strip():
+            raise PreprocessingError(
+                "Soil requires an explicit single-band Earth Engine image asset ID."
+            )
+        collection, bands = asset.strip(), []
+    else:
+        if asset is not None:
+            raise PreprocessingError("An asset ID can only be supplied for soil.")
+        collection, bands = _DATASETS[source]
+
+    info = dict(
+        variable=variable,
+        source=source,
+        collection=collection,
+        bands=list(bands),
+        units=_UNITS[variable],
+        scale_factor=1,
+        offset=0,
+        masks=["native source mask"],
+    )
+    if variable == "ndvi":
+        if statistic is None:
+            statistic = "median" if source == "sentinel-2" else "mean"
+        statistics = (
+            ("mean", "min", "max", "median", "latest")
+            if source == "sentinel-2"
+            else ("mean", "min", "max")
+        )
+        if statistic not in statistics:
+            raise PreprocessingError(f"Choose an NDVI statistic from {statistics}.")
+        info.update(statistic=statistic)
+        if source == "modis":
+            info["scale_factor"] = 0.0001
+            info["masks"].extend(["SummaryQA == 0", "(DetailedQA & 3) < 2"])
+        else:
+            info["masks"].extend(["CLOUDY_PIXEL_PERCENTAGE < 30", "B8 + B4 > 0"])
+            info["formula"] = "(B8 - B4) / (B8 + B4); common reflectance scale cancels"
+    elif variable in ("precipitation", "rainy-days"):
+        info["statistic"] = "sum"
+        info["masks"].append("every day in the requested window has valid precipitation")
+        if source == "br-dwgd":
+            info.update(scale_factor=0.00686666, offset=225, packed_zero=-32767)
+            info["masks"].append("pr >= -32767")
+        if variable == "rainy-days":
+            info["formula"] = "sum of days with decoded precipitation > 0 mm"
+    elif variable == "pet":
+        info.update(statistic="monthly source image", scale_factor=0.1)
+    elif variable == "wind":
+        info.update(
+            statistic="mean of magnitudes of the monthly hour-of-day wind components",
+            formula="sqrt(u10^2 + v10^2) * 4.87 / ln(67.8 * 10 - 5.42) (FAO-56 eq. 47)",
+            wind_height_m=2,
+            height_conversion_factor=_WIND_10M_TO_2M,
+        )
+        info["masks"].append("all 24 hour-of-day composites have valid wind components")
+    elif variable == "relative-humidity":
+        info.update(
+            statistic="derived from monthly mean FLDAS fields",
+            formula="0.263 * p[Pa] * q[kg/kg] / exp(17.67 * (T[K] - 273.16) / (T[K] - 29.65))",
+        )
+    return info
+
+
+def _modis_ndvi(image, scale):
+    # DetailedQA bits 0 and 1 together encode VI quality (MOD13Q1.061).
+    quality = image.select("DetailedQA").bitwiseAnd(3)
+    return (
+        image.select("NDVI")
+        .updateMask(image.select("SummaryQA").eq(0))
+        .updateMask(quality.lt(2))
+        .multiply(scale)
+    )
+
+
+def _sentinel_ndvi(image):
+    total = image.select("B8").add(image.select("B4"))
+    return image.normalizedDifference(["B8", "B4"]).updateMask(total.gt(0))
+
+
+def _decode_br_dwgd(image, info):
+    # Xavier's rounded scale gives the packed zero a small positive residual.
+    raw = image.select("pr")
+    decoded = raw.multiply(info["scale_factor"]).add(info["offset"])
+    return decoded.where(raw.eq(info["packed_zero"]), 0).updateMask(raw.gte(info["packed_zero"]))
+
+
+def _relative_humidity(image):
+    temperature = image.select("Tair_f_tavg")
+    pressure = image.select("Psurf_f_tavg")
+    humidity = image.select("Qair_f_tavg")
+    exponent = temperature.subtract(273.16).multiply(17.67).divide(temperature.subtract(29.65))
+    return pressure.multiply(humidity).multiply(0.263).divide(exponent.exp())
+
+
+def _wind_speed(image):
+    return image.select("u_component_of_wind_10m").hypot(image.select("v_component_of_wind_10m"))
+
+
+def build_image(ee, variable, info, region, start=None, end=None):
+    """Build one single-band image clipped to the region, using an exclusive end date."""
+    source = info["source"]
+    dataset = info["collection"]
+    static = variable in ("dem", "soil")
+    if static and (start is not None or end is not None):
+        raise PreprocessingError(f"{variable} is static and takes no date range.")
+    if not static and (not start or not end):
+        raise PreprocessingError(f"{variable} requires a start and exclusive end date.")
+    if source in ("srtm", "asset"):
+        image = ee.Image(dataset)
+        if source == "srtm":
+            image = image.select("elevation")
+        else:
+            bands = image.bandNames().getInfo()
+            if len(bands) != 1:
+                raise PreprocessingError(f"Soil asset {dataset} needs one band, found {bands}.")
+            info["bands"] = bands
+        return image.rename(variable).clip(region)
+
+    collection = ee.ImageCollection(dataset).filterBounds(region)
+    if not static:
+        collection = collection.filterDate(start, end)
+    if source == "sentinel-2":
+        collection = collection.filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 30))
+    single_monthly_image = variable in {"pet", "relative-humidity"}
+    count = collection.limit(2 if single_monthly_image else 1).size().getInfo()
+    if not count:
+        period = "" if static else f" in [{start}, {end})"
+        raise PreprocessingError(f"No images from {dataset} intersect the region{period}.")
+
+    if single_monthly_image and count != 1:
+        raise PreprocessingError(f"Expected one monthly image from {dataset} in [{start}, {end}).")
+
+    if info.get("statistic") == "latest":
+        image = _sentinel_ndvi(collection.sort("system:time_start", False).first())
+    elif variable == "ndvi":
+        if source == "modis":
+            observations = collection.map(lambda image: _modis_ndvi(image, info["scale_factor"]))
+        else:
+            observations = collection.map(_sentinel_ndvi)
+        image = getattr(observations, info["statistic"])()
+    elif variable in ("precipitation", "rainy-days"):
+        daily = collection.select(info["bands"])
+        if source == "br-dwgd":
+            daily = daily.map(lambda image: _decode_br_dwgd(image, info))
+        days = (date.fromisoformat(end) - date.fromisoformat(start)).days
+        complete = daily.count().eq(days)
+        if variable == "rainy-days":
+            daily = daily.map(lambda image: image.gt(0))
+        image = daily.sum().updateMask(complete)
+    elif variable == "pet":
+        image = collection.first().select("pet").multiply(info["scale_factor"])
+    elif variable == "relative-humidity":
+        image = _relative_humidity(collection.first())
+    elif variable == "wind":
+        speeds = collection.map(_wind_speed)
+        image = (
+            speeds.mean()
+            .updateMask(speeds.count().eq(24))
+            .multiply(info["height_conversion_factor"])
+        )
+    else:  # Copernicus DEM tiles cover different parts of the region.
+        image = collection.select("DEM").mosaic()
+    return image.rename(variable.replace("-", "_")).clip(region)
