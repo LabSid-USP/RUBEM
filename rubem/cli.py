@@ -14,7 +14,7 @@ import logging.handlers
 import math
 import sys
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
@@ -150,6 +150,40 @@ def _parse_stations(value: str | None) -> tuple[str, ...]:
             param_hint="'--stations'",
         )
     return stations
+
+
+def _sensitivity_advice(
+    without_effect: Sequence[str], reference: Mapping[str, float], screened: int
+) -> str | None:
+    """Return the options that leave the parameters without effect out of the search.
+
+    A parameter cannot be both fixed and bounded, so the advice replaces any
+    ``--bound`` of the same parameter. When every screened parameter is without
+    effect, fixing them all would leave the search nothing to look for, and the
+    advice says so instead.
+
+    :param without_effect: The parameters whose move left the compared series unchanged.
+    :type without_effect: Sequence[str]
+    :param reference: The parameter values at the reference point.
+    :type reference: Mapping[str, float]
+    :param screened: How many free parameters the check screened, failed ones included.
+    :type screened: int
+
+    :return: The advice, or ``None`` when no parameter is without effect.
+    :rtype: str | None
+    """
+    if not without_effect:
+        return None
+    fixes = " ".join(f"--fix {name}={reference[name]}" for name in without_effect)
+    if len(without_effect) == screened:
+        return (
+            "Every free parameter was without effect at the reference point, so fixing them "
+            f"all ({fixes}) would leave nothing to search."
+        )
+    return (
+        "Parameters without effect at the reference point. To leave them out of the search, "
+        f"use {fixes} in place of any --bound for them."
+    )
 
 
 def _as_number(text: str, entry: str, option: str) -> float:
@@ -515,14 +549,13 @@ def calibrate(
         settings = CalibrationSettings(**settings_arguments)
         if sensitivity_check:
             screening = run_sensitivity_check(configfile, observed, run_dir, settings)
-            if screening.without_effect:
-                fixes = " ".join(
-                    f"--fix {name}={screening.reference.parameters[name]}"
-                    for name in screening.without_effect
-                )
-                logger.warning(
-                    "Parameters without effect at the reference point. To fix them, use %s", fixes
-                )
+            advice = _sensitivity_advice(
+                screening.without_effect,
+                screening.reference.parameters,
+                len(screening.parameters),
+            )
+            if advice is not None:
+                logger.warning("%s", advice)
             print(f"Sensitivity report: {run_dir / SENSITIVITY_JSON}", flush=True)
             return
         print("Calibration started...", flush=True)
