@@ -17,7 +17,12 @@ def options(
         str | None, typer.Option(help="Required registered Earth Engine project.")
     ] = None,
     clone: Annotated[
-        Path | None, typer.Option(exists=True, dir_okay=False, help="Required model grid raster.")
+        Path | None,
+        typer.Option(
+            exists=True,
+            dir_okay=False,
+            help="Required model clone; only cells with value 1 receive values.",
+        ),
     ] = None,
     output_dir: Annotated[
         Path | None, typer.Option("--output-dir", "-o", help="Required new series directory.")

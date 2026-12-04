@@ -1,12 +1,13 @@
 import csv
 import json
+import logging
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
-from osgeo import osr
+from osgeo import gdal, osr
 
 from rubem.cli import main
 from rubem.preprocessing import gee
@@ -28,6 +29,16 @@ def clone(tmp_path):
     crs = osr.SpatialReference()
     crs.ImportFromEPSG(4326)
     return write_geotiff(tmp_path / "clone.tif", np.ones((2, 2)), TRANSFORM, crs.ExportToWkt())
+
+
+def catchment_downloads(*arrays):
+    """Stand in for ``download_grid``, which writes cells outside ``inside`` as missing."""
+    queue = list(arrays)
+
+    def download(image, clone, crs, inside):
+        return np.where(inside, queue.pop(0) if len(queue) > 1 else queue[0], gee.MISSING)
+
+    return Mock(side_effect=download)
 
 
 @pytest.fixture
@@ -115,13 +126,15 @@ def test_rainy_days_table_refuses_a_month_without_clone_cells(tmp_path):
 
 @pytest.mark.parametrize("outside", [-9999, 0])
 def test_cells_outside_the_catchment_are_missing_and_stay_out_of_the_table(
-    outside, clone, tmp_path, client, monkeypatch, caplog
+    outside, clone, tmp_path, client, monkeypatch
 ):
+    warning = Mock()
+    monkeypatch.setattr(logging.getLogger(gee.__name__), "warning", warning)
     basin = np.array([[1, 1], [1, outside]], dtype=np.float32)
     crs = read_raster(clone).projection
     clone = write_geotiff(tmp_path / "basin.tif", basin, TRANSFORM, crs, -9999)
     counts = [np.array([[12, 30], [18, 31]], dtype=np.float32), np.full((2, 2), 4, np.float32)]
-    monkeypatch.setattr(gee, "download_grid", Mock(side_effect=counts))
+    monkeypatch.setattr(gee, "download_grid", catchment_downloads(*counts))
     destination = tmp_path / "result"
     gee.download(
         "rainy-days",
@@ -135,28 +148,51 @@ def test_cells_outside_the_catchment_are_missing_and_stay_out_of_the_table(
     assert (destination / "rainy_days.txt").read_text().splitlines() == ["1 4", "12 20"]
     december = read_raster(destination / "wetdays001.tif")
     np.testing.assert_array_equal(december.array, [[12, 30], [18, -9999]])
-    assert "other than 0 and 1" not in caplog.text
+    warning.assert_not_called()
 
 
-@pytest.mark.parametrize("variable", ["dem", "precipitation"])
-def test_every_product_leaves_cells_outside_the_catchment_missing(
-    variable, clone, tmp_path, client, monkeypatch
-):
+@pytest.mark.parametrize("variable", ["dem", "ndvi", "precipitation", "soil", "wind"])
+def test_every_product_downloads_only_the_catchment(variable, clone, tmp_path, client, monkeypatch):
     basin = np.array([[1, 0], [-9999, 1]], dtype=np.float32)
     crs = read_raster(clone).projection
     clone = write_geotiff(tmp_path / "basin.tif", basin, TRANSFORM, crs, -9999)
-    values = np.array([[5, 6], [7, 8]], dtype=np.float32)
-    monkeypatch.setattr(gee, "download_grid", Mock(return_value=values))
-    dates = {} if variable == "dem" else {"start": "2024-01-01", "end": "2024-02-01"}
+    monkeypatch.setattr(gee, "download_grid", catchment_downloads(np.full((2, 2), 5, np.float32)))
+    static = variable in {"dem", "soil"}
+    options = {} if static else {"start": "2024-01-01", "end": "2024-02-01"}
+    if variable == "soil":
+        options["asset"] = "projects/example/assets/clay"
     (path,) = gee.download(
-        variable, project="example", clone=clone, output_dir=tmp_path / "out", **dates
+        variable, project="example", clone=clone, output_dir=tmp_path / "out", **options
     )
-    np.testing.assert_array_equal(read_raster(path).array, [[5, -9999], [-9999, 8]])
+    (call,) = gee.download_grid.call_args_list
+    np.testing.assert_array_equal(call.args[3], [[True, False], [False, True]])
+    np.testing.assert_array_equal(read_raster(path).array, [[5, -9999], [-9999, 5]])
+
+
+def test_clone_is_read_in_physical_units_with_its_validity_mask(
+    clone, tmp_path, client, monkeypatch
+):
+    # Stored 2 with scale 0.5 is 1 and inside; stored 1 is 0.5; the last cell is masked.
+    crs = read_raster(clone).projection
+    scaled = write_geotiff(
+        tmp_path / "scaled.tif", np.array([[2, 1], [2, 2]], np.float32), TRANSFORM, crs
+    )
+    with gdal.Open(str(scaled), gdal.GA_Update) as ds:
+        band = ds.GetRasterBand(1)
+        band.SetScale(0.5)
+        band.CreateMaskBand(gdal.GMF_PER_DATASET)
+        band.GetMaskBand().WriteArray(np.array([[255, 255], [255, 0]], dtype=np.uint8))
+    monkeypatch.setattr(gee, "download_grid", catchment_downloads(np.full((2, 2), 5, np.float32)))
+    gee.download("dem", project="example", clone=scaled, output_dir=tmp_path / "out")
+    np.testing.assert_array_equal(
+        gee.download_grid.call_args.args[3], [[True, False], [True, False]]
+    )
 
 
 def test_clone_values_other_than_0_and_1_warn_before_earth_engine_starts(
     clone, tmp_path, client, caplog
 ):
+    caplog.set_level(logging.WARNING, logger=gee.__name__)
     basin = np.array([[1, 2], [0, 7]], dtype=np.float32)
     crs = read_raster(clone).projection
     clone = write_geotiff(tmp_path / "basin.tif", basin, TRANSFORM, crs, -9999)
@@ -456,7 +492,7 @@ def test_rainy_days_member_without_values_in_the_clone_stops_the_run(
     clone = write_geotiff(tmp_path / "basin.tif", basin, TRANSFORM, crs, -9999)
     outside_only = np.array([[-9999, 5], [6, 7]], dtype=np.float32)
     monkeypatch.setattr(
-        gee, "download_grid", Mock(side_effect=[np.full((2, 2), 3, np.float32), outside_only])
+        gee, "download_grid", catchment_downloads(np.full((2, 2), 3, np.float32), outside_only)
     )
     destination = tmp_path / "out"
     with pytest.raises(PreprocessingError, match="2024-02-01: no valid cells inside the catchm"):
@@ -477,9 +513,9 @@ def test_pcraster_clone_missing_values_stay_out_of_the_table(clone, tmp_path, cl
         tmp_path / "basin.map", basin, ValueScale.BOOLEAN, TRANSFORM, -9999
     )
     counts = np.array([[2, 4], [6, 30]], dtype=np.float32)
-    monkeypatch.setattr(gee, "download_grid", Mock(return_value=counts))
+    monkeypatch.setattr(gee, "download_grid", catchment_downloads(counts))
     destination = tmp_path / "out"
-    gee.download(
+    (path,) = gee.download(
         "rainy-days",
         project="example",
         clone=pcraster_clone,
@@ -490,3 +526,5 @@ def test_pcraster_clone_missing_values_stay_out_of_the_table(clone, tmp_path, cl
         output_format="map",
     )
     assert (destination / "rainy_days.txt").read_text().splitlines() == ["5 4"]
+    may = read_raster(path)
+    np.testing.assert_array_equal(may.mask(), [[True, True], [True, False]])

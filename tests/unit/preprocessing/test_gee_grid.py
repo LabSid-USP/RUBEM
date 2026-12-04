@@ -90,6 +90,34 @@ def test_tiled_affine_and_explicit_mask(tmp_path, monkeypatch):
     )
 
 
+def test_cells_outside_the_catchment_are_missing_and_unchecked(tmp_path, monkeypatch):
+    # Each tile keeps the cells of its slice of the catchment. A valid sample equal
+    # to the sentinel is refused only inside the catchment.
+    monkeypatch.setattr(grid, "MAX_DOWNLOAD_DIMENSION", 2)
+    monkeypatch.setattr(grid, "MAX_DOWNLOAD_BYTES", 2 * grid.BYTES_PER_PIXEL)
+    image, prepared = source()
+    values = np.array([[7, grid.MISSING, 9], [4, 5, 6]])
+    tiles = {}
+
+    def url(params):
+        a, b, c, d, e, f = params["crs_transform"]
+        row, col, height, width = list(grid._windows(2, 3))[len(tiles) % 4]
+        address = f"https://example.invalid/{len(tiles)}"
+        window = values[row : row + height, col : col + width]
+        tiles[address] = payload(tmp_path, window, np.ones_like(window), (c, a, b, f, d, e))
+        return address
+
+    prepared.getDownloadURL.side_effect = url
+    monkeypatch.setattr(grid, "_fetch_bytes", lambda address: tiles[address])
+    inside = np.array([[True, False, True], [False, True, True]])
+    data = grid.download_grid(image, clone(), "EPSG:31983", inside)
+    np.testing.assert_equal(data, [[7, grid.MISSING, 9], [grid.MISSING, 5, 6]])
+    assert len(tiles) == 4
+    inside[0, 1] = True
+    with pytest.raises(PreprocessingError, match="already equal the no-data value"):
+        grid.download_grid(image, clone(), "EPSG:31983", inside)
+
+
 def test_real_request_limits_cover_grid_without_overlap():
     windows = list(grid._windows(5000, 10001))
     assert sum(h * w for _, _, h, w in windows) == 5000 * 10001

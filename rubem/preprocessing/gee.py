@@ -179,7 +179,7 @@ def download(
     destination = Path(os.path.abspath(output_dir))
     if destination.exists() or destination.is_symlink():
         raise PreprocessingError(f"Choose a new output directory: {destination} already exists.")
-    grid = read_raster(clone)
+    grid = read_raster(clone, physical_values=True)
     # Cells with value 1 are inside the catchment; the others are written as missing.
     inside = _active_cells(grid)
     crs = grid.projection
@@ -209,8 +209,7 @@ def download(
             region = study_region(ee, grid, area, crs)
             for (begin, stop), name in zip(periods, names, strict=True):
                 image = build_image(ee, variable, recipe, region, begin, stop)
-                data = download_grid(image, grid, crs)
-                data[~inside] = MISSING
+                data = download_grid(image, grid, crs, inside)
                 if not (np.isfinite(data) & (data != MISSING)).any():
                     raise PreprocessingError(
                         f"{variable} {begin or name}: no valid cells inside the catchment."
