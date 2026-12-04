@@ -733,6 +733,9 @@ def _calibrate(
         raise CalibrationError(
             f"Cannot lock calibration directory {run_directory}: {error}"
         ) from error
+    # A search that finished between the check above and the lock owns the directory.
+    if not settings.resume and (provenance_json.exists() or provenance_json.is_symlink()):
+        raise CalibrationError(occupied)
     checkpoint = None
     previous_records: dict[Path, dict[str, Any]] = {}
     previous_best = None
@@ -757,12 +760,6 @@ def _calibrate(
                 key=_record_order,
             )
         )
-    # Only the holder of the lock may add directories to the run directory.
-    for directory in (temp_dir, evaluations_dir):
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-        except OSError as error:
-            raise CalibrationError(f"Cannot create directory {directory}: {error}") from error
 
     drawn = settings.seed is None and checkpoint is None
     seed = settings.seed
@@ -786,7 +783,15 @@ def _calibrate(
         except ValueError as error:
             raise CalibrationError(str(error)) from error
         resumed_from = checkpoint.generation
-    else:
+    # Only the holder of the lock may add directories to the run directory, and
+    # only once the search is known to start. ``scratch`` is the checked spelling:
+    # creating ``run/population.json/../scratch`` would create population.json.
+    for directory in (scratch, evaluations_dir):
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise CalibrationError(f"Cannot create directory {directory}: {error}") from error
+    if checkpoint is None:
         try:
             write_provenance(
                 provenance_json,
@@ -815,7 +820,7 @@ def _calibrate(
         variable=settings.variable,
         observed=observed,
         spinup_steps=settings.spinup_steps,
-        temp_dir=str(temp_dir),
+        temp_dir=str(scratch),
         evaluations_dir=str(evaluations_dir),
         validate_input=False,
         space=space,
@@ -1077,7 +1082,7 @@ def _calibrate(
         variable=settings.variable,
         observed=observed,
         spinup_steps=settings.spinup_steps,
-        temp_dir=temp_dir,
+        temp_dir=scratch,
         workers=workers,
         evaluations_csv=evaluations_csv,
     )
@@ -1666,7 +1671,11 @@ def _population_size(settings: CalibrationSettings, dimension: int = len(FREE_PA
 
 def _record_paths(evaluations_dir: Path) -> set[Path]:
     """Return the JSON records written so far, without the files still being staged."""
-    return {path for path in evaluations_dir.glob("*.json") if not path.name.startswith(".")}
+    return {
+        path
+        for path in evaluations_dir.glob("*.json")
+        if not path.name.startswith(".") and path.is_file()
+    }
 
 
 def _read_record(path: Path, digests: dict[str, str]) -> dict[str, Any] | None:

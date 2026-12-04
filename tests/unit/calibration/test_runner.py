@@ -16,6 +16,7 @@ import subprocess
 import sys
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -1106,6 +1107,43 @@ class TestFailures:
             dataset.calibrate(temp_dir=str(dataset.run_dir / filename / "scratch"))
 
         assert not dataset.run_dir.exists()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "scratch",
+        [("population.json", "..", "scratch"), ("evaluations", "scratch.json")],
+        ids=["through-population", "named-like-a-record"],
+    )
+    def test_a_temp_directory_in_the_run_directory_keeps_the_checkpoint(
+        self, dataset, monkeypatch, scratch
+    ):
+        _install_cheap_evaluations(monkeypatch)
+
+        dataset.calibrate(
+            **_checkpoint_overrides(maxiter=1, temp_dir=str(dataset.run_dir.joinpath(*scratch)))
+        )
+
+        assert (dataset.run_dir / "population.json").is_file()
+
+    @pytest.mark.unit
+    def test_a_search_finished_while_waiting_for_the_lock_keeps_its_directory(
+        self, dataset, monkeypatch
+    ):
+        lock = runner.lock_provenance
+
+        @contextmanager
+        def lock_after_another_search(path):
+            # Another calibration claims the directory and releases the lock first.
+            path.write_text("{}", encoding="utf-8")
+            with lock(path):
+                yield
+
+        monkeypatch.setattr(runner, "lock_provenance", lock_after_another_search)
+        with pytest.raises(CalibrationError, match="the file already exists"):
+            dataset.calibrate()
+
+        assert not dataset.temp_dir.exists()
+        assert not (dataset.run_dir / "evaluations").exists()
 
     @pytest.mark.unit
     @pytest.mark.parametrize("input_attribute", ["config_file", "observed"])
@@ -2431,6 +2469,28 @@ class TestPopulationCheckpoint:
                 dataset.calibrate(**_checkpoint_overrides(resume=True, temp_dir=str(scratch)))
 
         assert not scratch.exists()
+
+    @pytest.mark.unit
+    def test_a_refused_resume_creates_no_directory_before_a_valid_retry(self, interrupted_run):
+        dataset, _, _ = interrupted_run
+        scratch = dataset.run_dir / "evaluations" / "scratch.json"
+        with pytest.raises(CalibrationError, match="increase maxiter above saved generation 1"):
+            dataset.calibrate(
+                **_checkpoint_overrides(resume=True, maxiter=1, temp_dir=str(scratch))
+            )
+
+        assert not scratch.exists()
+        result = dataset.calibrate(**_checkpoint_overrides(resume=True, maxiter=2))
+        assert json.loads(result.result_json.read_bytes())["resumed_from"] == 1
+
+    @pytest.mark.unit
+    def test_a_directory_named_like_a_record_does_not_block_a_resume(self, interrupted_run):
+        dataset, _, _ = interrupted_run
+        (dataset.run_dir / "evaluations" / "model-output.json").mkdir()
+
+        result = dataset.calibrate(**_checkpoint_overrides(resume=True))
+
+        assert json.loads(result.result_json.read_bytes())["resumed_from"] == 1
 
     @pytest.mark.unit
     def test_resume_retries_a_locked_evaluation_table(self, interrupted_run, monkeypatch):
