@@ -27,12 +27,12 @@ They write a new manifest with source and target columns after all members
 have been processed. If validation fails before writing starts, an earlier
 manifest may still be present.
 
-Except for ``align``, the commands read only the first band of each input
-raster. Extract any other band into its own file first, for example with
-``gdal_translate -b 3 humidity.tif humidity_03.tif``. They do not read GDAL
-mask bands. To exclude a cell that only a mask marks as missing, first write
-into it a value that the band declares as no-data. ``krige`` uses only the
-grid of its clone, not its cell values.
+Except for ``align``, the commands that read rasters use only the first band
+of each input raster. Extract any other band into its own file first, for
+example with ``gdal_translate -b 3 humidity.tif humidity_03.tif``. They do
+not read GDAL mask bands. To exclude a cell that only a mask marks as
+missing, first write into it a value that the band declares as no-data.
+``krige`` uses only the grid of its clone, not its cell values.
 
 These commands also read the stored values without applying the band's scale
 or offset. Unpack a band that has them first, for example with
