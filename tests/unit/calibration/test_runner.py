@@ -681,6 +681,27 @@ class TestProgress:
             callback.initial_population([float("inf")] * len(errors))
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("error", "message"),
+        [
+            ("model broke", "Every evaluation of the resumed population failed; the first"),
+            (_INADMISSIBLE_ERROR, "No candidate of the resumed population has a score"),
+        ],
+        ids=["failed", "inadmissible"],
+    )
+    def test_a_resumed_population_without_a_finite_cost_is_named_as_resumed(
+        self, tmp_path, error, message
+    ):
+        # A resume evaluates the checkpoint population before its first generation.
+        (tmp_path / "0.json").write_text(json.dumps({"id": "member", "error": error}))
+        callback = _Progress(
+            tmp_path, tmp_path / "evaluations.csv", efficiency="kge", resumed_from=3
+        )
+
+        with pytest.raises(runner._FailedPopulation, match=message):
+            callback.initial_population([float("inf")])
+
+    @pytest.mark.unit
     def test_retrying_an_older_record_does_not_count_its_error_in_this_generation(
         self, tmp_path, progress_log
     ):

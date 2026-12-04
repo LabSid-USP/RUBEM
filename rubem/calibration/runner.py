@@ -476,9 +476,12 @@ class _Progress:
 
     def initial_population(self, values: list[float]) -> None:
         errors, first = self._batch_failures(len(values))
+        # A resume evaluates its checkpoint population before the first generation.
+        resumed = bool(self.resumed_from)
         if first is not None:
+            scope = "the resumed population" if resumed else "the calibration"
             raise _FailedPopulation(
-                f"Every evaluation of the calibration failed; the first failure was: {first.rstrip('.')}."
+                f"Every evaluation of {scope} failed; the first failure was: {first.rstrip('.')}."
             )
         if values and not any(map(math.isfinite, values)):
             # SciPy takes a population of infinite energies for one it has not evaluated yet
@@ -489,7 +492,10 @@ class _Progress:
                 if errors
                 else "no model error could be read from the evaluation records"
             )
-            raise _FailedPopulation(f"No candidate of the first population has a score; {cause}.")
+            population = "resumed" if resumed else "first"
+            raise _FailedPopulation(
+                f"No candidate of the {population} population has a score; {cause}."
+            )
         best = _best_efficiency(min(values, default=math.inf), self.efficiency)
         if self.stall_generations and not self.resumed_from and best is not None:
             self.efficiency_history.append(best)
