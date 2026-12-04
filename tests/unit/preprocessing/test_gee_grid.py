@@ -118,6 +118,16 @@ def test_cells_outside_the_catchment_are_missing_and_unchecked(tmp_path, monkeyp
         grid.download_grid(image, clone(), "EPSG:31983", inside)
 
 
+@pytest.mark.parametrize(
+    "inside", [np.ones((1, 3), bool), np.ones((3, 4), bool), np.ones((2, 3), np.uint8)]
+)
+def test_catchment_must_be_boolean_on_the_clone_grid(inside):
+    image, prepared = source()
+    with pytest.raises(ValueError, match="Boolean array with the clone's shape"):
+        grid.download_grid(image, clone(), "EPSG:31983", inside)
+    prepared.getDownloadURL.assert_not_called()
+
+
 def test_real_request_limits_cover_grid_without_overlap():
     windows = list(grid._windows(5000, 10001))
     assert sum(h * w for _, _, h, w in windows) == 5000 * 10001
