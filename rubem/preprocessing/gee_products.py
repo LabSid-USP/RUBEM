@@ -55,13 +55,18 @@ _UNITS = {
 _WIND_10M_TO_2M = 4.87 / math.log(67.8 * 10 - 5.42)
 
 _DEFAULT_RAINY_DAY_THRESHOLD_MM = 0.1
+# A reading this close below the threshold still reaches it. Binary rounding of
+# float32 storage or of a packed scale and offset can leave a value at the
+# threshold a few units in the last place short of it.
+_THRESHOLD_TOLERANCE = 1e-6
 
 
 def product_info(variable, source=None, statistic=None, asset=None, threshold=None) -> dict:
     """Validate a product selection and return its JSON-serializable recipe.
 
     ``threshold`` is the daily precipitation in mm at or above which a day counts
-    as rainy. It applies only to ``rainy-days`` and defaults to 0.1 mm.
+    as rainy; a value up to one part in a million below it also counts. It
+    applies only to ``rainy-days`` and defaults to 0.1 mm.
     """
     if variable not in _SOURCES:
         raise PreprocessingError(f"Unknown Earth Engine variable: {variable!r}")
@@ -134,7 +139,11 @@ def product_info(variable, source=None, statistic=None, asset=None, threshold=No
                 raise PreprocessingError("The rainy-day threshold must be finite and positive.")
             threshold = float(threshold)  # NumPy and Fraction values are not JSON numbers
             info["threshold_mm"] = threshold
-            info["formula"] = f"sum of days with decoded precipitation >= {threshold} mm"
+            info["threshold_relative_tolerance"] = _THRESHOLD_TOLERANCE
+            info["formula"] = (
+                f"sum of days with decoded precipitation >= {threshold} mm "
+                f"* (1 - {_THRESHOLD_TOLERANCE:g})"
+            )
     elif variable == "pet":
         info.update(statistic="monthly source image", scale_factor=0.1)
     elif source == "br-dwgd":  # daily 2 m wind speed or relative humidity
@@ -263,7 +272,8 @@ def build_image(ee, variable, info, region, start=None, end=None):
         days = (date.fromisoformat(end) - date.fromisoformat(start)).days
         complete = daily.count().eq(days)
         if variable == "rainy-days":
-            daily = daily.map(lambda image: image.gte(info["threshold_mm"]))
+            cutoff = info["threshold_mm"] * (1 - info["threshold_relative_tolerance"])
+            daily = daily.map(lambda image: image.gte(cutoff))
         image = daily.sum().updateMask(complete)
     elif variable == "pet":
         image = collection.first().select("pet").multiply(info["scale_factor"])
