@@ -108,6 +108,10 @@ def download_grid(
         or the cause.
     """
     _require_grid(clone)
+    if inside is not None and (
+        np.asarray(inside).dtype != bool or np.shape(inside) != (clone.rows, clone.cols)
+    ):
+        raise ValueError("inside must be a Boolean array with the clone's shape.")
     label, spatial, wkt = _open_crs(crs)
     _check_clone_crs(clone, spatial)
     try:
