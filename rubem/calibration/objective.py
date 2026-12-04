@@ -13,6 +13,7 @@ objective are evaluated with NumPy alone.
 import csv
 import logging
 import math
+import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -692,7 +693,14 @@ def mean_efficiency(
         if selected is None or station in selected
     ]
     values = [score for score in scores if score is not None]
-    return float(np.mean(values)) if values else None
+    if not values:
+        return None
+    mean = float(np.mean(values))
+    if not math.isfinite(mean):
+        # Station scores are finite, so their mean is too, though their sum can overflow.
+        # The statistics module sums exact fractions, so only the final rounding remains.
+        mean = float(statistics.mean(values))
+    return mean
 
 
 def evaluate_series(

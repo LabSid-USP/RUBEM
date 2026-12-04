@@ -1,10 +1,12 @@
 """The calibration objective: masks, efficiencies, tables and alignment."""
 
 import dataclasses
+import sys
 
 import numpy as np
 import pytest
 
+from rubem.calibration import Efficiency
 from rubem.calibration.objective import (
     INADMISSIBLE_OBJECTIVE,
     MISSING_VALUES,
@@ -13,6 +15,7 @@ from rubem.calibration.objective import (
     StationMetrics,
     evaluate_series,
     kling_gupta,
+    mean_efficiency,
     nash_sutcliffe,
     objective,
     read_series,
@@ -869,6 +872,27 @@ class TestSelectedEfficiency:
         assert metrics["C"].nse == 0.0
         assert metrics["C"].kge is None
         assert metrics["C"].kge_prime is None
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("low", "count"), [(-1.5e308, 2), (-sys.float_info.max, 3)], ids=["two", "max-three"]
+    )
+    def test_the_mean_stays_finite_when_the_sum_of_the_scores_overflows(self, low, count):
+        # Resuming rejects a record whose mean is not a finite JSON number. Dividing each
+        # score first is not enough: a third of the largest float rounds up in magnitude.
+        measured = StationMetrics(
+            pairs=3,
+            mean_observed=1.0,
+            std_observed=1.0,
+            mean_simulated=1.0,
+            std_simulated=1.0,
+            r=0.5,
+            rmse=1.0,
+            nse=low,
+        )
+        metrics = {str(station): measured for station in range(count)}
+
+        assert mean_efficiency(metrics, None, Efficiency.nse) == low
 
     @pytest.mark.unit
     @pytest.mark.parametrize("efficiency", ["kge", "kge-prime"])
