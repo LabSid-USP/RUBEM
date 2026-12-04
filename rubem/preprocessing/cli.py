@@ -358,6 +358,80 @@ def krige_command(
         print(path)
 
 
+@app.command("rainy-days")
+def rainy_days_command(
+    source: Annotated[
+        Path, typer.Argument(exists=True, help="Station CSV or directory of daily GeoTIFFs.")
+    ],
+    output: Annotated[
+        Path,
+        typer.Option("-o", "--output", dir_okay=False, help="Monthly model lookup table to write."),
+    ],
+    inspection: Annotated[
+        Path | None,
+        typer.Option(
+            "--inspection",
+            dir_okay=False,
+            help="Inspection CSV (default: <output stem>_stations.csv, or _cells.csv for grids).",
+        ),
+    ] = None,
+    clone: Annotated[
+        Path | None,
+        typer.Option(
+            "--clone", exists=True, dir_okay=False, help="Catchment mask for gridded input."
+        ),
+    ] = None,
+    delimiter: Annotated[
+        str, typer.Option("--delimiter", help="Column delimiter of the station CSV.")
+    ] = ";",
+    threshold: Annotated[
+        float,
+        typer.Option(
+            "--threshold", min=0, help="Positive rainfall threshold for a rainy day (mm/day)."
+        ),
+    ] = 0.1,
+    period: Annotated[
+        str | None, typer.Option("--period", help="Inclusive range of years, YYYY-YYYY.")
+    ] = None,
+    max_missing: Annotated[
+        float,
+        typer.Option(
+            "--max-missing",
+            min=0,
+            max=1,
+            help="Maximum missing fraction of a station-month or cell-month.",
+        ),
+    ] = 0.0,
+) -> None:
+    """Build the monthly rainy days lookup table from daily precipitation."""
+    from .rainy_days import build_rainy_days
+
+    for path in _run(
+        lambda: build_rainy_days(
+            source,
+            output,
+            inspection=inspection,
+            clone=clone,
+            delimiter=delimiter,
+            threshold=threshold,
+            period=_parse_period(period),
+            max_missing=max_missing,
+        )
+    ):
+        print(path)
+
+
+def _parse_period(period: str | None) -> tuple[int, int] | None:
+    import re
+
+    if period is None:
+        return None
+    match = re.fullmatch(r"([0-9]{4})-([0-9]{4})", period)
+    if not match:
+        raise ValueError("--period must be an inclusive year range, e.g. 1991-2020.")
+    return int(match[1]), int(match[2])
+
+
 @app.command("kp")
 def kp_command(
     wind: Annotated[

@@ -84,6 +84,87 @@ class TestReadWrite:
         assert (stats.valid_cells, *extrema) == expected
 
     @pytest.mark.unit
+    def test_physical_values_reject_ambiguous_multiband_input(self, tmp_path):
+        from osgeo import gdal
+
+        path = tmp_path / "quality_and_rain.tif"
+        with gdal.GetDriverByName("GTiff").Create(str(path), 1, 1, 2, gdal.GDT_Byte) as dataset:
+            dataset.GetRasterBand(1).Fill(2)
+            dataset.GetRasterBand(2).Fill(0)
+        with pytest.raises(PreprocessingError, match="single-band"):
+            read_raster(path, physical_values=True)
+
+    @pytest.mark.unit
+    def test_physical_values_respect_raw_nodata_validity_mask_scale_and_offset(self, tmp_path):
+        from osgeo import gdal
+
+        path = tmp_path / "packed.tif"
+        raw = np.array([[0, 10, 20, -9999]], dtype=np.int16)
+        write_geotiff(path, raw, TRANSFORM, nodata=-9999)
+        with gdal.Open(str(path), gdal.GA_Update) as ds:
+            band = ds.GetRasterBand(1)
+            band.SetScale(0.1)
+            band.SetOffset(2.0)
+            band.CreateMaskBand(gdal.GMF_PER_DATASET)
+            band.GetMaskBand().WriteArray(np.array([[255, 255, 0, 255]], dtype=np.uint8))
+
+        np.testing.assert_array_equal(read_raster(path).array, raw)
+        decoded = read_raster(path, physical_values=True)
+        np.testing.assert_allclose(decoded.array, [[2, 3, np.nan, np.nan]])
+        np.testing.assert_array_equal(decoded.mask(), [[True, True, False, False]])
+
+    @pytest.mark.unit
+    def test_physical_values_mask_the_cells_gdal_masks_as_nodata(self, tmp_path):
+        # GDAL's no-data mask also covers float readings within its tolerance of
+        # the no-data value, such as the float32 neighbors of 1.
+        from osgeo import gdal
+
+        one = np.float32(1)
+        near = [np.nextafter(one, np.float32(0)), one, np.nextafter(one, np.float32(2))]
+        path = write_geotiff(
+            tmp_path / "rain.tif", np.array([[*near, 2]], dtype=np.float32), TRANSFORM, nodata=1
+        )
+        with gdal.Open(str(path)) as ds:
+            gdal_mask = ds.GetRasterBand(1).GetMaskBand().ReadAsArray()
+        assert gdal_mask.tolist() == [[0, 0, 0, 255]]
+
+        decoded = read_raster(path, physical_values=True)
+        np.testing.assert_array_equal(decoded.array, [[np.nan, np.nan, np.nan, 2]])
+
+    @pytest.mark.unit
+    def test_physical_values_keep_a_small_difference_of_large_terms(self, tmp_path):
+        # The decoding is not rounded toward zero: 2**30 + 1 - 2**30 is 1 mm.
+        from osgeo import gdal
+
+        raw = np.array([[2**30 + 1, 2**30 + 4]], dtype=np.int32)
+        path = write_geotiff(tmp_path / "packed.tif", raw, TRANSFORM)
+        with gdal.Open(str(path), gdal.GA_Update) as ds:
+            ds.GetRasterBand(1).SetOffset(-(2.0**30))
+
+        np.testing.assert_array_equal(read_raster(path, physical_values=True).array, [[1, 4]])
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "scale, offset",
+        [(0.0, None), (float("nan"), None), (float("inf"), None), (1.0, float("-inf"))],
+    )
+    def test_physical_values_refuse_a_scale_or_offset_that_cannot_decode(
+        self, tmp_path, scale, offset
+    ):
+        # With a zero scale, an infinite reading would decode to NaN and pass as missing.
+        from osgeo import gdal
+
+        path = write_geotiff(tmp_path / "packed.tif", np.array([[2.0, np.inf]]), TRANSFORM)
+        with gdal.Open(str(path), gdal.GA_Update) as ds:
+            ds.GetRasterBand(1).SetScale(scale)
+            if offset is not None:
+                ds.GetRasterBand(1).SetOffset(offset)
+
+        with pytest.raises(PreprocessingError, match="packed.tif: band scale .* cannot decode"):
+            read_raster(path, physical_values=True)
+        np.testing.assert_array_equal(read_raster(path).array, [[2.0, np.inf]])
+
+    @pytest.mark.unit
     def test_geotiff_round_trip_keeps_values_geometry_and_nodata(self, tmp_path):
         ensure_gdal_drivers()
         array = sample()
