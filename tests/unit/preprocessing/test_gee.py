@@ -10,7 +10,7 @@ import pytest
 from osgeo import gdal, osr
 
 from rubem.cli import main
-from rubem.preprocessing import gee
+from rubem.preprocessing import gee, rainy_days_grid
 from rubem.preprocessing._io import (
     PreprocessingError,
     ValueScale,
@@ -129,7 +129,7 @@ def test_cells_outside_the_catchment_are_missing_and_stay_out_of_the_table(
     outside, clone, tmp_path, client, monkeypatch
 ):
     warning = Mock()
-    monkeypatch.setattr(logging.getLogger(gee.__name__), "warning", warning)
+    monkeypatch.setattr(logging.getLogger(rainy_days_grid.__name__), "warning", warning)
     basin = np.array([[1, 1], [1, outside]], dtype=np.float32)
     crs = read_raster(clone).projection
     clone = write_geotiff(tmp_path / "basin.tif", basin, TRANSFORM, crs, -9999)
@@ -189,21 +189,42 @@ def test_clone_is_read_in_physical_units_with_its_validity_mask(
     )
 
 
+def test_catchment_rule_is_the_rainy_days_rule():
+    # One rule and one message for ``rubem preprocess rainy-days`` and the Earth Engine commands.
+    assert gee._active_cells is rainy_days_grid._active_cells
+
+
 def test_clone_values_other_than_0_and_1_warn_before_earth_engine_starts(
     clone, tmp_path, client, caplog
 ):
-    caplog.set_level(logging.WARNING, logger=gee.__name__)
-    basin = np.array([[1, 2], [0, 7]], dtype=np.float32)
+    logger = rainy_days_grid.__name__
+    caplog.set_level(logging.WARNING, logger=logger)
+    basin = np.array([[1, 2], [np.inf, 7]], dtype=np.float32)
     crs = read_raster(clone).projection
     clone = write_geotiff(tmp_path / "basin.tif", basin, TRANSFORM, crs, -9999)
     client.Initialize.side_effect = RuntimeError("offline")
     with pytest.raises(PreprocessingError, match="initialization failed"):
         gee.download("dem", project="example", clone=clone, output_dir=tmp_path / "out")
-    (record,) = [record for record in caplog.records if record.name == gee.__name__]
+    (record,) = [record for record in caplog.records if record.name == logger]
     assert record.getMessage() == (
-        f"{clone} holds values other than 0 and 1 (2, 7): only cells with value 1 are inside "
-        "the catchment; the others are left out."
+        f"{clone} holds values other than 0 and 1 (2, 7, inf): only cells with value 1 are "
+        "inside the catchment; the others are left out."
     )
+
+
+def test_clone_scale_that_cannot_decode_stops_before_earth_engine_starts(clone, tmp_path, client):
+    # A zero scale would turn every stored value into the offset, here 1: all cells inside.
+    crs = read_raster(clone).projection
+    packed = write_geotiff(
+        tmp_path / "packed.tif", np.array([[3, 0], [0, 3]], np.float32), TRANSFORM, crs
+    )
+    with gdal.Open(str(packed), gdal.GA_Update) as ds:
+        ds.GetRasterBand(1).SetScale(0.0)
+        ds.GetRasterBand(1).SetOffset(1.0)
+    with pytest.raises(PreprocessingError, match="packed.tif: band scale .* cannot decode"):
+        gee.download("dem", project="example", clone=packed, output_dir=tmp_path / "out")
+    client.Initialize.assert_not_called()
+    assert not (tmp_path / "out").exists()
 
 
 @pytest.mark.parametrize(

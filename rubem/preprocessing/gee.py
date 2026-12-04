@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 from collections import defaultdict
 from datetime import UTC, date, datetime
@@ -16,7 +15,6 @@ from dateutil.relativedelta import relativedelta
 from ..file._naming import output_raster_filename, raster_series_filename
 from ._io import (
     PreprocessingError,
-    RasterData,
     ValueScale,
     _gdal,
     check_same_geometry,
@@ -27,6 +25,7 @@ from ._io import (
 )
 from .gee_grid import MISSING, download_grid, study_region
 from .gee_products import build_image, product_info
+from .rainy_days_grid import _active_cells
 
 _PREFIX = {
     "ndvi": "ndvi",
@@ -78,28 +77,6 @@ def _periods(variable, start, end):
         periods.append((first.isoformat(), following.isoformat()))
         first = following
     return periods
-
-
-def _active_cells(clone: RasterData) -> np.ndarray:
-    """Mark the catchment: the clone cells with value 1.
-
-    Cells with any other value, or missing in the clone, are outside. A clone
-    with values other than 0 and 1 draws a warning; one without a cell set to 1
-    stops the run.
-    """
-    defined = clone.mask()
-    others = np.unique(clone.array[defined & (clone.array != 0) & (clone.array != 1)])
-    if others.size:
-        logging.getLogger(__name__).warning(
-            "%s holds values other than 0 and 1 (%s): only cells with value 1 are inside "
-            "the catchment; the others are left out.",
-            clone.source,
-            ", ".join(f"{value:g}" for value in others[:10]),
-        )
-    active = defined & (clone.array == 1)
-    if not active.any():
-        raise PreprocessingError(f"{clone.source} sets no cell to 1.")
-    return active
 
 
 def _rainy_days_table(directory, members, inside):
