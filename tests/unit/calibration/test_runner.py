@@ -27,7 +27,7 @@ from rubem import _deps
 from rubem.api import Model
 from rubem.calibration import runner
 from rubem.calibration._provenance import lock_provenance
-from rubem.calibration._worker import _write_record
+from rubem.calibration._worker import _INADMISSIBLE_ERROR, _write_record
 from rubem.calibration.objective import INADMISSIBLE_OBJECTIVE, Series, evaluate_series, objective
 from rubem.calibration.parameters import (
     CALIBRATION_PARAMETERS,
@@ -656,6 +656,29 @@ class TestProgress:
         monkeypatch.setattr(scipy_optimize, "differential_evolution", search)
         with pytest.raises(KeyboardInterrupt):
             dataset.calibrate()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("errors", "cause"),
+        [
+            (["model broke", _INADMISSIBLE_ERROR], "the first failure was: model broke"),
+            ([_INADMISSIBLE_ERROR], "no model error could be read from the evaluation records"),
+        ],
+        ids=["failed-and-inadmissible", "inadmissible"],
+    )
+    def test_a_first_population_without_a_finite_cost_stops_the_search(
+        self, tmp_path, errors, cause
+    ):
+        # SciPy would evaluate a population of infinite energies again at every generation.
+        for index, error in enumerate(errors):
+            record = {"id": f"candidate-{index}", "error": error}
+            (tmp_path / f"{index}.json").write_text(json.dumps(record), encoding="utf-8")
+        callback = _Progress(tmp_path, tmp_path / "evaluations.csv", efficiency="kge")
+
+        with pytest.raises(
+            runner._FailedPopulation, match=f"first population has a score; {cause}"
+        ):
+            callback.initial_population([float("inf")] * len(errors))
 
     @pytest.mark.unit
     def test_retrying_an_older_record_does_not_count_its_error_in_this_generation(

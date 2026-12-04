@@ -434,9 +434,14 @@ Model failures
    ``inadmissible`` does not count as a failure. An empty batch cannot trigger
    this rule. If a worker record is unreadable, RUBEM cannot confirm that
    every evaluation failed and continues the search. It retries reading the
-   record at the next checkpoint. The error for a wholly failed population
-   names the evaluation table or, if the final checkpoint
-   failed, the worker records in :file:`evaluations/`. RUBEM also saves any
+   record at the next checkpoint. With ``kge`` or ``kge-prime``, whose failure
+   cost is infinite, RUBEM also stops when no evaluation of the initial
+   population produced a score, whether its candidates failed, were rejected as
+   ``inadmissible`` or left unreadable records: SciPy would run that population
+   again before every generation until one of its trials scored. That error
+   quotes the first model error RUBEM could read, if any. The error for a
+   wholly failed population names the evaluation table or, if the final
+   checkpoint failed, the worker records in :file:`evaluations/`. RUBEM also saves any
    earlier usable candidate as described in `An interrupted run`_. The
    population checkpoint still records a wholly failed generation, which counts
    toward ``--maxiter`` but not toward the stall window. After fixing the

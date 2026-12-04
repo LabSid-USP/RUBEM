@@ -464,21 +464,31 @@ class _Progress:
         self._collect_records()
         return sorted(self.records.values(), key=_record_order)
 
-    def _batch_failures(self, expected: int | None) -> tuple[int, str | None]:
+    def _batch_failures(self, expected: int | None) -> tuple[list[str], str | None]:
         batch = self._collect_records()
         new_records = sorted(
             (self.records[path] for path in batch if path in self.records), key=_record_order
         )
         errors = _failure_messages(new_records)
         first = errors[0] if errors and len(errors) == expected == len(batch) else None
-        return len(errors), first
+        return errors, first
 
     def initial_population(self, values: list[float]) -> None:
-        _, first = self._batch_failures(len(values))
+        errors, first = self._batch_failures(len(values))
         if first is not None:
             raise _FailedPopulation(
                 f"Every evaluation of the calibration failed; the first failure was: {first.rstrip('.')}."
             )
+        if values and not any(map(math.isfinite, values)):
+            # SciPy takes a population of infinite energies for one it has not evaluated yet
+            # and runs it again before every generation until a trial scores. Only a KGE
+            # failure is infinite.
+            cause = (
+                f"the first failure was: {errors[0].rstrip('.')}"
+                if errors
+                else "no model error could be read from the evaluation records"
+            )
+            raise _FailedPopulation(f"No candidate of the first population has a score; {cause}.")
         best = _best_efficiency(min(values, default=math.inf), self.efficiency)
         if self.stall_generations and not self.resumed_from and best is not None:
             self.efficiency_history.append(best)
@@ -486,7 +496,7 @@ class _Progress:
     def __call__(self, intermediate_result) -> bool:
         """SciPy passes its best objective under exactly this keyword after each generation."""
         self.generations = self.resumed_from + int(intermediate_result.nit)
-        failed, first = self._batch_failures(self.batch_size)
+        errors, first = self._batch_failures(self.batch_size)
         _checkpoint_evaluations(
             self.evaluations_csv, sorted(self.records.values(), key=_record_order), self.efficiency
         )
@@ -501,7 +511,7 @@ class _Progress:
             self.efficiency.upper(),
             "n/a" if best is None else f"{best:.6f}",
             len(self.records),
-            failed,
+            len(errors),
             now - self.previous_line,
         )
         self.previous_line = now
