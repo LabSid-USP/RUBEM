@@ -806,7 +806,8 @@ lock when the calibration process exits. A worker of a killed calibration
 process finishes its current evaluation before it exits. If it publishes that
 record after a resume has started, the table keeps the record, but the resumed
 attempt neither counts it toward its own failures nor selects it as the best
-candidate.
+candidate. A record published after the resumed attempt has ended joins the
+table at the next resume.
 
 To resume, pass ``--resume`` and the directory containing the checkpoint. For example, after interrupting the first command, run the second:
 
