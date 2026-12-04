@@ -88,11 +88,17 @@ def check_outputs_outside_inputs(
 
 
 def _active_cells(clone: RasterData) -> np.ndarray:
-    """Return the cells with value 1, warning about any value other than 0 and 1."""
-    defined = clone.mask()
+    """Return the cells with value 1, warning about any value other than 0 and 1.
+
+    The clone is read in physical values, so its no-data and masked cells are
+    NaN and lie outside the catchment without a warning. An infinite value is
+    listed with the other values.
+    """
+    defined = clone.mask() | np.isinf(clone.array)
     others = np.unique(clone.array[defined & (clone.array != 0) & (clone.array != 1)])
     if others.size:
-        listed = ", ".join(f"{value:g}" for value in others[:10])
+        # The shortest exact form, so that a value such as 1.0000001 does not print as 1.
+        listed = ", ".join(np.format_float_positional(value, trim="-") for value in others[:10])
         logging.getLogger(__name__).warning(
             "%s holds values other than 0 and 1 (%s): only cells with value 1 are inside "
             "the catchment; the others are left out.",

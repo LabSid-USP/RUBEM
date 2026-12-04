@@ -260,6 +260,9 @@ def test_requires_a_clone_cell_with_value_one(tmp_path, values):
     [
         ([[1, 2], [255, 0]], "(2, 255)"),
         ([[1, *range(2, 13)]], "(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, ...)"),
+        # A value that rounds to 1 at six significant digits keeps its digits.
+        ([[1, 1 + 2**-20]], "(1.0000009536743164)"),
+        ([[1, -np.inf]], "(-inf)"),
     ],
 )
 def test_clone_cells_other_than_one_are_left_out_with_a_warning(tmp_path, caplog, values, listed):
