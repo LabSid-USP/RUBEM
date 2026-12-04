@@ -140,7 +140,9 @@ def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False
     offset, and represent no-data and masked cells as NaN.
 
     :raises FileNotFoundError: If the file does not exist.
-    :raises PreprocessingError: If the raster cannot be opened or has no such band.
+    :raises PreprocessingError: If the raster cannot be opened or has no such band,
+        or, with ``physical_values``, if its scale is zero or not finite or its
+        offset is not finite.
     """
     file = as_path(path)
     if not file.is_file():
@@ -172,6 +174,16 @@ def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False
             if raster_band.GetMaskFlags() not in (gdal.GMF_ALL_VALID, gdal.GMF_NODATA):
                 values[raster_band.GetMaskBand().ReadAsArray() == 0] = np.nan
             scale, offset = raster_band.GetScale(), raster_band.GetOffset()
+            # A zero or non-finite scale, or a non-finite offset, would turn every
+            # reading into one constant or NaN, hiding even an infinite raw value.
+            if (scale is not None and (scale == 0 or not np.isfinite(scale))) or (
+                offset is not None and not np.isfinite(offset)
+            ):
+                raise PreprocessingError(
+                    f"{file}: band scale {scale} and offset {offset} cannot decode "
+                    "physical values; the scale must be finite and nonzero and the "
+                    "offset finite."
+                )
             if scale is not None:
                 values *= scale
             if offset is not None:

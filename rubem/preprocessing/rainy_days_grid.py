@@ -90,15 +90,16 @@ def check_outputs_outside_inputs(
 def _active_cells(clone: RasterData) -> np.ndarray:
     """Return the cells with value 1, warning about any value other than 0 and 1.
 
-    The clone is read in physical values, so its no-data and masked cells are
-    NaN and lie outside the catchment without a warning. An infinite value is
-    listed with the other values.
+    The clone is read in physical values, so its NaN, no-data and masked cells
+    are NaN and lie outside the catchment without a warning. An infinite value
+    is listed with the other values.
     """
     defined = clone.mask() | np.isinf(clone.array)
     others = np.unique(clone.array[defined & (clone.array != 0) & (clone.array != 1)])
     if others.size:
-        # The shortest exact form, so that a value such as 1.0000001 does not print as 1.
-        listed = ", ".join(np.format_float_positional(value, trim="-") for value in others[:10])
+        # The shortest form that reads back as the same value, so that a value such
+        # as 1.0000001 does not print as 1, without a trailing ".0" on whole numbers.
+        listed = ", ".join(str(float(value)).removesuffix(".0") for value in others[:10])
         logging.getLogger(__name__).warning(
             "%s holds values other than 0 and 1 (%s): only cells with value 1 are inside "
             "the catchment; the others are left out.",
@@ -121,9 +122,9 @@ def grid_cell_means(
     """Return, for each calendar month, the mean rainy days of each active cell.
 
     Each active clone cell is counted as a station would be: a valid value at or
-    above the cutoff in mm/day is a rainy day, and an absent raster or an invalid cell
-    is a missing day of that cell. A negative or infinite value inside the
-    catchment raises :class:`PreprocessingError`. A cell-month enters the mean of its calendar
+    above the cutoff in mm/day is a rainy day, and an absent raster or a NaN,
+    no-data or masked cell is a missing day of that cell. A negative or infinite
+    value inside the catchment raises :class:`PreprocessingError`. A cell-month enters the mean of its calendar
     month only with at least one observed day and a missing fraction of at most
     ``max_missing``. Each array has one value per active cell, in row-major
     order, and NaN for a cell without eligible years in that month.

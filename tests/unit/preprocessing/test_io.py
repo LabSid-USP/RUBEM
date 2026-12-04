@@ -114,6 +114,27 @@ class TestReadWrite:
         np.testing.assert_array_equal(decoded.mask(), [[True, True, False, False]])
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "scale, offset",
+        [(0.0, None), (float("nan"), None), (float("inf"), None), (1.0, float("-inf"))],
+    )
+    def test_physical_values_refuse_a_scale_or_offset_that_cannot_decode(
+        self, tmp_path, scale, offset
+    ):
+        # With a zero scale, an infinite reading would decode to NaN and pass as missing.
+        from osgeo import gdal
+
+        path = write_geotiff(tmp_path / "packed.tif", np.array([[2.0, np.inf]]), TRANSFORM)
+        with gdal.Open(str(path), gdal.GA_Update) as ds:
+            ds.GetRasterBand(1).SetScale(scale)
+            if offset is not None:
+                ds.GetRasterBand(1).SetOffset(offset)
+
+        with pytest.raises(PreprocessingError, match="packed.tif: band scale .* cannot decode"):
+            read_raster(path, physical_values=True)
+        np.testing.assert_array_equal(read_raster(path).array, [[2.0, np.inf]])
+
+    @pytest.mark.unit
     def test_geotiff_round_trip_keeps_values_geometry_and_nodata(self, tmp_path):
         ensure_gdal_drivers()
         array = sample()

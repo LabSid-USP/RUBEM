@@ -263,6 +263,11 @@ def test_requires_a_clone_cell_with_value_one(tmp_path, values):
         # A value that rounds to 1 at six significant digits keeps its digits.
         ([[1, 1 + 2**-20]], "(1.0000009536743164)"),
         ([[1, -np.inf]], "(-inf)"),
+        # Extreme values print in exponent form instead of dozens of digits.
+        (
+            [[1, np.finfo(np.float32).max, 2.0**-100]],
+            "(7.888609052210118e-31, 3.4028234663852886e+38)",
+        ),
     ],
 )
 def test_clone_cells_other_than_one_are_left_out_with_a_warning(tmp_path, caplog, values, listed):

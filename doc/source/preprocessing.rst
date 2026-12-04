@@ -494,7 +494,8 @@ date (for example, ``2020-02-29.tif``) and the catchment mask:
 Supply single-band rasters of daily totals in mm, aligned to the clone grid.
 The reader honors the band's scale, offset, no-data value and validity mask. Clone cells
 with value 1 are inside the catchment; cells with other values are left out, with a
-warning when the clone holds values other than 0 and 1. Each cell inside the
+warning when the clone holds values other than 0 and 1. NaN, no-data and masked
+clone cells are outside the catchment without a warning. Each cell inside the
 catchment is counted as a station: the command applies the threshold to the cell's daily value, so the
 table holds the mean number of rainy days at a point, as the model expects
 when it divides each cell's monthly precipitation by it. Averaging the
