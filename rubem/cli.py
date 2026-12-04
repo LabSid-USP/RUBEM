@@ -332,6 +332,13 @@ def calibrate(
         Path,
         typer.Option("-o", "--run-dir", help="Directory for the calibration artifacts."),
     ],
+    resume: Annotated[
+        bool,
+        typer.Option(
+            "--resume",
+            help="Resume from the last completed generation in the run directory.",
+        ),
+    ] = False,
     variable: Annotated[
         str, typer.Option("--variable", help="Output variable compared with the observed series.")
     ] = "arn",
@@ -340,8 +347,13 @@ def calibrate(
         typer.Option("--spinup-steps", min=0, help="Leading time steps excluded from the NSE."),
     ] = 0,
     maxiter: Annotated[
-        int, typer.Option("--maxiter", min=1, help="Maximum number of generations.")
-    ] = 100,
+        int | None,
+        typer.Option(
+            "--maxiter",
+            min=1,
+            help="Total generation target. Defaults to 100 for a new search or the saved target on resume.",
+        ),
+    ] = None,
     tol: Annotated[
         float, typer.Option("--tol", min=0, help="Relative tolerance of population energies.")
     ] = 0.01,
@@ -367,7 +379,9 @@ def calibrate(
     ] = 15,
     seed: Annotated[
         int | None,
-        typer.Option("--seed", help="Search seed. Omit to draw and record a 32-bit seed."),
+        typer.Option(
+            "--seed", help="Search seed. Omit to draw a new seed or reuse the saved seed on resume."
+        ),
     ] = None,
     workers: Annotated[
         int | None,
@@ -440,6 +454,7 @@ def calibrate(
         "strategy": strategy,
         "polish": polish,
         "allow_blocking_problems": allow_blocking_problems,
+        "resume": resume,
     }
     if workers is not None:
         settings_arguments["workers"] = workers
