@@ -148,19 +148,26 @@ def test_rainy_day_threshold_is_selectable():
     assert monthly("rainy-days", images, threshold=1.5) == 0
 
 
-def test_rainy_day_threshold_absorbs_float32_and_packing_rounding():
-    # The float32 reading of 0.7 mm is 0.69999999 mm; two parts in a million below is dry.
-    at_threshold = [Pixel(0)] * 28 + [Pixel(np.float32(0.7))]
-    assert monthly("rainy-days", at_threshold, threshold=0.7) == 1
-    below = [Pixel(0)] * 28 + [Pixel(0.7 * (1 - 2e-6))]
-    assert monthly("rainy-days", below, threshold=0.7) == 0
+@pytest.mark.parametrize(
+    ("reading", "rainy"),
+    [
+        (np.float32(0.7), 1),  # 0.69999999 mm, the float32 reading of 0.7 mm
+        (0.7 * (1 - 1e-6), 1),  # the cutoff itself
+        (np.nextafter(0.7 * (1 - 1e-6), 0), 0),
+        (0.7 * (1 - 2e-6), 0),
+    ],
+)
+def test_rainy_day_threshold_absorbs_float32_and_packing_rounding(reading, rainy):
+    # Python doubles stand in for Earth Engine, which decodes and compares in double precision.
+    images = [Pixel(0)] * 28 + [Pixel(reading)]
+    assert monthly("rainy-days", images, threshold=0.7) == rainy
 
 
 def test_rainy_day_recipe_records_threshold():
     info = product_info("rainy-days")
     assert info["threshold_mm"] == 0.1
     assert info["threshold_relative_tolerance"] == 1e-6
-    assert info["formula"] == "sum of days with decoded precipitation >= 0.1 mm * (1 - 1e-06)"
+    assert info["formula"] == "sum of days with decoded precipitation >= 0.1 * (1 - 1e-06) mm"
     assert product_info("rainy-days", "br-dwgd", threshold=2.5)["threshold_mm"] == 2.5
     assert "threshold_mm" not in product_info("precipitation")
 

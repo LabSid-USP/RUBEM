@@ -141,8 +141,8 @@ def product_info(variable, source=None, statistic=None, asset=None, threshold=No
             info["threshold_mm"] = threshold
             info["threshold_relative_tolerance"] = _THRESHOLD_TOLERANCE
             info["formula"] = (
-                f"sum of days with decoded precipitation >= {threshold} mm "
-                f"* (1 - {_THRESHOLD_TOLERANCE:g})"
+                f"sum of days with decoded precipitation >= {threshold} "
+                f"* (1 - {_THRESHOLD_TOLERANCE:g}) mm"
             )
     elif variable == "pet":
         info.update(statistic="monthly source image", scale_factor=0.1)
