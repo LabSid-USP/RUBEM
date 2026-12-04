@@ -13,6 +13,7 @@ The format follows `Keep a Changelog <https://keepachangelog.com/en/1.1.0/>`__.
 Added
 `````
 
+- Added ``--nodata VALUE`` to ``rubem preprocess tif2map`` and ``tif2mapseries``, which replaces the declared no-data value of every input GeoTIFF for the conversion. Both commands stop before writing any map when an input's data type cannot store the value exactly (`#388 <https://github.com/LabSid-USP/RUBEM/issues/388>`__).
 - Added ``rubem preprocess align`` to reproject and resample a raster or directory onto the exact clone grid, with value-scale-aware resampling, ``--band`` selection for multi-band sources, a warning when interpolation mixes neighboring cells, and checks for incomplete coverage (`#384 <https://github.com/LabSid-USP/RUBEM/issues/384>`__).
 - Added ``rubem calibrate``: a differential evolution (SciPy) over the free
   calibration parameters, with ``w3`` derived from the other two weights,
@@ -241,6 +242,7 @@ Changed
 Fixed
 `````
 
+- Kept valid ``-9999`` cells as data in ``rubem preprocess tif2map`` and ``tif2mapseries``, which used ``-9999`` as their own missing-value marker and erased those cells even when the GeoTIFF declared another no-data value or none. Both commands now log, per file, the number of ``-9999`` cells kept as data, Boolean and LDD maps reject them, and integer maps reject values that overflow a signed 32-bit integer or equal its reserved missing value. Both commands also reject a complex input before writing any map, where they used to drop its imaginary part (`#388 <https://github.com/LabSid-USP/RUBEM/issues/388>`__).
 - Corrected the Gaussian variogram range in ``rubem preprocess krige`` so
   interpolation uses the curve fitted to the station data
   (`#387 <https://github.com/LabSid-USP/RUBEM/issues/387>`__).

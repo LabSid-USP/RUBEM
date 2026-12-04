@@ -117,8 +117,8 @@ def _gdal():
     return gdal
 
 
-def read_raster(path: PathInput, band: int = 1) -> RasterData:
-    """Read one band of a GDAL-readable raster and close it.
+def _open_raster(path: PathInput, band: int):
+    """Open a raster read-only after checking that it has ``band``; the caller closes it.
 
     :raises FileNotFoundError: If the file does not exist.
     :raises PreprocessingError: If the raster cannot be opened or has no such band.
@@ -131,11 +131,66 @@ def read_raster(path: PathInput, band: int = 1) -> RasterData:
         dataset = gdal.OpenEx(str(file), gdal.GA_ReadOnly)
     except RuntimeError as e:
         raise PreprocessingError(f"{file} cannot be opened as a raster: {e}") from e
+    count = dataset.RasterCount
+    if band < 1 or band > count:
+        dataset = None  # Close it before the traceback can keep the file open.
+        raise PreprocessingError(f"{file} has {count} band(s); band {band} does not exist.")
+    return file, dataset
+
+
+@dataclass(frozen=True)
+class BandType:
+    """How one raster band stores its cells."""
+
+    dtype: np.dtype
+    """The NumPy data type that :func:`read_raster` returns for the band."""
+    name: str
+    """The GDAL data type name (``Byte``, ``Float32``, ...), as ``gdalinfo`` shows it."""
+    bits: int | None = None
+    """The bit depth of a packed band (GeoTIFF ``NBITS``), if the band declares one."""
+
+    @classmethod
+    def of(cls, dtype: np.dtype) -> BandType:
+        """The type of an unpacked band whose cells read as ``dtype``."""
+        gdal = _gdal()
+        from osgeo import gdal_array
+
+        code = gdal_array.NumericTypeCodeToGDALTypeCode(dtype)
+        return cls(np.dtype(dtype), gdal.GetDataTypeName(code) if code else str(dtype))
+
+    def __str__(self) -> str:
+        return f"{self.bits}-bit {self.name}" if self.bits is not None else self.name
+
+
+def read_band_type(path: PathInput, band: int = 1) -> BandType:
+    """Read how one band stores its cells, reading a single cell rather than the whole band.
+
+    :raises FileNotFoundError: If the file does not exist.
+    :raises PreprocessingError: If the raster cannot be opened or has no such band.
+    """
+    gdal = _gdal()
+    _, dataset = _open_raster(path, band)
     try:
-        if band < 1 or band > dataset.RasterCount:
-            raise PreprocessingError(
-                f"{file} has {dataset.RasterCount} band(s); band {band} does not exist."
-            )
+        raster_band = dataset.GetRasterBand(band)
+        bits = raster_band.GetMetadataItem("NBITS", "IMAGE_STRUCTURE")
+        return BandType(
+            # A one-cell read gives the NumPy type that ReadAsArray uses for the whole band.
+            dtype=raster_band.ReadAsArray(0, 0, 1, 1).dtype,
+            name=gdal.GetDataTypeName(raster_band.DataType),
+            bits=int(bits) if bits else None,
+        )
+    finally:
+        dataset = None
+
+
+def read_raster(path: PathInput, band: int = 1) -> RasterData:
+    """Read one band of a GDAL-readable raster and close it.
+
+    :raises FileNotFoundError: If the file does not exist.
+    :raises PreprocessingError: If the raster cannot be opened or has no such band.
+    """
+    file, dataset = _open_raster(path, band)
+    try:
         raster_band = dataset.GetRasterBand(band)
         return RasterData(
             array=raster_band.ReadAsArray(),
@@ -348,10 +403,13 @@ def write_pcraster_map(
     PCRaster maps are north-up only, with axes that increase east and north
     (``cell_x > 0``, ``cell_y < 0``); a rotated, sheared, south-up or mirrored
     transform is refused. Cells equal to ``nodata`` (or not finite) become
-    missing values.
+    missing values. A valid cell that would overflow int32 or use PCRaster's
+    reserved integer missing value is refused, and so is a complex array.
     """
     import pcraster as pcr
 
+    if np.iscomplexobj(array):
+        raise PreprocessingError(f"{destination}: a PCRaster map cannot store complex cells.")
     west, cell, rotation_x, north, rotation_y, cell_y = (float(v) for v in geotransform)
     if rotation_x != 0 or rotation_y != 0:
         raise PreprocessingError("PCRaster maps are north-up only; the geometry is rotated.")
@@ -370,15 +428,24 @@ def write_pcraster_map(
         ValueScale.DIRECTIONAL: pcr.Directional,
         ValueScale.LDD: pcr.Ldd,
     }[value_scale]
+    floating = value_scale in (ValueScale.SCALAR, ValueScale.DIRECTIONAL)
+    valid = np.isfinite(array)
+    if nodata is not None:
+        valid &= array != nodata
+    if floating:
+        missing = np.nan
+    else:
+        # Check before narrowing so overflow cannot turn a valid cell into the marker.
+        missing = np.int64(np.iinfo(np.int32).min)
+        if np.any(valid & ((array <= missing) | (array >= -missing))):
+            raise PreprocessingError(
+                f"{destination}: a valid cell is outside the usable int32 range for a "
+                f"{value_scale} map ({missing} is reserved for missing cells)."
+            )
+    data = np.full(array.shape, missing, dtype=np.float64 if floating else np.int32)
+    np.copyto(data, array, where=valid, casting="unsafe")
     rows, cols = array.shape
     pcr.setclone(rows, cols, cell, west, north)
-    floating = value_scale in (ValueScale.SCALAR, ValueScale.DIRECTIONAL)
-    data = np.array(array, dtype=np.float64 if floating else np.int32)
-    missing = -9999.0 if floating else -9999
-    invalid = ~np.isfinite(np.asarray(array, dtype=float))
-    if nodata is not None:
-        invalid |= np.asarray(array) == nodata
-    data[invalid] = missing
     field = pcr.numpy2pcr(scale, data, missing)
     with AtomicOutput(destination) as temporary:
         pcr.report(field, str(temporary))

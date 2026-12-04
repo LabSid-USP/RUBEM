@@ -70,6 +70,36 @@ missing values. By default, an entirely missing raster is an error.
 ``--all-nodata warn`` writes it with a warning, and ``--all-nodata skip`` skips it
 with a warning.
 
+Both ``tif2map`` and ``tif2mapseries`` preserve a valid ``-9999`` in scalar,
+directional, nominal, and ordinal maps. Boolean and LDD maps reject a valid
+``-9999`` because it is outside their value scales. By default, declared
+no-data and non-finite cells become missing. Integer conversions fail if a
+valid cell would overflow a signed 32-bit integer or use the reserved missing
+value ``-2147483648``. A PCRaster map cannot store complex values, so both
+commands stop before writing any map if an input has a complex data type, such
+as ``CInt16`` or ``CFloat32``.
+
+When either command keeps cells equal to ``-9999`` as data, it logs the input
+filename and the number of such cells. If ``-9999`` means missing in your
+inputs, pass ``--nodata -9999`` to either command. For example,
+``rubem preprocess tif2mapseries rainfall/ --prefix rain --nodata -9999``
+applies that value to every GeoTIFF in the series.
+
+The option replaces each file's declared no-data value for this conversion, so
+cells equal to a different, previously declared finite value become data. Both
+commands report the number of these cells per file. Non-finite cells remain
+missing. If every cell becomes missing, the ``--all-nodata`` rule above
+applies.
+
+Every input's data type must store the value exactly. For example, ``-9999``
+does not fit in an unsigned 8-bit (``Byte``) land-use layer or in a 1-bit mask,
+``nan`` does not fit in any integer layer, a ``Float16`` layer would round
+``-9999`` to ``-10000``, and a ``Float32`` layer would round ``0.1``. In that
+case, both commands stop before writing any map and name the file and its data
+type. Declare the no-data value in the header of each input instead, for
+example ``gdal_edit.py -a_nodata VALUE landuse.tif``, and run the conversion
+again without ``--nodata``.
+
 tif2mapseries
 -------------
 
@@ -87,10 +117,10 @@ dots or path separators. If ``-o`` is omitted, outputs go in the input directory
 
 Each raster must match the size and transform of ``--clone`` or, if omitted,
 the first GeoTIFF. The coordinate reference systems (CRSs) must also match if
-both rasters have one. The same grid, value-scale, and all-no-data rules as
-for ``tif2map`` apply. With ``--all-nodata skip``, a skipped input keeps its step
-number, is omitted from the manifest, and any existing map for that step
-is removed.
+both rasters have one. The same grid, value-scale, no-data, and all-no-data
+rules as for ``tif2map`` apply, including ``--nodata``. With
+``--all-nodata skip``, a skipped input keeps its step number, is omitted from
+the manifest, and any existing map for that step is removed.
 
 mapseries2tif
 -------------
