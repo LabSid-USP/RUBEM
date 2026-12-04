@@ -130,21 +130,11 @@ the configuration does not sample is reported once and ignored). With the
 :file:`zones_mapping.csv`, so that check, and the check of the selected
 stations, are made against the observed series alone.
 
-What cannot be told in advance surfaces inside the evaluations: a series whose
-shared stations all lack an efficiency, because every observation is missing or
-constant, fails each evaluation after its simulation has run. The evaluation is
-then recorded with the message of the error in its ``error`` column and with
-the objective ``1e30``, like any other failure, and the search carries on; the
-calibration ends with an error only once no evaluation of the whole run has
-succeeded.
-
-.. warning::
-
-   Such a failure is paid for in model runs before it is reported. The
-   per-generation log line is the early sign: a best objective of ``1e+30`` from
-   the first generation on means that every candidate failed. Check the observed
-   file against a run of the configuration first, over a few time steps, as
-   `Running on a cluster or a large machine`_ describes.
+When every shared station has missing or constant observations, the model can
+run but the NSE calculation fails. Each worker records its error and the
+objective ``1e30``. If this happens throughout the initial population, the
+calibration stops there. Check the observations against a short simulation
+as described in `Running on a cluster or a large machine`_.
 
 The spin-up window
 ``````````````````
@@ -335,11 +325,12 @@ The search
 Settings
 ````````
 
-The search is SciPy's ``differential_evolution``. Three of the settings that
-decide how it moves are on the command line, because a run may have to
-reproduce the settings of an earlier calibration; the budget, ``--maxiter`` and
-``--popsize``, is `The evaluation budget`_ and ``--seed`` is below; the rest
-describe the method and are fixed.
+The search is SciPy's ``differential_evolution``. The settings that decide how
+it moves and when it stops are on the command line, because a run may have to
+reproduce the settings of an earlier calibration: the budget, ``--maxiter`` and
+``--popsize``, is `The evaluation budget`_, the stopping rules are
+`Stopping before the budget`_, and ``--seed`` is below; the rest describe the
+method and are fixed.
 
 ``--strategy`` (default ``best1exp``)
    How a trial vector is built. With the default, it comes from the best member
@@ -348,7 +339,11 @@ describe the method and are fixed.
    found so far and converges in fewer generations than the random-base ones
    [STORN1997]_, at some cost in exploration, which the dithered mutation below
    offsets. Fewer generations is what matters when one evaluation is a full
-   simulation. Every strategy name SciPy accepts is accepted here.
+   simulation. RUBEM checks the strategy name before creating the run artifacts.
+   Library callers can also pass a SciPy-compatible callable. The settings record
+   its qualified name, or its type name for a callable instance. A
+   ``functools.partial`` also identifies the callable it wraps. To repeat such a
+   run, supply the original callable and its configuration.
 
 ``--init`` (default ``sobol``)
    The initial population: ``sobol``, ``latinhypercube``, ``halton`` or
@@ -379,11 +374,41 @@ describe the method and are fixed.
 
 ``--seed`` seeds the random generator of the search: the same seed gives the
 same initial population and the same random draws of the mutation and of the
-crossover. That alone does not make two calibrations comparable candidate by
-candidate, because from the first generation on the selection reads the
-objectives, so the candidates a run proposes depend on the values the
-simulations returned. Two runs follow the same path only when the simulation
-itself is reproducible — see `A fixed drainage network`_.
+crossover. Without ``--seed``, RUBEM draws a 32-bit seed, logs
+``Seed: N (drawn, none was given)`` and records the value in ``settings.seed``
+in both :file:`provenance.json` and :file:`result.json`. To replay the search,
+supply that value with ``--seed`` and choose a new run directory. From the
+first generation onward, selection also depends on the objective values.
+Replaying the same candidates requires reproducible simulations with the same
+inputs and settings — see `A fixed drainage network`_.
+
+Stopping before the budget
+``````````````````````````
+
+``--tol`` (default ``0.01``) and ``--atol`` (default ``0``)
+   SciPy stops when the standard deviation of the current population's
+   objective values is at most :math:`atol + tol \cdot |mean|`.
+   Relative tolerance is dimensionless. Absolute tolerance is in objective units.
+   See the `SciPy differential evolution reference <https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.differential_evolution.html>`__.
+
+``--stall-generations K`` (default ``0``) and ``--stall-min-delta-nse D`` (default ``0.001``)
+   Stop when the best NSE has gained less than :math:`D` since :math:`K`
+   generations ago. The initial population supplies the first baseline.
+   For example, ``--stall-generations 5 --stall-min-delta-nse 0.01`` stops
+   after generation five if the best NSE improved from 0.75 to 0.755.
+   A gain of 0.01 meets the threshold. A zero window disables this check
+   and leaves the threshold at its default in the resolved settings.
+
+Model failures
+   RUBEM stops and reports the first error when every evaluation dispatched for
+   the initial population or a later generation fails. A candidate rejected as
+   ``inadmissible`` does not count as a failure. An empty batch cannot trigger
+   this rule. If a worker record is unreadable, RUBEM cannot confirm that
+   every evaluation failed and continues the search. It retries reading the
+   record at the next checkpoint. The error for a wholly failed population
+   names the evaluation table or, if the final checkpoint
+   failed, the worker records in :file:`evaluations/`. RUBEM also saves any
+   earlier usable candidate as described in `An interrupted run`_.
 
 Polishing
 `````````
@@ -439,14 +464,12 @@ Fixing parameters shrinks :math:`N` and with it the population: four fixed
 parameters leave :math:`N = 4`, so ``--popsize 15`` gives
 :math:`15 \times 4 = 60`, rounded up to **64 members**.
 
-Two things make the real count lower. Members whose weights violate
-:math:`w_1 + w_2 \leq 1` are skipped by the optimizer without a model run and
-leave no record. And the search stops as soon as the objective values of the
-population agree: SciPy compares their standard deviation with its default
-tolerance of 1% of their mean, and skips the comparison while any member of
-the population is still infeasible. A search that converges this way stops
-before ``--maxiter`` is reached. Polishing works the other way and adds
-evaluations after the last generation.
+SciPy skips members whose weights violate :math:`w_1 + w_2 \leq 1`, so
+they cost no model run and leave no record. The three rules in
+`Stopping before the budget`_ can also reduce the count. With the default
+tolerances SciPy stops when the standard deviation of the population's
+objective values is at most 1% of their mean. Optional polishing adds
+evaluations after the last generation, including after a stall stop.
 
 The number of members and the resulting upper bound are logged when the
 calibration starts, so the budget can be checked before the machine is
@@ -456,10 +479,9 @@ committed to it:
 
    Calibrating 8 free parameter(s) with 128 population member(s) per generation and at most 100 generation(s): up to 12928 model run(s), on 15 worker process(es).
 
-The size of the population the search actually built is recorded as
-``population_size`` in :file:`result.json`, together with the number of
-evaluations and of generations it really spent. That number, and not the
-announced one, is what ran.
+In :file:`result.json`, ``population_size`` gives the size of the population
+returned by the optimizer. A search that ends early reports the announced
+size, since the optimizer did not return a population.
 
 Inputs
 ------
@@ -607,6 +629,22 @@ What the run directory, ``-o``/``--run-dir``, receives. The tables of the
 stations use ``;`` as their separator, the one the model writes its own tables
 with; :file:`evaluations.csv` is comma-separated.
 
+:file:`provenance.json`
+   Written before the search starts, alongside :file:`observed.csv`. Even if
+   the first evaluation is interrupted, this file records the UTC start time
+   (``started_at``), software versions (``rubem``, ``python``, ``scipy``,
+   ``numpy``, ``pcraster``, ``gdal``), ``platform``, ``cpu_count`` and ``workers``.
+   ``argv`` contains the command as invoked and defaults to an empty list for a
+   library call. ``configuration``, ``observed`` and ``run_dir`` are absolute paths.
+   ``settings`` contains the same resolved settings and seed as :file:`result.json`.
+
+   If the worker pool fails to start after this file is written, keep it as the
+   record of the attempt and choose a fresh run directory for the next one.
+
+   When Git can identify the imported package's checkout, ``source`` records
+   its ``commit``, its ``branch`` (null for a detached HEAD) and whether the
+   package directory has uncommitted changes or untracked files (``dirty``).
+
 :file:`observed.csv`
    Written **before** the search, one row per station of the observed series,
    with the columns ``station``, ``in_selection``, ``pairs_in_window``,
@@ -651,25 +689,41 @@ with; :file:`evaluations.csv` is comma-separated.
    compared, and a value either series does not offer is left as an empty cell.
    The search keeps no output of its own — every evaluation writes into a
    temporary directory that is removed again — so the winning candidate is run
-   once more, after the search, to produce this table. It is the last thing the
-   run does before the summary, so a failure of that final run is reported with
-   :file:`stations.csv` and the calibrated configuration already written and
-   :file:`result.json` not written at all; the search itself has finished and
-   its table is complete.
+   once more, after the search, to produce this table. The runner writes
+   :file:`result.json` before starting the re-run and adds ``best_series`` to
+   its artifacts once the table is complete. If the re-run fails, the summary,
+   station metrics and calibrated configuration are already available.
 
 :file:`result.json`
    The summary: ``best_parameters`` (the nine parameters, the derived ``w_3``
-   included), ``best_nse``, ``best_objective``, ``nfev`` and ``nit`` (the
-   evaluations and generations the search spent), ``success`` and ``message``
-   from the optimizer, ``population_size``, an ``artifacts`` object naming
-   every file above, and a ``settings`` object with ``variable``,
-   ``spinup_steps``, ``maxiter``, ``popsize``, ``seed``, ``workers``,
+   included), ``best_nse``, ``best_objective``, ``termination``, ``success``,
+   ``message``, ``nfev``, ``nit``, ``population_size``, an ``artifacts``
+   object naming every file that was written, :file:`provenance.json`
+   included, and a ``settings`` object with ``variable``,
+   ``spinup_steps``, ``maxiter``, ``popsize``, ``tol``, ``atol``,
+   ``stall_generations``, ``stall_min_delta_nse``, ``seed``, ``workers``,
    ``temp_dir``, ``init``, ``strategy``, ``mutation``, ``recombination``,
    ``polish``, ``bounds``, ``fixed`` and ``stations``. The workers, the
    temporary directory and the bounds are the values the run resolved and used
    — the bounds one entry per searched parameter, the settings ranges already
    narrowed — and not the defaults left unset on the command line, so the
    summary describes a calibration that can be repeated.
+
+   Read ``termination`` for the stopping reason. A normal return records
+   ``converged`` for SciPy's tolerance test, ``maxiter`` for the generation
+   limit, or ``stalled`` for the NSE window. An infeasible solution or another
+   unsuccessful return before the limit records ``error``. If SciPy returns
+   an infeasible solution, the saved candidate comes from the best usable
+   evaluation record. For a stall, ``settings`` gives
+   the window and threshold that fired. The fields ``success``, ``message``,
+   ``nfev`` and ``nit`` keep SciPy's values, including its false success flag
+   and generic callback message for a stall.
+
+   An exception sets ``termination`` to ``interrupted`` for Ctrl+C,
+   ``worker_died`` for a broken worker pool, or ``error`` for another failure.
+   In a recovered result, ``success`` is false, ``message`` describes the
+   exception, ``nfev`` counts the recorded evaluations and ``nit`` is the
+   last generation reported by the callback (zero before the first callback).
 
 :file:`<config>-calibrated.json`
    The calibrated configuration: the input document with the best parameters
@@ -687,23 +741,44 @@ behaving differently from the others, for a candidate that is not the best one.
 
 .. warning::
 
-   A run directory that already holds evaluation records of an earlier
-   calibration is refused before the search starts: consolidating two runs into
-   one table would mix them. Use an empty run directory for every calibration,
-   and keep the finished ones.
+   Use a fresh run directory for each calibration. Output files must have
+   different paths from the input configuration and observations. RUBEM refuses
+   a directory that already contains :file:`provenance.json` or evaluation
+   records. This preserves the original settings even if the search stopped
+   before its first evaluation.
 
 An interrupted run
 ``````````````````
 
-A search that is interrupted, or that dies, after its first evaluation still
-leaves the evaluations it made: the records are already on disk, and they are
-consolidated into :file:`evaluations.csv` on the way out, with a message saying
-where they are. Together with the :file:`observed.csv` written before the
-search and the records themselves, that is the whole history of the run. What
-needs the finished search is not written: :file:`result.json`,
-:file:`stations.csv`, :file:`best_<variable>.csv` and the calibrated
-configuration. Since a run directory is never reused, an interrupted run is
-read from its table and a new directory is used for the next attempt.
+Before the search starts, the runner creates :file:`evaluations.csv` with
+its column headers. After each generation, it atomically replaces the table
+with all evaluations recorded so far. If the parent process is killed, the
+last published table remains available. Evaluations completed since that
+update can be found in :file:`evaluations/`. A hidden staging directory
+left by an abrupt stop may hold an unfinished copy. The runner flushes the
+CSV to storage before replacement and syncs the run directory where supported.
+Recovery after a power loss depends on the filesystem and backing storage.
+
+When the search returns or raises an exception, the runner updates the table
+with the remaining records. If a checkpoint write fails, the runner logs a
+warning and retries at the next update. On Windows, opening
+:file:`evaluations.csv` in a spreadsheet viewer can block its replacement.
+Close the CSV in that program to allow the next update. If the final update
+fails, the runner still saves a usable best candidate. Its summary links to
+the worker records in ``artifacts.evaluations_dir`` and omits
+``artifacts.evaluations_csv``.
+
+On a search exception, if any evaluation produced a usable objective, the
+runner writes :file:`result.json`, :file:`stations.csv` and
+:file:`<config>-calibrated.json` from the best record. The recovery log names
+the saved table and summary. Recovery uses the recorded parameters and station
+metrics, so it skips the model re-run and omits ``best_series`` from the summary.
+
+If every recorded evaluation failed, the table contains the errors and there
+is no best candidate to summarize. If no evaluation was recorded,
+:file:`evaluations.csv` contains only its header.
+For another attempt, use a new run directory. When a calibrated configuration
+was recovered, pass it with ``-c`` to start from those parameters.
 
 Process model of the calibration
 --------------------------------
@@ -735,11 +810,8 @@ The workers are silenced: a null handler on the root logger keeps the warnings
 of a configuration that is not validated again out of the terminal, and
 standard output is pointed at the null device so that the newline the PCRaster
 framework writes when an interpreter exits is not printed once per evaluation.
-Nothing is lost: a failure of an evaluation is recorded in that evaluation's
-JSON record and in its row of the table, and the parent logs one summary at the
-end saying how many evaluations failed and what the first failure was. One
-failing candidate never ends a calibration; it is ranked behind every candidate
-that was evaluated.
+Each failure appears in its worker record and in :file:`evaluations.csv`.
+The closing warning summarizes failures across the run.
 
 What a run prints
 `````````````````
@@ -747,25 +819,26 @@ What a run prints
 The progress of a calibration goes to the ``rubem.progress`` logger, which the
 command line prints on standard output, exactly as it does for a simulation; a
 calibration started from Python says nothing until its host configures that
-logger. Four kinds of line are written, in this order:
+logger. A run that draws its own seed starts with the seed announcement:
 
 .. code-block:: console
 
+   Seed: 3358297306 (drawn, none was given)
    The calibration compares 216 time step(s); the observed series covers 216 of them, the step(s) 13 to 228.
    Station 1: 198 observed value(s) on the compared steps, 18 dropped as gaps.
    Station 2 (not in the objective): 204 observed value(s) on the compared steps, 12 dropped as gaps.
    Calibrating 8 free parameter(s) with 128 population member(s) per generation and at most 100 generation(s): up to 12928 model run(s), on 15 worker process(es).
-   Generation 1: best objective 1.60757e+06, best NSE 0.601240, 256 evaluation(s) recorded.
-   Generation 2: best objective 4.21033e+05, best NSE 0.794900, 384 evaluation(s) recorded.
+   Generation 1: best objective 1.60757e+06, best NSE 0.599055, 256 evaluation(s) recorded, 1 failed this generation, 247.00 s elapsed.
+   Generation 2: best objective 421033, best NSE 0.794809, 384 evaluation(s) recorded, 0 failed this generation, 232.00 s elapsed.
    Calibration finished after 2048 evaluation(s) in 16 generation(s): best objective 160757, best NSE 0.873210.
 
 The coverage lines say how much of the compared window the observations offer,
 per station, and which stations the objective leaves out. The budget line is
-the arithmetic of `The evaluation budget`_. A generation line reports the best
-objective the optimizer holds and, beside it, the best efficiency among the
-records the workers have written so far, with how many evaluations have been
-recorded; a best objective of ``1e+30`` means no candidate has been evaluated
-successfully yet. The closing line repeats the search as SciPy reports it.
+the arithmetic of `The evaluation budget`_. Each generation line gives SciPy's
+best objective and the corresponding NSE, the total number of evaluation records,
+the number of evaluations that failed in **this** generation, and elapsed seconds
+since the previous line. The first interval includes the initial population.
+An unavailable best NSE is printed as ``n/a``.
 
 Everything else — the fixed parameters, the narrowed ranges, the stations of
 the objective, the warnings about a starting point moved onto a bound, and the
@@ -779,8 +852,8 @@ When a worker is killed
 A worker that disappears before it finishes its evaluation ends the
 calibration, and the most common reason is the system killing it for lack of
 memory: every worker holds the rasters of one model run. The message says so,
-advises a lower ``--workers`` and names the table of the evaluations made up to
-that point, which is written on the way out.
+advises a lower ``--workers`` and names what the run saved on its way out;
+`An interrupted run`_ describes exactly what that is.
 
 Definitions worth knowing
 -------------------------
@@ -879,9 +952,11 @@ Continue from a calibrated configuration
    with a different seed, a longer period or a larger population.
 
 Keep the run directory
-   :file:`evaluations.csv`, :file:`observed.csv`, :file:`stations.csv`,
-   :file:`best_<variable>.csv` and :file:`result.json` are the record of how a
-   parameter set was obtained: the settings, the seed, the number of
-   evaluations, what the observations offered and the whole response surface
-   the search sampled. They are small, and they are what makes a published
+   :file:`evaluations.csv`, :file:`observed.csv`, :file:`provenance.json`,
+   :file:`stations.csv`, :file:`best_<variable>.csv` and :file:`result.json` are
+   the record of how a parameter set was obtained: the settings, the seed, the
+   number of evaluations, what the observations offered, the whole response
+   surface the search sampled, and — in :file:`provenance.json` — the version
+   of the model and its dependencies, the platform and the command line
+   that produced them. They are small, and they are what makes a published
    calibration reproducible.

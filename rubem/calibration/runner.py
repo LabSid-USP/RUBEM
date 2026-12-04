@@ -8,8 +8,10 @@ would accumulate the state of every run it made; ``spawn`` with
 ``max_tasks_per_child=1`` gives every evaluation a fresh interpreter.
 
 The run directory receives, before the search, ``observed.csv``, the coverage
-and the summary statistics of the observations over the compared steps, and
-after it ``evaluations.csv``, one row per evaluation, ``stations.csv``, the
+and the summary statistics of the observations over the compared steps,
+and ``provenance.json``, the environment and resolved search settings.
+The runner creates ``evaluations.csv`` before the search and updates it after
+each generation and at the end of the search. It also writes ``stations.csv``, the
 goodness of fit of the best candidate at every station, ``best_<variable>.csv``,
 the observed and the simulated series of that candidate side by side,
 ``result.json``, the best candidate and the settings that found it, and
@@ -44,18 +46,25 @@ this module without it works and raises nothing.
 """
 
 import csv
+import errno
 import functools
 import json
 import logging
 import math
 import multiprocessing
+import operator
 import os
+import secrets
 import shutil
 import sys
 import tempfile
+import time
+from collections import deque
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -68,8 +77,10 @@ from ..configuration.model_configuration_file_v1 import (
     Aggregation,
     ModelConfigurationFileV1,
 )
+from . import InitMethod
+from ._provenance import write_provenance
 from ._worker import _INADMISSIBLE_ERROR, EvaluationContext, evaluate, simulate_best
-from .objective import Series, align_series, read_series, valid_mask
+from .objective import INADMISSIBLE_OBJECTIVE, Series, align_series, read_series, valid_mask
 from .parameters import (
     CALIBRATION_PARAMETERS,
     FREE_PARAMETERS,
@@ -92,6 +103,7 @@ EVALUATIONS_DIRNAME = "evaluations"
 """Name of the directory under the run directory that collects the JSON records."""
 
 EVALUATIONS_CSV = "evaluations.csv"
+PROVENANCE_JSON = "provenance.json"
 RESULT_JSON = "result.json"
 OBSERVED_CSV = "observed.csv"
 STATIONS_CSV = "stations.csv"
@@ -138,8 +150,16 @@ STATION_SEPARATOR = ";"
 """The separator of the per-station tables, the one the model writes its own tables with."""
 
 
+_STRATEGIES = tuple(
+    mutation + crossover
+    for mutation in ("best1", "best2", "rand1", "rand2", "randtobest1", "currenttobest1")
+    for crossover in ("bin", "exp")
+)
+"""Named strategies supported by SciPy's differential evolution solver."""
+
+
 class CalibrationError(RuntimeError):
-    """A calibration that could not start, or that produced no usable evaluation."""
+    """A calibration that could not start or complete the requested search or rerun."""
 
 
 @dataclass(frozen=True)
@@ -167,7 +187,7 @@ class CalibrationSettings:
     :type popsize: int
 
     :param seed: Seed of the random generator of the search, for a reproducible
-        calibration. ``None`` leaves the generator unseeded.
+        calibration. ``None`` draws a 32-bit seed at the start of each run.
     :type seed: int | None
 
     :param workers: Number of worker processes. ``None``, the default, resolves
@@ -185,8 +205,8 @@ class CalibrationSettings:
         for every parameter :attr:`fixed` takes out of the decision vector.
     :type init: str | numpy.ndarray
 
-    :param strategy: Differential evolution strategy.
-    :type strategy: str
+    :param strategy: A SciPy strategy name or a callable that builds a trial vector.
+    :type strategy: str | callable
 
     :param mutation: Mutation constant, a ``(min, max)`` pair for dithering.
     :type mutation: tuple[float, float]
@@ -225,6 +245,11 @@ class CalibrationSettings:
         :file:`result.json`, since what the search fitted was measured on inputs
         the validation rejected.
     :type allow_blocking_problems: bool
+
+    :param tol: Relative tolerance of the population energies.
+    :param atol: Absolute tolerance of the population energies.
+    :param stall_generations: Window over which to measure NSE gain. Zero disables the test.
+    :param stall_min_delta_nse: Stop when the best NSE gains less than this over the window.
     """
 
     variable: str = "arn"
@@ -235,7 +260,7 @@ class CalibrationSettings:
     workers: int | None = None
     temp_dir: str | None = None
     init: str | np.ndarray = "sobol"
-    strategy: str = "best1exp"
+    strategy: str | Callable[..., np.ndarray] = "best1exp"
     mutation: tuple[float, float] = (0.5, 1.0)
     recombination: float = 0.7
     polish: bool = False
@@ -243,6 +268,10 @@ class CalibrationSettings:
     fixed: dict[str, float] | None = None
     stations: tuple[str, ...] | None = None
     allow_blocking_problems: bool = False
+    tol: float = 0.01
+    atol: float = 0.0
+    stall_generations: int = 0
+    stall_min_delta_nse: float = 0.001
 
 
 @dataclass(frozen=True)
@@ -325,13 +354,18 @@ def _prepare_worker() -> None:
     sys.stdout = Path(os.devnull).open("w", encoding="utf-8")
 
 
-def _report_failures(records: list[dict[str, Any]]) -> None:
-    """Log one summary of the evaluations that failed, if any did."""
-    failures = [
+def _failure_messages(records: list[dict[str, Any]]) -> list[str]:
+    """Return the model errors in evaluation-table order."""
+    return [
         record["error"]
         for record in records
         if record.get("error") not in (None, _INADMISSIBLE_ERROR)
     ]
+
+
+def _report_failures(records: list[dict[str, Any]]) -> None:
+    """Log one summary of the evaluations that failed, if any did."""
+    failures = _failure_messages(records)
     if failures:
         logger.warning(
             "%d of %d evaluation(s) failed and were ranked behind every evaluated candidate; "
@@ -342,38 +376,113 @@ def _report_failures(records: list[dict[str, Any]]) -> None:
         )
 
 
+class _FailedPopulation(CalibrationError):
+    """Every evaluation dispatched for a population reported a model error."""
+
+
+def _best_nse(value: float) -> float | None:
+    """Invert the calibration objective, excluding failure and infeasibility penalties."""
+    if not math.isfinite(value) or value == INADMISSIBLE_OBJECTIVE:
+        return None
+    return 1.0 - math.sqrt(value / 10_000_000.0)
+
+
 @dataclass
 class _Progress:
-    """The per-generation callback: it only logs, it never stops the search."""
+    """Monitor the initial population and each completed DE generation."""
 
     evaluations_dir: Path
-    generations: int = field(default=0)
+    evaluations_csv: Path
+    stall_generations: int = 0
+    stall_min_delta_nse: float = 0.001
+    batch_size: int | None = None
+    generations: int = 0
+    stalled: bool = False
+    previous_line: float = field(default_factory=time.monotonic)
+    records: dict[Path, dict[str, Any]] = field(default_factory=dict)
+    seen: set[Path] = field(default_factory=set)
+    nse_history: deque[float] = field(default_factory=deque)
+
+    def _collect_records(self) -> set[Path]:
+        """Cache readable records and return the paths first seen in this batch."""
+        paths = _record_paths(self.evaluations_dir)
+        batch = paths - self.seen
+        for path in paths - self.records.keys():
+            record = _read_record(path)
+            if record is not None:
+                self.records[path] = record
+        self.seen = paths
+        return batch
+
+    def final_records(self) -> list[dict[str, Any]]:
+        """Include records from polishing or an interrupted batch after workers exit."""
+        self._collect_records()
+        return sorted(self.records.values(), key=_record_order)
+
+    def _batch_failures(self, expected: int | None) -> tuple[int, str | None]:
+        batch = self._collect_records()
+        new_records = sorted(
+            (self.records[path] for path in batch if path in self.records), key=_record_order
+        )
+        errors = _failure_messages(new_records)
+        first = errors[0] if errors and len(errors) == expected == len(batch) else None
+        return len(errors), first
+
+    def initial_population(self, values: list[float]) -> None:
+        _, first = self._batch_failures(len(values))
+        if first is not None:
+            raise _FailedPopulation(
+                f"Every evaluation of the calibration failed; the first failure was: {first.rstrip('.')}."
+            )
+        best = _best_nse(min(values, default=math.inf))
+        if self.stall_generations and best is not None:
+            self.nse_history.append(best)
 
     def __call__(self, intermediate_result) -> bool:
-        """Log the generation, the best objective and efficiency so far and the records.
-
-        The best efficiency is read from the records the workers have written,
-        which is where the efficiencies live: what SciPy reports is the
-        objective, and the efficiency behind it is what a person watching a
-        calibration reads.
-
-        SciPy inspects the signature of the callback and passes the
-        intermediate result by keyword under exactly this name; returning
-        ``True`` would halt the search, so the callback always returns
-        ``False``.
-        """
-        self.generations = int(getattr(intermediate_result, "nit", 0) or 0)
-        records = _read_records(self.evaluations_dir)
-        best = _best_record(records)
-        best_nse = None if best is None else best.get("nse")
-        progress.info(
-            "Generation %d: best objective %.6g, best NSE %s, %d evaluation(s) recorded.",
-            self.generations,
-            float(intermediate_result.fun),
-            "n/a" if best_nse is None else f"{float(best_nse):.6f}",
-            len(records),
+        """SciPy passes its best objective under exactly this keyword after each generation."""
+        self.generations = int(intermediate_result.nit)
+        failed, first = self._batch_failures(self.batch_size)
+        _checkpoint_evaluations(
+            self.evaluations_csv, sorted(self.records.values(), key=_record_order)
         )
-        return False
+        value = float(intermediate_result.fun)
+        best = _best_nse(value)
+        now = time.monotonic()
+        progress.info(
+            "Generation %d: best objective %.6g, best NSE %s, %d evaluation(s) recorded, "
+            "%d failed this generation, %.2f s elapsed.",
+            self.generations,
+            value,
+            "n/a" if best is None else f"{best:.6f}",
+            len(self.records),
+            failed,
+            now - self.previous_line,
+        )
+        self.previous_line = now
+        if first is not None:
+            raise _FailedPopulation(
+                f"Every evaluation of generation {self.generations} failed; "
+                f"the first failure was: {first.rstrip('.')}."
+            )
+        if self.stall_generations and best is not None:
+            if len(self.nse_history) == self.stall_generations:
+                previous = self.nse_history.popleft()
+                gain = best - previous
+                # Forming and inverting each objective rounds the distance from NSE 1.
+                # Allow for both round trips at equality, but keep small gains distinct
+                # when the requested threshold itself approaches machine precision.
+                precision = 8 * math.ulp(max(1.0, 1.0 - previous, 1.0 - best))
+                threshold = self.stall_min_delta_nse
+                at_threshold = threshold - gain <= precision and math.isclose(gain, threshold)
+                self.stalled = gain < threshold and not at_threshold
+            self.nse_history.append(best)
+            if self.stalled:
+                progress.info(
+                    "Stopping after the best NSE gained less than %g over %d generation(s).",
+                    self.stall_min_delta_nse,
+                    self.stall_generations,
+                )
+        return self.stalled
 
 
 def calibrate(
@@ -381,6 +490,8 @@ def calibrate(
     observed_path: PathInput,
     run_dir: PathInput,
     settings: CalibrationSettings = CalibrationSettings(),
+    *,
+    argv: Sequence[str] = (),
 ) -> CalibrationResult:
     """Calibrate a configuration against an observed series and write the artifacts.
 
@@ -398,26 +509,31 @@ def calibrate(
     :param settings: How the search is run, defaults to :class:`CalibrationSettings`.
     :type settings: CalibrationSettings, optional
 
+    :param argv: Original invocation recorded in the provenance, including the
+        program name. A library call leaves this empty.
+
     :return: The best candidate and the artifacts of the run.
     :rtype: CalibrationResult
 
     :raises CalibrationError: If SciPy is not installed, if the configuration
         cannot be calibrated as asked, if the observed series shares no time
         step or no station with what the configuration will sample, if the
-        station selection names none of those stations, if a worker process
-        died before finishing its evaluation, or if every evaluation of the run
-        failed. An interrupted or crashed search still leaves the table of the
-        evaluations it made behind.
-    :raises ValueError: If the decision space the settings describe is not a
-        search (an unknown or derived parameter, a fixed value or an overridden
-        bound outside the range of the application settings, every parameter
-        fixed), or if an explicit initial population does not have one column per
-        free parameter.
+        station selection names none of those stations, if the temporary or
+        evaluation directory cannot be created, if a worker process
+        died before finishing its evaluation, or if every evaluation of the initial
+        population or a later generation failed. If the search raises, the runner
+        also saves the best usable candidate from the evaluation records.
+    :raises ValueError: If the search settings or initial population are invalid,
+        the seed is negative, or the decision space is invalid (an unknown or
+        derived parameter, a fixed value or an overridden bound outside the
+        range of the application settings, every parameter fixed).
     :raises ImportError: If PCRaster or GDAL are not installed.
     :raises FileNotFoundError: If the configuration or the observed series is
         not there.
     :raises ConfigurationError: If the configuration carries blocking problems.
     """
+    if isinstance(argv, str):
+        raise TypeError("Pass argv as a sequence of arguments, not a command string.")
     differential_evolution = _require_scipy()
 
     from ..api import Model
@@ -435,18 +551,17 @@ def calibrate(
         raise CalibrationError(
             f"The calibration needs at least one worker process, got {settings.workers}."
         )
+    if operator.index(settings.stall_generations) < 0:
+        raise CalibrationError("stall_generations must be non-negative.")
+    if settings.stall_generations == 0:
+        settings = replace(settings, stall_min_delta_nse=CalibrationSettings.stall_min_delta_nse)
+    for name in ("tol", "atol", "stall_min_delta_nse"):
+        value = getattr(settings, name)
+        if not math.isfinite(value) or value < 0:
+            raise CalibrationError(f"{name} must be finite and non-negative, got {value}.")
     _check_stations(settings.stations)
-
     space = decision_space(fixed=settings.fixed, bounds=settings.bounds)
-    if not isinstance(settings.init, str):
-        shape = np.shape(settings.init)
-        if len(shape) != 2 or shape[1] != space.dimension:
-            raise ValueError(
-                f"The initial population has the shape {shape} and the search has "
-                f"{space.dimension} free parameter(s) ({', '.join(space.free_names)}); it must "
-                f"be a two-dimensional array of {shape[0] if shape else 0} member(s) with one "
-                "column per free parameter."
-            )
+    _check_search_settings(settings, space)
 
     config_file = as_path(config_path).absolute()
     # The only validation of a whole calibration: the workers never revalidate,
@@ -460,7 +575,8 @@ def calibrate(
     file_v1 = _as_v1(configuration)
     _check_sample_locations(configuration, file_v1)
 
-    observed = read_series(observed_path)
+    observed_file = as_path(observed_path).absolute()
+    observed = read_series(observed_file)
     aggregation = file_v1.model_simulation_output.time_series_samples.aggregation
     sampled_ids = (
         None
@@ -485,7 +601,6 @@ def calibrate(
 
     run_directory = as_path(run_dir).absolute()
     evaluations_dir = run_directory / EVALUATIONS_DIRNAME
-    evaluations_dir.mkdir(parents=True, exist_ok=True)
     previous = _record_paths(evaluations_dir)
     if previous:
         raise CalibrationError(
@@ -493,19 +608,85 @@ def calibrate(
             "record(s) of an earlier calibration; consolidating both runs into one table "
             "would mix them. Choose an empty run directory."
         )
-    observed_csv = run_directory / OBSERVED_CSV
-    _write_observed_csv(observed_csv, observed, compared_steps, settings.stations)
-    _report_observed_coverage(observed, compared_steps, settings.stations)
     temp_dir = (
         as_path(settings.temp_dir).absolute()
         if settings.temp_dir is not None
         else Path(tempfile.gettempdir())
     )
-    temp_dir.mkdir(parents=True, exist_ok=True)
 
-    workers = (
-        settings.workers if settings.workers is not None else max(1, (os.cpu_count() or 2) - 1)
+    cpu_count = os.cpu_count()
+    workers = settings.workers if settings.workers is not None else max(1, (cpu_count or 2) - 1)
+    drawn = settings.seed is None
+    seed = secrets.randbits(32) if settings.seed is None else operator.index(settings.seed)
+    if seed < 0:
+        raise ValueError(f"The calibration seed must be non-negative, got {seed}.")
+    settings = replace(settings, seed=seed)
+
+    resolved_settings = _settings_document(settings, space, workers, temp_dir)
+    provenance_json = run_directory / PROVENANCE_JSON
+    observed_csv = run_directory / OBSERVED_CSV
+    evaluations_csv = run_directory / EVALUATIONS_CSV
+    result_json = run_directory / RESULT_JSON
+    calibrated_config = run_directory / f"{config_file.stem}-calibrated.json"
+    stations_csv = run_directory / STATIONS_CSV
+    best_series = run_directory / f"best_{settings.variable}.csv"
+
+    for artifact in (
+        evaluations_dir,
+        provenance_json,
+        observed_csv,
+        evaluations_csv,
+        result_json,
+        calibrated_config,
+        stations_csv,
+        best_series,
+    ):
+        if artifact.exists() and (
+            artifact.samefile(config_file) or artifact.samefile(observed_file)
+        ):
+            raise CalibrationError(
+                f"The calibration artifact {artifact} would overwrite an input file. "
+                "Choose a different run directory."
+            )
+    occupied = (
+        f"Cannot create {provenance_json}: the file already exists. Choose an empty run directory."
     )
+    if provenance_json.exists() or provenance_json.is_symlink():
+        raise CalibrationError(occupied)
+    scratch = temp_dir.resolve()
+    for artifact in (
+        provenance_json,
+        observed_csv,
+        evaluations_csv,
+        result_json,
+        calibrated_config,
+        stations_csv,
+        best_series,
+    ):
+        if scratch.is_relative_to(artifact.resolve()) or artifact.is_dir():
+            raise CalibrationError(f"The output file {artifact} cannot be used as a directory.")
+    for directory in (temp_dir, evaluations_dir):
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise CalibrationError(f"Cannot create directory {directory}: {error}") from error
+    try:
+        write_provenance(
+            provenance_json,
+            configuration=config_file,
+            observed=observed_file,
+            cpu_count=cpu_count,
+            settings=resolved_settings,
+            argv=argv,
+        )
+    except FileExistsError as error:
+        raise CalibrationError(occupied) from error
+
+    _write_evaluations_csv(evaluations_csv, [])
+    if drawn:
+        progress.info("Seed: %d (drawn, none was given)", seed)
+    _write_observed_csv(observed_csv, observed, compared_steps, settings.stations)
+    _report_observed_coverage(observed, compared_steps, settings.stations)
     context = EvaluationContext(
         document=file_v1.to_dict(),
         base_dir=configuration.base_dir,
@@ -536,11 +717,25 @@ def calibrate(
     # a different code path for a constrained search, so the argument is left
     # out instead of being passed as ``None``.
     constraint = space.weights_constraint()
-    callback = _Progress(evaluations_dir)
+    callback = _Progress(
+        evaluations_dir, evaluations_csv, settings.stall_generations, settings.stall_min_delta_nse
+    )
     executor = _pool(workers)
+
+    def population_map(function, candidates):
+        values = list(executor.map(function, candidates))
+        # The initial population has no callback. Subsequent generations do, whereas
+        # the same map may also receive individual evaluations during polishing.
+        if callback.batch_size is None:
+            callback.initial_population(values)
+        callback.batch_size = len(values)
+        return values
+
     arguments: dict[str, Any] = {
         "strategy": settings.strategy,
         "maxiter": settings.maxiter,
+        "tol": settings.tol,
+        "atol": settings.atol,
         "popsize": settings.popsize,
         "mutation": settings.mutation,
         "recombination": settings.recombination,
@@ -549,12 +744,53 @@ def calibrate(
         "init": settings.init,
         "x0": x0,
         "updating": "deferred",
-        "workers": executor.map,
+        "workers": population_map,
         "callback": callback,
     }
     if constraint is not None:
         arguments["constraints"] = constraint
-    evaluations_csv = run_directory / EVALUATIONS_CSV
+
+    def save_candidate(
+        best: dict[str, Any],
+        parameters: dict[str, float],
+        objective: float,
+        *,
+        table_complete: bool,
+        termination: str,
+        nfev: int,
+        nit: int,
+        success: bool,
+        message: str,
+        population_size: int,
+    ) -> dict[str, Any]:
+        """Publish everything that can be recovered without running the model."""
+        _write_stations_csv(stations_csv, best.get("station_metrics") or {}, settings.stations)
+        _write_calibrated_config(calibrated_config, configuration, file_v1, parameters)
+        summary = {
+            "best_parameters": parameters,
+            "best_nse": best["nse"],
+            "best_objective": objective,
+            "termination": termination,
+            "nfev": nfev,
+            "nit": nit,
+            "success": success,
+            "message": message,
+            "population_size": population_size,
+            "settings": resolved_settings,
+            "artifacts": {
+                "observed_csv": str(observed_csv),
+                "provenance_json": str(provenance_json),
+                "stations_csv": str(stations_csv),
+                "calibrated_config": str(calibrated_config),
+            },
+        }
+        if table_complete:
+            summary["artifacts"]["evaluations_csv"] = str(evaluations_csv)
+        else:
+            summary["artifacts"]["evaluations_dir"] = str(evaluations_dir)
+        _write_json(result_json, summary)
+        return summary
+
     try:
         try:
             optimum = differential_evolution(
@@ -565,29 +801,56 @@ def calibrate(
         finally:
             executor.shutdown(wait=True)
     except BaseException as error:
-        # An interruption or a crash after the first evaluation still leaves a
-        # table: the evaluations that were made are hours of model runs, and a
-        # calibration that has to be stopped is read from them like any other.
-        _consolidate(evaluations_csv, evaluations_dir)
+        saved = ""
+        try:
+            records = callback.final_records()
+            if records:
+                table_complete = _checkpoint_evaluations(evaluations_csv, records) is None
+                location = evaluations_csv if table_complete else evaluations_dir
+                saved = f" The evaluations made so far are in {location}."
+                best = _best_record(records)
+                if best is not None:
+                    save_candidate(
+                        best,
+                        best["parameters"],
+                        best["objective"],
+                        table_complete=table_complete,
+                        termination=_termination(error),
+                        nfev=len(records),
+                        nit=callback.generations,
+                        success=False,
+                        message=str(error) or type(error).__name__,
+                        population_size=planned_members,
+                    )
+                    saved += f" The best candidate is in {result_json}."
+        except Exception as write_error:
+            logger.warning("Could not save the interrupted calibration: %s", write_error)
+        if saved:
+            logger.warning("The search ended early.%s", saved)
+        if isinstance(error, _FailedPopulation):
+            raise CalibrationError(f"{error}{saved}") from error
         if isinstance(error, BrokenProcessPool):
             raise CalibrationError(
                 "A worker process died before finishing its evaluation, most often "
                 "because the system killed it for lack of memory: every worker holds "
                 "the rasters of one model run. Run the calibration again with a lower "
-                f"--workers. The evaluations made so far are in {evaluations_csv}."
+                f"--workers.{saved}"
             ) from error
         raise
 
-    records = _read_records(evaluations_dir)
-    _write_evaluations_csv(evaluations_csv, records)
+    records = callback.final_records()
+    table_error = _checkpoint_evaluations(evaluations_csv, records)
 
     _report_failures(records)
-    best = _best_record(records)
+    infeasible = getattr(optimum, "maxcv", 0) > 0
+    winner = None if infeasible else (space.to_parameters(optimum.x), float(optimum.fun))
+    best = _best_record(records, winner=winner)
     if best is None:
+        location = evaluations_csv if table_error is None else evaluations_dir
         raise CalibrationError(
             "Every evaluation of the calibration failed; the first failure was: "
-            f"{_first_error(records)}. The table of the evaluations is {evaluations_csv}."
-        )
+            f"{_first_error(records)}. See the evaluations in {location}."
+        ) from table_error
 
     # The size of the population SciPy actually built, not the size this module
     # predicted for the budget: a named initialization resizes the population
@@ -601,14 +864,36 @@ def calibrate(
             planned_members,
         )
 
-    best_parameters = space.to_parameters(optimum.x)
-    best_objective = float(optimum.fun)
-    result_json = run_directory / RESULT_JSON
-    calibrated_config = run_directory / f"{config_file.stem}-calibrated.json"
-    stations_csv = run_directory / STATIONS_CSV
-    best_series = run_directory / f"best_{settings.variable}.csv"
-    _write_stations_csv(stations_csv, best.get("station_metrics") or {}, settings.stations)
-    _write_calibrated_config(calibrated_config, configuration, file_v1, best_parameters)
+    best_parameters = best["parameters"]
+    best_objective = float(best["objective"])
+    if infeasible:
+        termination = "error"
+    elif callback.stalled:
+        termination = "stalled"
+    elif optimum.success:
+        termination = "converged"
+    elif optimum.nit >= settings.maxiter:
+        termination = "maxiter"
+    else:
+        termination = "error"
+    summary = save_candidate(
+        best,
+        best_parameters,
+        best_objective,
+        table_complete=table_error is None,
+        termination=termination,
+        nfev=int(optimum.nfev),
+        nit=int(optimum.nit),
+        success=bool(optimum.success),
+        message=str(optimum.message),
+        population_size=population_size,
+    )
+    if table_error is not None:
+        raise CalibrationError(
+            f"Could not confirm the final checkpoint for {evaluations_csv}."
+            f"{_open_file_hint(table_error)} "
+            f"The evaluation records are in {evaluations_dir} and the best candidate is in {result_json}."
+        ) from table_error
     _write_best_series(
         best_series,
         document=file_v1.to_dict(),
@@ -621,25 +906,8 @@ def calibrate(
         workers=workers,
         evaluations_csv=evaluations_csv,
     )
-    _write_result_json(
-        result_json,
-        best_parameters=best_parameters,
-        best_nse=best["nse"],
-        best_objective=best_objective,
-        optimum=optimum,
-        settings=settings,
-        space=space,
-        workers=workers,
-        temp_dir=temp_dir,
-        population_size=population_size,
-        artifacts={
-            "evaluations_csv": str(evaluations_csv),
-            "observed_csv": str(observed_csv),
-            "stations_csv": str(stations_csv),
-            "best_series": str(best_series),
-            "calibrated_config": str(calibrated_config),
-        },
-    )
+    summary["artifacts"]["best_series"] = str(best_series)
+    _write_json(result_json, summary)
 
     progress.info(
         "Calibration finished after %d evaluation(s) in %d generation(s): best objective "
@@ -679,6 +947,34 @@ def _require_scipy():
     from scipy.optimize import differential_evolution
 
     return differential_evolution
+
+
+def _check_search_settings(settings: CalibrationSettings, space: DecisionSpace) -> None:
+    """Validate solver inputs before claiming the run directory."""
+    if not callable(settings.strategy) and settings.strategy not in _STRATEGIES:
+        raise ValueError(
+            f"Unknown differential evolution strategy {settings.strategy!r}. "
+            f"Choose one of {', '.join(_STRATEGIES)}."
+        )
+    if len(settings.mutation) != 2 or not all(0 <= value < 2 for value in settings.mutation):
+        raise ValueError(f"Mutation constants must be a pair in [0, 2), got {settings.mutation!r}.")
+    if isinstance(settings.init, str):
+        if settings.init not in InitMethod:
+            raise ValueError(
+                f"Unknown initial population method {settings.init!r}. "
+                f"Choose one of {', '.join(InitMethod)}."
+            )
+    else:
+        shape = np.asarray(settings.init, dtype=np.float64).shape
+        if len(shape) != 2 or shape[1] != space.dimension:
+            raise ValueError(
+                f"The initial population has the shape {shape} and the search has "
+                f"{space.dimension} free parameter(s) ({', '.join(space.free_names)}); it must "
+                f"be a two-dimensional array of {shape[0] if shape else 0} member(s) with one "
+                "column per free parameter."
+            )
+        if shape[0] < 5:
+            raise ValueError(f"The initial population needs at least five members, got {shape[0]}.")
 
 
 def _check_stations(stations: tuple[str, ...] | None) -> None:
@@ -727,26 +1023,13 @@ def _pool(workers: int) -> ProcessPoolExecutor:
     )
 
 
-def _consolidate(evaluations_csv: Path, evaluations_dir: Path) -> None:
-    """Write the table of the evaluations recorded so far, if there are any.
-
-    This is what an interrupted or crashed search leaves behind: the records
-    are already on disk, one per evaluation, and consolidating them costs
-    nothing next to the model runs they stand for. A failure to write the table
-    is reported and swallowed, since the exception that brought the search down
-    is the one the caller has to see.
-    """
-    try:
-        records = _read_records(evaluations_dir)
-        if records:
-            _write_evaluations_csv(evaluations_csv, records)
-            logger.warning(
-                "The search ended early; the %d evaluation(s) it recorded are in %s.",
-                len(records),
-                evaluations_csv,
-            )
-    except Exception as error:  # pragma: no cover - the original failure must win
-        logger.warning("The evaluations of the interrupted search could not be written: %s", error)
+def _termination(error: BaseException) -> str:
+    """Classify the exception that stopped the search."""
+    if isinstance(error, KeyboardInterrupt):
+        return "interrupted"
+    if isinstance(error, BrokenProcessPool):
+        return "worker_died"
+    return "error"
 
 
 def _compared_steps(*, first_step: int, last_step: int, spinup_steps: int) -> list[int]:
@@ -1100,7 +1383,7 @@ def _write_stations_csv(
     marked as such, which is what makes the stations left out of the objective a
     validation of the calibration.
     """
-    with path.open("w", encoding="utf-8", newline="") as table:
+    with _staged_output(path) as staged, staged.open("w", encoding="utf-8", newline="") as table:
         writer = csv.writer(table, delimiter=STATION_SEPARATOR)
         writer.writerow(STATION_COLUMNS)
         for station in sorted(station_metrics):
@@ -1154,7 +1437,7 @@ def _write_best_series(
         raise CalibrationError(
             "The best candidate of the search could not be run again to keep its series: "
             f"{type(error).__name__}: {error}. The calibration itself finished; its "
-            f"evaluations are in {evaluations_csv}."
+            f"evaluations are in {evaluations_csv} and its summary is in {path.with_name(RESULT_JSON)}."
         ) from error
     finally:
         executor.shutdown(wait=True)
@@ -1166,7 +1449,7 @@ def _write_best_series(
         for station in alignment.stations
         for column in (f"observed_{station}", f"simulated_{station}")
     ]
-    with path.open("w", encoding="utf-8", newline="") as best:
+    with _staged_output(path) as staged, staged.open("w", encoding="utf-8", newline="") as best:
         writer = csv.writer(best, delimiter=STATION_SEPARATOR)
         writer.writerow(["step", *columns])
         for row, step in enumerate(alignment.steps.tolist()):
@@ -1203,25 +1486,21 @@ def _population_size(settings: CalibrationSettings, dimension: int = len(FREE_PA
     return members
 
 
-def _record_paths(evaluations_dir: Path) -> list[Path]:
+def _record_paths(evaluations_dir: Path) -> set[Path]:
     """Return the JSON records written so far, without the files still being staged."""
-    return sorted(path for path in evaluations_dir.glob("*.json") if not path.name.startswith("."))
+    return {path for path in evaluations_dir.glob("*.json") if not path.name.startswith(".")}
 
 
-def _read_records(evaluations_dir: Path) -> list[dict[str, Any]]:
-    """Read every JSON record of the run, in the order of :func:`_record_order`.
-
-    A record that cannot be read is reported and skipped: an unreadable record
-    of one evaluation must not hide the result of all the others.
-    """
-    records = []
-    for path in _record_paths(evaluations_dir):
-        try:
-            records.append(json.loads(path.read_text(encoding="utf-8")))
-        except (OSError, ValueError) as error:
-            logger.warning("Skipping the unreadable evaluation record %s: %s", path, error)
-    records.sort(key=_record_order)
-    return records
+def _read_record(path: Path) -> dict[str, Any] | None:
+    """Read one published worker record, logging any read or decoding failure."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            raise ValueError("Expected a JSON object")
+        return record
+    except (OSError, ValueError) as error:
+        logger.warning("Skipping the unreadable evaluation record %s: %s", path, error)
+        return None
 
 
 def _record_order(record: dict[str, Any]) -> tuple[tuple[float, ...], str]:
@@ -1244,9 +1523,35 @@ def _record_order(record: dict[str, Any]) -> tuple[tuple[float, ...], str]:
     return values, str(record.get("id", ""))
 
 
+def _open_file_hint(error: OSError) -> str:
+    """Suggest closing the table when Windows denies its replacement."""
+    if (
+        isinstance(error, PermissionError)
+        and getattr(error, "winerror", None) is not None
+        and error.filename2 is not None
+    ):
+        return " If the CSV is open in another program, close it so Windows can replace the table."
+    return ""
+
+
+def _checkpoint_evaluations(path: Path, records: list[dict[str, Any]]) -> OSError | None:
+    """Report a checkpoint error without interrupting the search or its recovery."""
+    try:
+        _write_evaluations_csv(path, records)
+    except OSError as error:
+        logger.warning(
+            "Could not checkpoint %s: %s.%s Worker records are in evaluations/.",
+            path,
+            error,
+            _open_file_hint(error),
+        )
+        return error
+    return None
+
+
 def _write_evaluations_csv(path: Path, records: list[dict[str, Any]]) -> None:
     """Write one row per evaluation, in the columns of :data:`EVALUATION_COLUMNS`."""
-    with path.open("w", encoding="utf-8", newline="") as table:
+    with _staged_output(path) as staged, staged.open("w", encoding="utf-8", newline="") as table:
         writer = csv.writer(table)
         writer.writerow(EVALUATION_COLUMNS)
         for record in records:
@@ -1264,27 +1569,50 @@ def _write_evaluations_csv(path: Path, records: list[dict[str, Any]]) -> None:
                 ]
             )
 
+        table.flush()
+        os.fsync(table.fileno())
+    # The file data and the directory entry published by replace are separate writes.
+    if hasattr(os, "O_DIRECTORY"):
+        try:
+            directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError as error:
+            # Some filesystems allow replacement but cannot open or sync a directory.
+            if error.errno not in (
+                errno.EACCES,
+                errno.EPERM,
+                errno.EBADF,
+                errno.EINVAL,
+                errno.ENOTSUP,
+                errno.EOPNOTSUPP,
+            ):
+                raise
+            logger.debug("Directory sync unavailable for %s: %s", path.parent, error)
+
 
 def _cell(value) -> str:
     """Return a numeric cell with full precision, or an empty cell for a missing value."""
     return "" if value is None else repr(float(value))
 
 
-def _best_record(records: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Return the record of the lowest objective among those that were evaluated.
-
-    A record without an objective is not a candidate for the best one: the
-    records are written by other processes, and the parent reads whatever is in
-    the directory rather than assuming every file there is complete.
-    """
-    evaluated = [
-        record
-        for record in records
-        if not record.get("error") and record.get("objective") is not None
-    ]
-    if not evaluated:
-        return None
-    return min(evaluated, key=lambda record: float(record["objective"]))
+def _best_record(
+    records: list[dict[str, Any]], *, winner: tuple[dict[str, float], float] | None = None
+) -> dict[str, Any] | None:
+    """Use the optimizer's accepted evaluation or recover the best usable record."""
+    best = None
+    for record in records:
+        value = record.get("objective")
+        if record.get("error") or value is None:
+            continue
+        # Polishing can probe a better point without accepting it.
+        if winner == (record.get("parameters"), value):
+            return record
+        if best is None or float(value) < float(best["objective"]):
+            best = record
+    return best
 
 
 def _first_error(records: list[dict[str, Any]]) -> str:
@@ -1292,38 +1620,31 @@ def _first_error(records: list[dict[str, Any]]) -> str:
     return next((str(record["error"]) for record in records if record.get("error")), "unknown")
 
 
-def _write_result_json(
-    path: Path,
-    *,
-    best_parameters: dict[str, float],
-    best_nse: float | None,
-    best_objective: float,
-    optimum,
-    settings: CalibrationSettings,
-    space: DecisionSpace,
-    workers: int,
-    temp_dir: Path,
-    population_size: int,
-    artifacts: dict[str, str],
-) -> None:
-    """Write the summary of the calibration.
+@contextmanager
+def _staged_output(path: Path) -> Iterator[Path]:
+    """Publish a complete artifact by replacing its destination on the same filesystem."""
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=f".{path.name}-") as directory:
+        staged = Path(directory) / path.name
+        yield staged
+        staged.replace(path)
 
-    The ``artifacts`` object names every file the run wrote next to this one, so
-    that the summary is the one file a reader has to open to find the rest.
-    """
-    document = {
-        "best_parameters": best_parameters,
-        "best_nse": best_nse,
-        "best_objective": best_objective,
-        "nfev": int(optimum.nfev),
-        "nit": int(optimum.nit),
-        "success": bool(optimum.success),
-        "message": str(optimum.message),
-        "population_size": population_size,
-        "settings": _settings_document(settings, space, workers, temp_dir),
-        "artifacts": artifacts,
-    }
-    path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+def _write_json(path: Path, document: dict[str, Any]) -> None:
+    """Publish the JSON document only after serialization and writing succeed."""
+    with _staged_output(path) as staged:
+        staged.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+
+def _strategy_name(strategy: str | Callable[..., np.ndarray]) -> str:
+    """Identify the strategy in JSON without serializing user code or state."""
+    if isinstance(strategy, str):
+        return strategy
+    if isinstance(strategy, functools.partial):
+        return f"functools.partial({_strategy_name(strategy.func)})"
+    if not getattr(strategy, "__qualname__", None):
+        strategy = type(strategy)
+    module = getattr(strategy, "__module__", None)
+    return f"{module}.{strategy.__qualname__}" if module else strategy.__qualname__
 
 
 def _settings_document(
@@ -1342,12 +1663,16 @@ def _settings_document(
         "variable": settings.variable,
         "spinup_steps": settings.spinup_steps,
         "maxiter": settings.maxiter,
+        "tol": settings.tol,
+        "atol": settings.atol,
         "popsize": settings.popsize,
         "seed": settings.seed,
         "workers": workers,
         "temp_dir": str(temp_dir),
         "init": init,
-        "strategy": settings.strategy,
+        "stall_generations": settings.stall_generations,
+        "stall_min_delta_nse": settings.stall_min_delta_nse,
+        "strategy": _strategy_name(settings.strategy),
         "mutation": list(settings.mutation),
         "recombination": settings.recombination,
         "polish": settings.polish,
@@ -1394,4 +1719,4 @@ def _write_calibrated_config(
         if configuration.file_v1 is not None
         else calibrated.to_legacy().to_dict()
     )
-    path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    _write_json(path, document)
