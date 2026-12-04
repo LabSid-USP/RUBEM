@@ -84,8 +84,9 @@ def missing_calibration_deps() -> list[str]:
 def calibration_deps_message(missing: list[str] | None = None) -> str:
     """Return the installation guidance for the missing calibration dependencies.
 
-    The command line raises it as ``SystemExit`` and the runner as
-    ``CalibrationError``, so both front ends give the same instructions.
+    :func:`require_calibration_deps` raises it as :class:`MissingDependencyError`
+    and the calibration runner as ``CalibrationError``, so the command line and
+    Python callers get the same instructions.
 
     :param missing: The missing dependency names, see
         :func:`missing_calibration_deps`. Defaults to ``None``, which names
