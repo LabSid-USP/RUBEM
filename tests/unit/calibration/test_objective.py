@@ -2,6 +2,7 @@
 
 import dataclasses
 import sys
+import warnings
 
 import numpy as np
 import pytest
@@ -892,7 +893,10 @@ class TestSelectedEfficiency:
         )
         metrics = {str(station): measured for station in range(count)}
 
-        assert mean_efficiency(metrics, None, Efficiency.nse) == low
+        # The overflow of the sum must reach the fallback even when warnings are errors.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert mean_efficiency(metrics, None, Efficiency.nse) == low
 
     @pytest.mark.unit
     @pytest.mark.parametrize("efficiency", ["kge", "kge-prime"])

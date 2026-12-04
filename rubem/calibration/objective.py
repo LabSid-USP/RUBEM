@@ -695,7 +695,8 @@ def mean_efficiency(
     values = [score for score in scores if score is not None]
     if not values:
         return None
-    mean = float(np.mean(values))
+    with np.errstate(over="ignore"):
+        mean = float(np.mean(values))
     if not math.isfinite(mean):
         # Station scores are finite, so their mean is too, though their sum can overflow.
         # The statistics module sums exact fractions, so only the final rounding remains.
