@@ -151,7 +151,7 @@ def download(
     Only clone cells with value 1 receive values; the other cells are written
     as missing. ``threshold`` is the rainy-day threshold in mm/day
     (``rainy-days`` only, 0.1 by default); a day counts when its precipitation
-    is at or above it.
+    is at or above it, or within one part in a million below it.
     """
     if not project or not project.strip():
         raise PreprocessingError("A registered Earth Engine project is required.")
