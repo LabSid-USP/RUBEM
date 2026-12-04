@@ -81,7 +81,9 @@ def study_region(ee: Any, clone: RasterData, vector: Path | None, crs: str) -> A
     return footprint.intersection(area, maxError=ee.ErrorMargin(tolerance, "projected"), proj=label)
 
 
-def download_grid(image: Any, clone: RasterData, crs: str) -> np.ndarray:
+def download_grid(
+    image: Any, clone: RasterData, crs: str, inside: np.ndarray | None = None
+) -> np.ndarray:
     """Download one single-band ``image`` onto ``clone``.
 
     The request is ``format="GEO_TIFF"`` with the clone CRS, the window's
@@ -97,7 +99,9 @@ def download_grid(image: Any, clone: RasterData, crs: str) -> np.ndarray:
     the download is the value band plus ``image.mask()``. A validity sample
     greater than zero keeps the value. Values are cast to ``float32`` before
     they are compared with ``-9999``; a kept value that lands on ``-9999`` is
-    refused. The returned grid's CRS, affine and shape must match the window.
+    refused. Given ``inside``, a Boolean array of the clone's shape, only the
+    cells it marks are kept: the others are written as missing whatever their
+    value. The returned grid's CRS, affine and shape must match the window.
 
     :raises EarthEngineGridError: Earth Engine, the network, or the returned
         grid cannot satisfy the clone. Signed URLs are not part of the message
@@ -135,8 +139,9 @@ def download_grid(image: Any, clone: RasterData, crs: str) -> np.ndarray:
             raise
         except Exception as exc:
             _raise_clean("Earth Engine download failed", exc)
+        kept = None if inside is None else inside[row : row + height, col : col + width]
         out[row : row + height, col : col + width] = _decode_tile(
-            payload, window, height, width, wkt
+            payload, window, height, width, wkt, kept
         )
     return out
 
@@ -294,7 +299,12 @@ def _fetch_bytes(url: str) -> bytes:
 
 
 def _decode_tile(
-    payload: bytes, geotransform: tuple[float, ...], rows: int, cols: int, projection: str
+    payload: bytes,
+    geotransform: tuple[float, ...],
+    rows: int,
+    cols: int,
+    projection: str,
+    kept: np.ndarray | None = None,
 ) -> np.ndarray:
     gdal = _gdal()
     with tempfile.TemporaryDirectory(prefix="rubem-gee-") as directory:
@@ -319,6 +329,8 @@ def _decode_tile(
             check_same_geometry(expected, actual, "Earth Engine download")
             values = ds.GetRasterBand(1).ReadAsArray().astype(np.float32, copy=False)
             present = (ds.GetRasterBand(2).ReadAsArray() > 0) & np.isfinite(values)
+            if kept is not None:
+                present &= kept
         finally:
             ds = None
     check_nodata_collision(values, present, MISSING, "Earth Engine download")
