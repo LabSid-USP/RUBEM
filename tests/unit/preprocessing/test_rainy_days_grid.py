@@ -33,10 +33,11 @@ def clone(tmp_path):
 
 
 def test_counts_apply_period_and_preserve_missing_days(tmp_path, clone, caplog):
-    # Files outside the period are never opened. A missing date or cell stays missing.
+    # Files outside the period are never opened. A missing date or cell stays missing,
+    # and values outside the catchment, even infinite ones, are never checked.
     (tmp_path / "2019-12-31.tif").touch()
     raster(tmp_path / "2020-02-29.tiff", [[2, 4], [-9999, 200]])
-    raster(tmp_path / "2021-03-01.tif", [[-9999, np.nan], [np.inf, 100]])
+    raster(tmp_path / "2021-03-01.tif", [[-9999, np.nan], [np.nan, np.inf]])
 
     with caplog.at_level(logging.WARNING):
         assert means(tmp_path, clone, cutoff=3, period=(2020, 2021)) == {2: [0.0, 1.0]}
@@ -246,20 +247,37 @@ def test_rejects_two_files_for_one_day(tmp_path, clone):
         means(tmp_path, clone)
 
 
-@pytest.mark.parametrize(
-    ("values", "diagnostic"),
-    [([[0, 0]], "sets no cell to 1"), ([[1, 2]], "Boolean mask")],
-)
-def test_requires_a_nonempty_boolean_clone(tmp_path, values, diagnostic):
+@pytest.mark.parametrize("values", [[[0, 0]], [[0, 2]]])
+def test_requires_a_clone_cell_with_value_one(tmp_path, values):
     clone = raster(tmp_path / "clone.tif", values)
     raster(tmp_path / "2020-01-01.tif", [[1, 1]])
-    with pytest.raises(PreprocessingError, match=diagnostic):
+    with pytest.raises(PreprocessingError, match="sets no cell to 1"):
         means(tmp_path, clone)
 
 
 @pytest.mark.parametrize(
+    ("values", "listed"),
+    [
+        ([[1, 2], [255, 0]], "(2, 255)"),
+        ([[1, *range(2, 13)]], "(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, ...)"),
+    ],
+)
+def test_clone_cells_other_than_one_are_left_out_with_a_warning(tmp_path, caplog, values, listed):
+    clone = raster(tmp_path / "clone.tif", values)
+    raster(tmp_path / "2020-01-01.tif", np.full(np.shape(values), 5.0))
+    with caplog.at_level(logging.WARNING):
+        assert means(tmp_path, clone) == {1: [1.0]}
+    assert f"clone.tif holds values other than 0 and 1 {listed}" in caplog.text
+
+
+@pytest.mark.parametrize(
     ("values", "diagnostic"),
-    [([[1]], "geometry"), ([[1, -1], [2, 3]], "negative precipitation")],
+    [
+        ([[1]], "geometry"),
+        ([[1, -1], [2, 3]], "negative precipitation"),
+        ([[1, np.inf], [2, 3]], r"2020-01-01\.tif holds infinite precipitation"),
+        ([[1, 2], [-np.inf, 3]], r"2020-01-01\.tif holds infinite precipitation"),
+    ],
 )
 def test_rejects_incompatible_precipitation(tmp_path, clone, values, diagnostic):
     raster(tmp_path / "2020-01-01.tif", values)

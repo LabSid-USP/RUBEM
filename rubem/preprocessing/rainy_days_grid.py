@@ -88,9 +88,17 @@ def check_outputs_outside_inputs(
 
 
 def _active_cells(clone: RasterData) -> np.ndarray:
+    """Return the cells with value 1, warning about any value other than 0 and 1."""
     defined = clone.mask()
-    if (defined & (clone.array != 0) & (clone.array != 1)).any():
-        raise PreprocessingError(f"{clone.source} is not a Boolean mask: expected 0 or 1.")
+    others = np.unique(clone.array[defined & (clone.array != 0) & (clone.array != 1)])
+    if others.size:
+        listed = ", ".join(f"{value:g}" for value in others[:10])
+        logging.getLogger(__name__).warning(
+            "%s holds values other than 0 and 1 (%s): only cells with value 1 are inside "
+            "the catchment; the others are left out.",
+            clone.source,
+            listed + (", ..." if others.size > 10 else ""),
+        )
     active = defined & (clone.array == 1)
     if not active.any():
         raise PreprocessingError(f"{clone.source} sets no cell to 1.")
@@ -108,7 +116,8 @@ def grid_cell_means(
 
     Each active clone cell is counted as a station would be: a valid value at or
     above the cutoff in mm/day is a rainy day, and an absent raster or an invalid cell
-    is a missing day of that cell. A cell-month enters the mean of its calendar
+    is a missing day of that cell. A negative or infinite value inside the
+    catchment raises :class:`PreprocessingError`. A cell-month enters the mean of its calendar
     month only with at least one observed day and a missing fraction of at most
     ``max_missing``. Each array has one value per active cell, in row-major
     order, and NaN for a cell without eligible years in that month.
@@ -134,6 +143,10 @@ def grid_cell_means(
             if not reference.projection and raster.projection:
                 reference = replace(reference, projection=raster.projection, source=raster.source)
             values, valid = raster.array[active], raster.mask()[active]
+            if np.isinf(values).any():
+                raise PreprocessingError(
+                    f"{path} holds infinite precipitation inside the catchment."
+                )
             if (values[valid] < 0).any():
                 raise PreprocessingError(
                     f"{path} holds negative precipitation inside the catchment."

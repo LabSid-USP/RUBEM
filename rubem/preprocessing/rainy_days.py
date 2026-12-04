@@ -147,7 +147,8 @@ def build_rainy_days(
     count without scaling. The means over the years of each station or cell
     then enter the basin mean of the calendar month with equal weight.
 
-    A grid directory requires a Boolean catchment clone. The optional period
+    A grid directory requires a catchment clone whose cells with value 1 are
+    inside the catchment; other values are left out with a warning. The optional period
     selects whole years inclusively. Return the lookup and inspection paths.
     The inspection CSV defaults to ``<output stem>_stations.csv`` with each
     station's monthly means, or ``<output stem>_cells.csv`` with a monthly

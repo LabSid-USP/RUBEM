@@ -493,14 +493,16 @@ date (for example, ``2020-02-29.tif``) and the catchment mask:
 
 Supply single-band rasters of daily totals in mm, aligned to the clone grid.
 The reader honors the band's scale, offset, no-data value and validity mask. Clone cells
-with value 1 are inside the catchment. Each of these cells is counted as a
-station: the command applies the threshold to the cell's daily value, so the
+with value 1 are inside the catchment; cells with other values are left out, with a
+warning when the clone holds values other than 0 and 1. Each cell inside the
+catchment is counted as a station: the command applies the threshold to the cell's daily value, so the
 table holds the mean number of rainy days at a point, as the model expects
 when it divides each cell's monthly precipitation by it. Averaging the
 catchment first would count a day on which half of the catchment rains as a
 rainy day everywhere, and could miss scattered storms entirely. An absent
-raster is a missing day for every cell, and a no-data or masked value is a
-missing day for its cell. ``--max-missing`` applies to each cell and month.
+raster is a missing day for every cell, and a NaN, no-data or masked value is a
+missing day for its cell. A negative or infinite value inside the catchment
+stops the command and names the raster. ``--max-missing`` applies to each cell and month.
 For each calendar month, the cells with eligible years enter the mean with
 equal weight. The companion ``rainy_days_cells.csv`` summarizes each month
 with the number of active cells, the number of those with eligible years,
