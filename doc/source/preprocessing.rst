@@ -502,8 +502,10 @@ when it divides each cell's monthly precipitation by it. Averaging the
 catchment first would count a day on which half of the catchment rains as a
 rainy day everywhere, and could miss scattered storms entirely. An absent
 raster is a missing day for every cell, and a NaN, no-data or masked value is a
-missing day for its cell. A negative or infinite value inside the catchment
-stops the command and names the raster. ``--max-missing`` applies to each cell and month.
+missing day for its cell. An infinite value inside the catchment, or a negative
+one more than a millionth of the threshold below zero, stops the command and
+names the raster; a smaller negative value, as a packed zero can decode to, is
+a dry day. ``--max-missing`` applies to each cell and month.
 For each calendar month, the cells with eligible years enter the mean with
 equal weight. The companion ``rainy_days_cells.csv`` summarizes each month
 with the number of active cells, the number of those with eligible years,

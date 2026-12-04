@@ -118,8 +118,17 @@ def test_cells_with_unequal_eligible_years_weigh_equally(tmp_path):
         (np.array([[9, 8]], dtype=np.int16), (0.01, 0.01), 0.1),
         # Float32 stores 0.7 as 0.69999999.
         (np.array([[0.7, 0.69]], dtype=np.float32), None, 0.7),
+        # Packed 3 decodes to -1.1e-16 mm: a dry day, not negative rain.
+        (np.array([[3, 4]], dtype=np.int16), (0.3, -0.9), 0.3),
+        # With the float scale_factor and add_offset of CF netCDF packing, 3 decodes
+        # to -7.5e-9 mm.
+        (
+            np.array([[3, 4]], dtype=np.int16),
+            (float(np.float32(0.1)), float(np.float32(-0.3))),
+            0.1,
+        ),
     ],
-    ids=["packed", "float32"],
+    ids=["packed", "float32", "packed-zero", "float32-packed-zero"],
 )
 def test_reading_at_the_threshold_counts(tmp_path, samples, packing, threshold):
     clone = raster(tmp_path / "clone.tif", [[1, 1]])
@@ -283,6 +292,8 @@ def test_clone_cells_other_than_one_are_left_out_with_a_warning(tmp_path, caplog
     [
         ([[1]], "geometry"),
         ([[1, -1], [2, 3]], "negative precipitation"),
+        # Beyond a millionth of the 1 mm cutoff below zero.
+        ([[1, -2e-6], [2, 3]], "negative precipitation"),
         ([[1, np.inf], [2, 3]], r"2020-01-01\.tif holds infinite precipitation"),
         ([[1, 2], [-np.inf, 3]], r"2020-01-01\.tif holds infinite precipitation"),
     ],

@@ -132,6 +132,18 @@ class TestReadWrite:
         np.testing.assert_array_equal(decoded.array, [[np.nan, np.nan, np.nan, 2]])
 
     @pytest.mark.unit
+    def test_physical_values_keep_a_small_difference_of_large_terms(self, tmp_path):
+        # The decoding is not rounded toward zero: 2**30 + 1 - 2**30 is 1 mm.
+        from osgeo import gdal
+
+        raw = np.array([[2**30 + 1, 2**30 + 4]], dtype=np.int32)
+        path = write_geotiff(tmp_path / "packed.tif", raw, TRANSFORM)
+        with gdal.Open(str(path), gdal.GA_Update) as ds:
+            ds.GetRasterBand(1).SetOffset(-(2.0**30))
+
+        np.testing.assert_array_equal(read_raster(path, physical_values=True).array, [[1, 4]])
+
+    @pytest.mark.unit
     @pytest.mark.parametrize(
         "scale, offset",
         [(0.0, None), (float("nan"), None), (float("inf"), None), (1.0, float("-inf"))],

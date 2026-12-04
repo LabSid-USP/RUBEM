@@ -13,6 +13,7 @@ import numpy as np
 from .._paths import PathInput, as_path
 from ._io import PreprocessingError, RasterData, _gdal, check_same_geometry, read_raster
 from .conversions import TIFF_SUFFIXES
+from .rainy_days import _THRESHOLD_TOLERANCE
 
 
 def _daily_files(directory: Path, clone: Path, period: tuple[int, int] | None) -> dict[date, Path]:
@@ -123,9 +124,11 @@ def grid_cell_means(
 
     Each active clone cell is counted as a station would be: a valid value at or
     above the cutoff in mm/day is a rainy day, and an absent raster or a NaN,
-    no-data or masked cell is a missing day of that cell. A negative or infinite
-    value inside the catchment raises :class:`PreprocessingError`. A cell-month enters the mean of its calendar
-    month only with at least one observed day and a missing fraction of at most
+    no-data or masked cell is a missing day of that cell. A value inside the
+    catchment that is infinite, or negative by more than one part in a million
+    of the cutoff, raises :class:`PreprocessingError`; a smaller negative value,
+    as a packed zero can decode to, is a dry day. A cell-month enters the mean of
+    its calendar month only with at least one observed day and a missing fraction of at most
     ``max_missing``. Each array has one value per active cell, in row-major
     order, and NaN for a cell without eligible years in that month.
     """
@@ -139,6 +142,10 @@ def grid_cell_means(
     totals = np.zeros((12, cells), dtype=np.int32)
     years = np.zeros((12, cells), dtype=np.int32)
 
+    # Decoding a packed zero can leave it just below zero, as 3 * 0.3 - 0.9 = -1.1e-16
+    # and the float32 terms 3 * 0.1f - 0.3f = -7.5e-9 do. Within the tolerance of the
+    # threshold below zero, a reading is such a zero: a dry day.
+    floor = -cutoff * _THRESHOLD_TOLERANCE
     months = groupby(sorted(days.items()), key=lambda item: (item[0].year, item[0].month))
     for (year, month), group in months:
         rainy = np.zeros(cells, dtype=np.int32)
@@ -154,7 +161,7 @@ def grid_cell_means(
                 raise PreprocessingError(
                     f"{path} holds infinite precipitation inside the catchment."
                 )
-            if (values[valid] < 0).any():
+            if (values[valid] < floor).any():
                 raise PreprocessingError(
                     f"{path} holds negative precipitation inside the catchment."
                 )
