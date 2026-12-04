@@ -831,8 +831,10 @@ exhausted, increase ``--maxiter`` to continue.
 
 SciPy re-evaluates the feasible checkpoint members before evolving the
 population. Budget for that extra population of model runs. The random
-generator restarts from its seed, so subsequent candidates can differ from
-those of an uninterrupted search. The stall window carries over.
+generator restarts from the seed and the saved generation, so subsequent
+candidates can differ from those of an uninterrupted search. Resuming the same
+checkpoint again repeats its candidates, and a later checkpoint draws new ones.
+The stall window carries over.
 
 :file:`evaluations.csv` and the counts in :file:`result.json` cover all
 attempts, including repeated evaluations and records written after the last

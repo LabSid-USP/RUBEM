@@ -896,7 +896,9 @@ def _calibrate(
         "popsize": settings.popsize,
         "mutation": settings.mutation,
         "recombination": settings.recombination,
-        "rng": settings.seed,
+        # With an ``init`` array SciPy draws nothing before the first generation, so
+        # every resume from the seed alone would replay the same draws.
+        "rng": [resumed_from, settings.seed] if checkpoint else settings.seed,
         "polish": settings.polish,
         "init": checkpoint.members if checkpoint else settings.init,
         "updating": "deferred",

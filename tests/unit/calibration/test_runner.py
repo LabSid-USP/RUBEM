@@ -2341,7 +2341,8 @@ class TestPopulationCheckpoint:
         assert calls[0]["maxiter"] == 3
         assert "x0" not in calls[1]
         assert calls[1]["maxiter"] == 2
-        assert calls[1]["rng"] == 1
+        # Resuming the same generation repeats its draws; another one draws anew.
+        assert calls[1]["rng"] == [1, 1]
         np.testing.assert_allclose(
             np.asarray(calls[1]["init"], dtype=float),
             np.asarray(checkpoint["members"], dtype=float),
