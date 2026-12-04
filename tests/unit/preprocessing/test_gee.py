@@ -96,7 +96,7 @@ def test_rainy_days_averages_across_years_per_cell_first(tmp_path):
     assert (tmp_path / "rainy_days.txt").read_text().strip() == "2 12.5"
 
 
-def test_rainy_days_table_averages_only_cells_defined_in_the_clone(tmp_path):
+def test_rainy_days_table_averages_only_catchment_cells(tmp_path):
     write_geotiff(
         tmp_path / "2001.tif", np.array([[3, 9], [5, 7]], dtype=np.float32), TRANSFORM, nodata=-9999
     )
@@ -108,19 +108,18 @@ def test_rainy_days_table_refuses_a_month_without_clone_cells(tmp_path):
     write_geotiff(
         tmp_path / "2001.tif", np.array([[3, -9999]], dtype=np.float32), TRANSFORM, nodata=-9999
     )
-    with pytest.raises(PreprocessingError, match="month 4: no cell defined in the clone"):
+    with pytest.raises(PreprocessingError, match="month 4: no catchment cell has a count"):
         gee._rainy_days_table(tmp_path, [("2001-04-01", "2001.tif")], np.array([[0, 1]], bool))
     assert not (tmp_path / "rainy_days.txt").exists()
 
 
-def test_cli_table_leaves_out_cells_missing_in_the_clone(
-    tmp_path, client, monkeypatch, restore_logging
+@pytest.mark.parametrize("outside", [-9999, 0])
+def test_cells_outside_the_catchment_are_missing_and_stay_out_of_the_table(
+    outside, clone, tmp_path, client, monkeypatch, caplog
 ):
-    osr.UseExceptions()
-    crs = osr.SpatialReference()
-    crs.ImportFromEPSG(4326)
-    basin = np.array([[1, 1], [1, -9999]], dtype=np.float32)
-    clone = write_geotiff(tmp_path / "basin.tif", basin, TRANSFORM, crs.ExportToWkt(), -9999)
+    basin = np.array([[1, 1], [1, outside]], dtype=np.float32)
+    crs = read_raster(clone).projection
+    clone = write_geotiff(tmp_path / "basin.tif", basin, TRANSFORM, crs, -9999)
     counts = [np.array([[12, 30], [18, 31]], dtype=np.float32), np.full((2, 2), 4, np.float32)]
     monkeypatch.setattr(gee, "download_grid", Mock(side_effect=counts))
     destination = tmp_path / "result"
@@ -132,8 +131,43 @@ def test_cli_table_leaves_out_cells_missing_in_the_clone(
         start="2023-12-01",
         end="2024-02-01",
     )
-    # December averages 12, 30 and 18; the clone leaves out the 31 at its missing cell.
+    # December averages 12, 30 and 18; the 31 outside the catchment is written as missing.
     assert (destination / "rainy_days.txt").read_text().splitlines() == ["1 4", "12 20"]
+    december = read_raster(destination / "wetdays001.tif")
+    np.testing.assert_array_equal(december.array, [[12, 30], [18, -9999]])
+    assert "other than 0 and 1" not in caplog.text
+
+
+@pytest.mark.parametrize("variable", ["dem", "precipitation"])
+def test_every_product_leaves_cells_outside_the_catchment_missing(
+    variable, clone, tmp_path, client, monkeypatch
+):
+    basin = np.array([[1, 0], [-9999, 1]], dtype=np.float32)
+    crs = read_raster(clone).projection
+    clone = write_geotiff(tmp_path / "basin.tif", basin, TRANSFORM, crs, -9999)
+    values = np.array([[5, 6], [7, 8]], dtype=np.float32)
+    monkeypatch.setattr(gee, "download_grid", Mock(return_value=values))
+    dates = {} if variable == "dem" else {"start": "2024-01-01", "end": "2024-02-01"}
+    (path,) = gee.download(
+        variable, project="example", clone=clone, output_dir=tmp_path / "out", **dates
+    )
+    np.testing.assert_array_equal(read_raster(path).array, [[5, -9999], [-9999, 8]])
+
+
+def test_clone_values_other_than_0_and_1_warn_before_earth_engine_starts(
+    clone, tmp_path, client, caplog
+):
+    basin = np.array([[1, 2], [0, 7]], dtype=np.float32)
+    crs = read_raster(clone).projection
+    clone = write_geotiff(tmp_path / "basin.tif", basin, TRANSFORM, crs, -9999)
+    client.Initialize.side_effect = RuntimeError("offline")
+    with pytest.raises(PreprocessingError, match="initialization failed"):
+        gee.download("dem", project="example", clone=clone, output_dir=tmp_path / "out")
+    (record,) = [record for record in caplog.records if record.name == gee.__name__]
+    assert record.getMessage() == (
+        f"{clone} holds values other than 0 and 1 (2, 7): only cells with value 1 are inside "
+        "the catchment; the others are left out."
+    )
 
 
 @pytest.mark.parametrize(
@@ -399,18 +433,18 @@ def test_cli_rejects_a_threshold_that_is_not_positive(
     assert not output.exists()
 
 
-def test_rainy_days_needs_a_clone_with_defined_cells(clone, tmp_path, client):
+@pytest.mark.parametrize("values", [[[-9999, -9999], [-9999, -9999]], [[0, 2], [0, -9999]]])
+@pytest.mark.parametrize("variable", ["dem", "rainy-days"])
+def test_a_clone_without_a_cell_set_to_1_stops_before_earth_engine_starts(
+    variable, values, clone, tmp_path, client
+):
     crs = read_raster(clone).projection
-    empty = write_geotiff(tmp_path / "empty.tif", np.full((2, 2), -9999.0), TRANSFORM, crs, -9999)
-    with pytest.raises(PreprocessingError, match="clone defines no cells"):
-        gee.download(
-            "rainy-days",
-            project="example",
-            clone=empty,
-            output_dir=tmp_path / "out",
-            start="2024-01-01",
-            end="2024-02-01",
-        )
+    empty = write_geotiff(
+        tmp_path / "empty.tif", np.array(values, np.float32), TRANSFORM, crs, -9999
+    )
+    dates = {} if variable == "dem" else {"start": "2024-01-01", "end": "2024-02-01"}
+    with pytest.raises(PreprocessingError, match="sets no cell to 1"):
+        gee.download(variable, project="example", clone=empty, output_dir=tmp_path / "out", **dates)
     client.Initialize.assert_not_called()
 
 
@@ -425,7 +459,7 @@ def test_rainy_days_member_without_values_in_the_clone_stops_the_run(
         gee, "download_grid", Mock(side_effect=[np.full((2, 2), 3, np.float32), outside_only])
     )
     destination = tmp_path / "out"
-    with pytest.raises(PreprocessingError, match="2024-02-01: no valid cells where the clone"):
+    with pytest.raises(PreprocessingError, match="2024-02-01: no valid cells inside the catchm"):
         gee.download(
             "rainy-days",
             project="example",

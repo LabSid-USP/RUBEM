@@ -541,7 +541,7 @@ Python callers can download the same series through :func:`rubem.preprocessing.g
         output_format="map", source="chirps",
     )
 
-Set common options **before** the variable name, and source-specific options after it. The clone supplies the extent, size and affine transform. For a PCRaster clone without a CRS, pass a raster with the same grid and a defined CRS via ``--georeference``. Optionally give ``--area basin.gpkg`` to clip to a polygon layer within the clone grid. Each request uses the clone's pixel grid. Large grids are tiled to stay within Earth Engine's `direct download limits <https://developers.google.com/earth-engine/apidocs/ee-image-getdownloadurl>`__. A fine clone does not increase the source data resolution.
+Set common options **before** the variable name, and source-specific options after it. The clone supplies the extent, size and affine transform. For a PCRaster clone without a CRS, pass a raster with the same grid and a defined CRS via ``--georeference``. Only cells with value 1 in the clone receive values; cells with other values or missing in the clone are written as missing, with a warning when the clone holds values other than 0 and 1. The run stops when no cell has value 1. Optionally give ``--area basin.gpkg`` to clip to a polygon layer within the clone grid. Each request uses the clone's pixel grid. Large grids are tiled to stay within Earth Engine's `direct download limits <https://developers.google.com/earth-engine/apidocs/ee-image-getdownloadurl>`__. A fine clone does not increase the source data resolution.
 
 .. list-table:: Variables and source options
     :header-rows: 1
@@ -572,7 +572,7 @@ Set common options **before** the variable name, and source-specific options aft
       - ``--asset IMAGE_ID``
       - One static single-band image in the units supplied by its owner. Provide an image readable by your account.
 
-The rainy-day run also writes :file:`rainy_days.txt` with two space-separated columns (calendar month and average wet-day count). Within each calendar month RUBEM first averages across years per cell, then averages with equal weight the cells that the clone defines and that have a count (inside ``--area`` when given). Cells missing in the clone (its no-data value, or the PCRaster missing value) stay in the downloaded rasters but do not enter the table. Use an equal-area grid for an area-weighted basin mean. To use the table as a model lookup, the period must cover all twelve months and each mean must be positive.
+The rainy-day run also writes :file:`rainy_days.txt` with two space-separated columns (calendar month and average wet-day count). Within each calendar month RUBEM first averages across years per cell, then averages with equal weight the catchment cells (value 1 in the clone) that have a count (inside ``--area`` when given). Use an equal-area grid for an area-weighted basin mean. To use the table as a model lookup, the period must cover all twelve months and each mean must be positive.
 
 To compute the Class A pan coefficient, download wind and humidity as GeoTIFFs for the same period, then run the existing ``kp`` command. The ERA5-Land wind adjustment multiplies by approximately 0.748 using the short-grass reference profile in `FAO-56, equation 47 <https://www.fao.org/4/x0490e/x0490e07.htm>`__. Confirm that assumption for the study area. In Brazil, ``--source br-dwgd`` gives both inputs from the same daily gridded product, with the wind already at 2 m.
 

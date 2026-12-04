@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from collections import defaultdict
 from datetime import UTC, date, datetime
@@ -15,6 +16,7 @@ from dateutil.relativedelta import relativedelta
 from ..file._naming import output_raster_filename, raster_series_filename
 from ._io import (
     PreprocessingError,
+    RasterData,
     ValueScale,
     _gdal,
     check_same_geometry,
@@ -78,12 +80,34 @@ def _periods(variable, start, end):
     return periods
 
 
-def _rainy_days_table(directory, members, inside):
-    """Average wet-day counts across years at each cell, then across the clone's cells.
+def _active_cells(clone: RasterData) -> np.ndarray:
+    """Mark the catchment: the clone cells with value 1.
 
-    ``inside`` marks the cells the clone defines. Cells outside it, and cells
-    without a count in any year (outside ``--area`` or masked by the source),
-    do not enter the mean.
+    Cells with any other value, or missing in the clone, are outside. A clone
+    with values other than 0 and 1 draws a warning; one without a cell set to 1
+    stops the run.
+    """
+    defined = clone.mask()
+    others = np.unique(clone.array[defined & (clone.array != 0) & (clone.array != 1)])
+    if others.size:
+        logging.getLogger(__name__).warning(
+            "%s holds values other than 0 and 1 (%s): only cells with value 1 are inside "
+            "the catchment; the others are left out.",
+            clone.source,
+            ", ".join(f"{value:g}" for value in others[:10]),
+        )
+    active = defined & (clone.array == 1)
+    if not active.any():
+        raise PreprocessingError(f"{clone.source} sets no cell to 1.")
+    return active
+
+
+def _rainy_days_table(directory, members, inside):
+    """Average wet-day counts across years at each cell, then across the catchment's cells.
+
+    ``inside`` marks the catchment cells (value 1 in the clone). Cells outside
+    it, and cells without a count in any year (outside ``--area`` or masked by
+    the source), do not enter the mean.
     """
     by_month = defaultdict(list)
     for start, name in members:
@@ -99,9 +123,7 @@ def _rainy_days_table(directory, members, inside):
             count[valid] += 1
         covered = (count > 0) & inside
         if not covered.any():
-            raise PreprocessingError(
-                f"rainy-days month {month}: no cell defined in the clone has a count."
-            )
+            raise PreprocessingError(f"rainy-days month {month}: no catchment cell has a count.")
         lines.append(f"{month} {np.mean(total[covered] / count[covered]):.12g}\n")
     (directory / "rainy_days.txt").write_text("".join(lines), encoding="ascii")
 
@@ -126,8 +148,10 @@ def download(
 ) -> list[Path]:
     """Download a static image or a half-open range of whole calendar months.
 
-    ``threshold`` is the rainy-day threshold in mm/day (``rainy-days`` only,
-    0.1 by default); a day counts when its precipitation is at or above it.
+    Only clone cells with value 1 receive values; the other cells are written
+    as missing. ``threshold`` is the rainy-day threshold in mm/day
+    (``rainy-days`` only, 0.1 by default); a day counts when its precipitation
+    is at or above it.
     """
     if not project or not project.strip():
         raise PreprocessingError("A registered Earth Engine project is required.")
@@ -156,10 +180,8 @@ def download(
     if destination.exists() or destination.is_symlink():
         raise PreprocessingError(f"Choose a new output directory: {destination} already exists.")
     grid = read_raster(clone)
-    # Only the rainy-days table reads the clone's values; the other products use its grid.
-    defined = grid.mask() if variable == "rainy-days" else None
-    if defined is not None and not defined.any():
-        raise PreprocessingError("The clone defines no cells for the rainy-days table.")
+    # Cells with value 1 are inside the catchment; the others are written as missing.
+    inside = _active_cells(grid)
     crs = grid.projection
     if georeference:
         reference = read_raster(georeference)
@@ -188,14 +210,10 @@ def download(
             for (begin, stop), name in zip(periods, names, strict=True):
                 image = build_image(ee, variable, recipe, region, begin, stop)
                 data = download_grid(image, grid, crs)
-                valid = np.isfinite(data) & (data != MISSING)
-                if not valid.any():
+                data[~inside] = MISSING
+                if not (np.isfinite(data) & (data != MISSING)).any():
                     raise PreprocessingError(
-                        f"{variable} {begin or name}: no valid cells on the clone."
-                    )
-                if defined is not None and not (valid & defined).any():
-                    raise PreprocessingError(
-                        f"{variable} {begin}: no valid cells where the clone is defined."
+                        f"{variable} {begin or name}: no valid cells inside the catchment."
                     )
                 if output_format == "map":
                     write_pcraster_map(
@@ -210,7 +228,7 @@ def download(
 
         members = [(begin, name) for (begin, _), name in zip(periods, names, strict=True)]
         if variable == "rainy-days":
-            _rainy_days_table(staging, members, defined)
+            _rainy_days_table(staging, members, inside)
         provenance = {
             "variable": variable,
             "recipe": recipe,
