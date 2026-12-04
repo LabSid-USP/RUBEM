@@ -802,7 +802,11 @@ is no best candidate to summarize. If no evaluation was recorded,
 
 One calibration at a time can own a run directory. Leave the hidden
 :file:`.provenance.json.lock` file in place. The operating system releases the
-lock when the calibration process exits.
+lock when the calibration process exits. A worker of a killed calibration
+process finishes its current evaluation before it exits. If it publishes that
+record after a resume has started, the table keeps the record, but the resumed
+attempt neither counts it toward its own failures nor selects it as the best
+candidate.
 
 To resume, pass ``--resume`` and the directory containing the checkpoint. For example, after interrupting the first command, run the second:
 

@@ -1,6 +1,7 @@
 """The calibration runner: a small deterministic differential evolution and its artifacts."""
 
 import csv
+import dataclasses
 import errno
 import functools
 import hashlib
@@ -2493,6 +2494,52 @@ class TestPopulationCheckpoint:
         assert json.loads(result.result_json.read_bytes())["resumed_from"] == 1
 
     @pytest.mark.unit
+    def test_a_late_record_of_the_killed_attempt_is_not_recovered_as_best(
+        self, interrupted_run, monkeypatch
+    ):
+        dataset, _, _ = interrupted_run
+        cheap = runner.evaluate
+        published = []
+
+        def evaluate(vector, *, context):
+            if not published:
+                # A worker of the killed attempt finishes after the resume started.
+                killed = dataclasses.replace(context, attempt="killed")
+                parameters = context.space.to_parameters(np.asarray(vector, dtype=float))
+                _write_record(
+                    killed,
+                    "2000-01-01T00:00:00+00:00",
+                    parameters,
+                    0.99,
+                    {},
+                    objective(0.99),
+                    0.0,
+                    None,
+                )
+                published.append(True)
+            return cheap(vector, context=context)
+
+        monkeypatch.setattr(runner, "evaluate", evaluate)
+        _install_interrupting_search(monkeypatch)
+        with pytest.raises(KeyboardInterrupt):
+            dataset.calibrate(**_checkpoint_overrides(resume=True))
+
+        directory = dataset.run_dir
+        late = {
+            path.stem
+            for path in (directory / "evaluations").glob("*.json")
+            if json.loads(path.read_bytes())["attempt"] == "killed"
+        }
+        assert len(late) == 1
+        summary = json.loads((directory / "result.json").read_bytes())
+        assert summary["best_nse"] < 0
+        checkpoint = json.loads((directory / "population.json").read_bytes())
+        assert checkpoint["generation"] == 2
+        assert late <= set(checkpoint["discarded_probes"])
+        with (directory / "evaluations.csv").open(newline="", encoding="utf-8") as table:
+            assert late <= {row["id"] for row in csv.DictReader(table)}
+
+    @pytest.mark.unit
     def test_resume_retries_a_locked_evaluation_table(self, interrupted_run, monkeypatch):
         dataset, _, _ = interrupted_run
         original_replace = Path.replace
@@ -2576,6 +2623,49 @@ class TestPopulationCheckpoint:
         checkpoint = json.loads((tmp_path / "population.json").read_bytes())
         assert checkpoint["generation"] == 2
         assert checkpoint["nse_history"] == pytest.approx([0.5, 0.5004])
+
+    @pytest.mark.unit
+    def test_a_late_record_of_an_earlier_attempt_cannot_mask_a_failed_population(self, tmp_path):
+        directory = tmp_path / "evaluations"
+        directory.mkdir()
+        progress = _Progress(directory, tmp_path / "evaluations.csv", attempt="resumed")
+        # A worker of the killed attempt publishes its success during the re-evaluation.
+        for name, attempt, error in (("late", "killed", None), ("own", "resumed", "failed")):
+            record = {"id": name, "attempt": attempt, "error": error}
+            (directory / f"{name}.json").write_text(json.dumps(record))
+
+        with pytest.raises(CalibrationError, match="Every evaluation of the calibration failed"):
+            progress.initial_population([INADMISSIBLE_OBJECTIVE])
+
+        assert progress.late == {"late"}
+
+    @pytest.mark.unit
+    def test_a_late_record_of_an_earlier_attempt_is_checkpointed_as_ineligible(self, tmp_path):
+        directory = tmp_path / "evaluations"
+        directory.mkdir()
+        progress = _Progress(
+            directory,
+            tmp_path / "evaluations.csv",
+            attempt="resumed",
+            checkpoint_header={"discarded_probes": ["probe"]},
+            batch_size=1,
+        )
+        progress.initial_population([objective(0.5)])
+        for name, attempt in (("late", "killed"), ("own", "resumed")):
+            record = {"id": name, "attempt": attempt, "error": None}
+            (directory / f"{name}.json").write_text(json.dumps(record))
+
+        progress(
+            scipy_optimize.OptimizeResult(
+                nit=1,
+                fun=objective(0.5),
+                population=INIT,
+                population_energies=np.ones(len(INIT)),
+            )
+        )
+
+        checkpoint = json.loads((tmp_path / "population.json").read_bytes())
+        assert checkpoint["discarded_probes"] == ["late", "probe"]
 
     @pytest.mark.unit
     def test_malformed_later_record_is_refused_before_dispatch(self, interrupted_run, no_pool):

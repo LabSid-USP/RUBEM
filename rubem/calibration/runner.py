@@ -411,6 +411,7 @@ class _Progress:
     checkpoint_header: dict[str, Any] | None = None
     population_checkpoint: dict[str, Any] | None = None
     resumed_from: int = 0
+    attempt: str | None = None
     batch_size: int | None = None
     generations: int = 0
     stalled: bool = False
@@ -419,6 +420,7 @@ class _Progress:
     seen: set[Path] = field(default_factory=set)
     record_digests: dict[str, str] = field(default_factory=dict)
     nse_history: deque[float] = field(default_factory=deque)
+    late: set[str] = field(default_factory=set)
 
     def _collect_records(self) -> set[Path]:
         """Cache readable records and return the paths first seen in this batch."""
@@ -428,8 +430,12 @@ class _Progress:
             record = _read_record(path, self.record_digests)
             if record is not None:
                 self.records[path] = record
+                # A worker of an earlier attempt can outlive its parent and publish
+                # now: keep its record in the table, but outside this attempt.
+                if record.get("attempt") not in (None, self.attempt):
+                    self.late.add(path.stem)
         self.seen = paths
-        return batch
+        return {path for path in batch if path.stem not in self.late}
 
     def final_records(self) -> list[dict[str, Any]]:
         """Include records from polishing or an interrupted batch after workers exit."""
@@ -508,6 +514,9 @@ class _Progress:
                 "members": intermediate_result.population.tolist(),
                 "energies": [float(value) if math.isfinite(value) else None for value in energies],
                 "nse_history": list(self.nse_history),
+                "discarded_probes": sorted(
+                    {*self.checkpoint_header.get("discarded_probes", ()), *self.late}
+                ),
                 "record_count": len(self.record_digests),
                 "record_digests": self.record_digests,
             }
@@ -762,6 +771,7 @@ def _calibrate(
         )
 
     drawn = settings.seed is None and checkpoint is None
+    attempt = secrets.token_hex(16)
     seed = settings.seed
     if seed is None:
         seed = secrets.randbits(32) if checkpoint is None else checkpoint.settings["seed"]
@@ -825,6 +835,7 @@ def _calibrate(
         validate_input=False,
         space=space,
         stations=settings.stations,
+        attempt=attempt,
     )
 
     planned_members = (
@@ -859,6 +870,7 @@ def _calibrate(
             "discarded_probes": sorted(discarded_probes),
         },
         resumed_from=resumed_from,
+        attempt=attempt,
         generations=resumed_from,
         seen=previous,
         records=previous_records,
@@ -962,6 +974,7 @@ def _calibrate(
                     p.stem for p in _record_paths(evaluations_dir) - callback.seen
                 )
             records = callback.final_records()
+            discarded_probes.update(callback.late)
             if records:
                 table_complete = _checkpoint_evaluations(evaluations_csv, records) is None
                 location = evaluations_csv if table_complete else evaluations_dir
@@ -998,6 +1011,7 @@ def _calibrate(
 
     before_polish = {path.stem for path in callback.seen}
     records = callback.final_records()
+    discarded_probes.update(callback.late)
     table_error = _checkpoint_evaluations(evaluations_csv, records)
     _report_failures(records)
     infeasible = getattr(optimum, "maxcv", 0) > 0
