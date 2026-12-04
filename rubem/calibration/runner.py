@@ -626,6 +626,9 @@ def _calibrate(
     _check_search_settings(settings, space)
 
     config_file = as_path(config_path).absolute()
+    # A resume recognizes the inputs by these digests. Each file is hashed before
+    # and after it is parsed, so a digest describes the bytes the search uses.
+    digests_before_parsing = {"configuration": _input_digest(config_file)}
     # The only validation of a whole calibration: the workers never revalidate,
     # so this is where a blocking problem stops the search, and where
     # ``allow_blocking_problems`` lets it start anyway.
@@ -638,7 +641,17 @@ def _calibrate(
     _check_sample_locations(configuration, file_v1)
 
     observed_file = as_path(observed_path).absolute()
+    digests_before_parsing["observed"] = _input_digest(observed_file)
     observed = read_series(observed_file)
+    input_digests = {}
+    for name, path in (("configuration", config_file), ("observed", observed_file)):
+        digest = _input_digest(path)
+        if digest is None or digest != digests_before_parsing[name]:
+            raise CalibrationError(
+                f"The input file {path} changed while the calibration was reading it. "
+                "Run the command again."
+            )
+        input_digests[name] = digest
     aggregation = file_v1.model_simulation_output.time_series_samples.aggregation
     sampled_ids = (
         None
@@ -783,7 +796,7 @@ def _calibrate(
     settings = replace(settings, seed=operator.index(seed), maxiter=target)
     resolved_settings = _settings_document(settings, space, workers, temp_dir)
     inputs = {
-        name: {"path": str(path.resolve()), "sha256": file_digest(path)}
+        name: {"path": str(path.resolve()), "sha256": input_digests[name]}
         for name, path in (("configuration", config_file), ("observed", observed_file))
     }
     resumed_from = 0
@@ -1683,6 +1696,14 @@ def _population_size(settings: CalibrationSettings, dimension: int = len(FREE_PA
     if settings.init == "sobol":
         return 1 << (members - 1).bit_length()
     return members
+
+
+def _input_digest(path: Path) -> str | None:
+    """Hash an input file, or return ``None`` and leave the error to its parser."""
+    try:
+        return file_digest(path)
+    except OSError:
+        return None
 
 
 def _record_paths(evaluations_dir: Path) -> set[Path]:

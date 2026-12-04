@@ -2394,6 +2394,28 @@ class TestPopulationCheckpoint:
             dataset.calibrate(**_checkpoint_overrides(resume=True))
         assert no_pool == []
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize("input_name", ["config_file", "observed"])
+    def test_an_input_rewritten_after_it_is_parsed_is_refused(
+        self, dataset, input_name, monkeypatch, no_pool
+    ):
+        # Another process rewrites the file once the runner has parsed both inputs:
+        # the checkpoint would otherwise store the digest of bytes the search never used.
+        path = getattr(dataset, input_name)
+        read_series = runner.read_series
+
+        def read_then_rewrite(observed_path):
+            series = read_series(observed_path)
+            with path.open("ab") as stream:
+                stream.write(b"\n")
+            return series
+
+        monkeypatch.setattr(runner, "read_series", read_then_rewrite)
+        with pytest.raises(CalibrationError, match="changed while the calibration was reading"):
+            dataset.calibrate(**_checkpoint_overrides())
+        assert not dataset.run_dir.exists()
+        assert no_pool == []
+
     @pytest.mark.integration
     def test_the_remaining_budget_uses_the_integer_target(self, interrupted_run):
         dataset, calls, _results = interrupted_run
