@@ -1539,9 +1539,15 @@ def _check_observed_series(
 
 
 def _observed_window(observed: Series, compared_steps: list[int]) -> np.ndarray:
-    """Return the rows of the observed series that fall on the compared steps."""
+    """Return the rows of the observed series that fall on the compared steps.
+
+    A repeated step contributes only its first row, and the rows come in step
+    order: the rows and the order :func:`rubem.calibration.objective.align_series`
+    compares.
+    """
     steps = np.asarray(observed.steps, dtype=np.int64)
-    return np.flatnonzero(np.isin(steps, np.asarray(compared_steps, dtype=np.int64)))
+    _, first_rows = np.unique(steps, return_index=True)
+    return first_rows[np.isin(steps[first_rows], np.asarray(compared_steps, dtype=np.int64))]
 
 
 def _check_station_observations(

@@ -41,6 +41,7 @@ from rubem.calibration.runner import (
     STATION_COLUMNS,
     CalibrationError,
     CalibrationSettings,
+    _observed_window,
     _population_size,
     _Progress,
     _station_ids,
@@ -2216,6 +2217,16 @@ class TestStationsOfTheObjective:
 
 class TestUndefinedStations:
     @pytest.mark.unit
+    def test_the_window_holds_the_first_row_of_each_step_in_step_order(self):
+        # The order of the rows decides how the statistics of the check round.
+        observed = Series(
+            steps=np.asarray([1, 3, 2, 1, 4], dtype=np.int64),
+            stations={"1": np.asarray([1.0, 3.0, 2.0, 9.0, 4.0])},
+        )
+
+        assert _observed_window(observed, [1, 2, 3]).tolist() == [0, 2, 1]
+
+    @pytest.mark.unit
     @pytest.mark.parametrize("efficiency", ["nse", "kge", "kge-prime"])
     def test_a_selected_constant_is_refused_before_searching(self, dataset, no_pool, efficiency):
         dataset.observed.write_text("0;1;2\n1;1;0\n2;2;0\n3;3;0\n", encoding="utf-8")
@@ -2278,8 +2289,10 @@ class TestUndefinedStations:
             ("1;1;2\n2;2;0\n3;3;0\n", 1, "vary"),
             ("0;1;2\n1;2;0\n2;3;0\n3;4;0\n4;5;3\n", 0, "vary"),
             ("1;1;-1\n3;3;0\n4;4;2\n", 0, "1 valid observation"),
+            # The objective compares the first row of a repeated step.
+            ("1;1;0\n1;2;10\n2;3;0\n3;4;0\n", 0, "vary"),
         ],
-        ids=["spin-up", "outside-simulation", "sparse-steps"],
+        ids=["spin-up", "outside-simulation", "sparse-steps", "repeated-step"],
     )
     def test_only_observations_on_compared_steps_count(
         self, dataset, no_pool, observations, spinup_steps, cause

@@ -153,10 +153,12 @@ Undefined stations
 ``````````````````
 
 Before starting a search, RUBEM checks each selected gauge over the compared
-window, after spin-up and removal of gaps. It reports the station id and cause
-if there are fewer than two valid observations, the observations do not vary,
-or their mean is zero for a KGE score. Change ``--stations``, correct the
-observations, or pass ``--allow-undefined-stations`` to fit the remaining gauges.
+window, after spin-up and removal of gaps; a step repeated in the observed
+series counts once, through its first row, the row the objective compares.
+RUBEM reports the station id and cause if there are fewer than two valid
+observations, the observations do not vary, or their mean is zero for a KGE
+score. Change ``--stations``, correct the observations, or pass
+``--allow-undefined-stations`` to fit the remaining gauges.
 At least one selected gauge must support the chosen efficiency.
 
 With the option enabled, RUBEM warns at startup and in the closing summary.
