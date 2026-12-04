@@ -23,21 +23,14 @@ import typer
 from pydantic import ValidationError
 
 from . import __release__
-from ._deps import require_calibration_deps, require_runtime_deps
+from ._deps import MissingDependencyError, require_calibration_deps, require_runtime_deps
 from .calibration import InitMethod
 from .configuration._problems import ConfigurationError
 from .configuration.app_settings import AppSettings
 from .preprocessing.cli import app as preprocess_app
-from .validation.cli_validators import file_path_cli_arg_validator
+from .validation.config_path import validate_config_path
 
 logger = logging.getLogger(__name__)
-
-# Serilog Like {Level:u3}
-logging.addLevelName(logging.DEBUG, "DBG")
-logging.addLevelName(logging.INFO, "INF")
-logging.addLevelName(logging.WARNING, "WRN")
-logging.addLevelName(logging.ERROR, "ERR")
-logging.addLevelName(logging.FATAL, "FTL")
 
 EPILOG = (
     f"RUBEM {__release__} Copyright (C) 2020-2024 - LabSid/PHA/EPUSP - "
@@ -188,8 +181,8 @@ def _version_callback(value: bool) -> None:
 
 def _configfile_callback(value: Path) -> Path:
     try:
-        file_path_cli_arg_validator(str(value))
-    except Exception as e:  # argparse.ArgumentTypeError carries the message
+        validate_config_path(value)
+    except (ValueError, OSError) as e:
         raise typer.BadParameter(str(e)) from e
     return value
 
@@ -423,7 +416,7 @@ def calibrate(
     require_runtime_deps()
     require_calibration_deps()
 
-    from .calibration.runner import CalibrationError, CalibrationSettings
+    from .calibration.runner import CalibrationError, CalibrationSettings, CalibrationWorkerError
     from .calibration.runner import calibrate as run_calibration
 
     settings_arguments: dict = {
@@ -472,7 +465,10 @@ def calibrate(
     except CalibrationError as e:
         # The calibration itself refused to run or produced nothing usable;
         # the message says what, so no traceback either.
-        logger.critical("Calibration failed: %s", e)
+        hint = (
+            " Set the worker count with --workers." if isinstance(e, CalibrationWorkerError) else ""
+        )
+        logger.critical("Calibration failed: %s%s", e, hint)
         raise typer.Exit(code=1) from e
     except KeyboardInterrupt as e:
         logger.critical("RUBEM was interrupted by the user.")
@@ -491,7 +487,7 @@ def calibrate(
     print(f"Evaluations table: {result.evaluations_csv}", flush=True)
     print(f"Result: {result.result_json}", flush=True)
     print(f"Calibrated configuration: {result.calibrated_config}", flush=True)
-    print(f"Observed summary: {result.run_dir / 'observed.csv'}", flush=True)
+    print(f"Observed summary: {result.observed_csv}", flush=True)
     print(f"Stations table: {result.stations_csv}", flush=True)
     print(f"Best candidate series: {result.best_series}", flush=True)
 
@@ -532,12 +528,13 @@ def config_migrate(
     ] = False,
 ) -> None:
     """Convert a legacy configuration file to format 1.0."""
-    from .configuration.migrate import migrate_legacy_file
+    from .configuration.migrate import DestinationExistsError, migrate_legacy_file
 
     try:
         written = migrate_legacy_file(configfile, output, force=force)
     except FileExistsError as e:
-        logger.critical("%s", e)
+        hint = " Use --force to overwrite it." if isinstance(e, DestinationExistsError) else ""
+        logger.critical("%s%s", e, hint)
         raise typer.Exit(code=1) from e
     except (ValidationError, ValueError) as e:
         logger.critical("Invalid configuration: %s", e)
@@ -622,6 +619,8 @@ def _run_cli(arguments: Sequence[str], invocation: Sequence[str]) -> None:
         # a failed run) comes back as its exit code; a command that returns
         # normally yields ``None``.
         code = app(args=arguments, prog_name="rubem", standalone_mode=False, obj=invocation)
+    except MissingDependencyError as e:
+        raise SystemExit(str(e)) from e
     except typer.Abort as e:
         logger.critical("RUBEM was interrupted by the user.")
         raise SystemExit(2) from e
@@ -637,6 +636,13 @@ def _run_cli(arguments: Sequence[str], invocation: Sequence[str]) -> None:
 
 
 def setup_logging(custom_logging_config: dict | None = None):
+    # Serilog Like {Level:u3}
+    logging.addLevelName(logging.DEBUG, "DBG")
+    logging.addLevelName(logging.INFO, "INF")
+    logging.addLevelName(logging.WARNING, "WRN")
+    logging.addLevelName(logging.ERROR, "ERR")
+    logging.addLevelName(logging.FATAL, "FTL")
+
     log_format = "%(asctime)s.%(msecs)03d [%(levelname)s] %(name)s: %(message)s"
     console_handler_config = {
         "class": "logging.StreamHandler",

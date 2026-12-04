@@ -189,6 +189,7 @@ Added
 Changed
 ```````
 
+- Library operations raise exceptions instead of exiting: the runtime, preprocessing and calibration dependency checks raise ``MissingDependencyError`` (an ``ImportError``) instead of ``SystemExit``, and only the command line turns it into an exit. Error messages from ``migrate_legacy_file()`` and ``calibrate()`` no longer name command-line options; the CLI adds ``--force`` and ``--workers`` hints. The functions of the legacy preprocessing scripts keep the caller's working directory, and ``tif2map()`` and ``pcrTss2Tif()`` report each source path through an optional ``on_file`` callback, and Ruff rejects command-line imports in library modules. The configuration file check moves to ``rubem.validation.config_path.validate_config_path()``, which raises ``ValueError``; the ``--configfile`` option translates it and no longer reports unexpected errors as invalid arguments (`#406 <https://github.com/LabSid-USP/RUBEM/issues/406>`__, `#407 <https://github.com/LabSid-USP/RUBEM/issues/407>`__).
 - The model overview states, next to the equations they modify, the six rules the model applies
   beyond the published formulation and confirmed by the model authors: the zero floor of the
   root zone storage, the saturated root zone of open water cells, the saturation-excess runoff
@@ -358,6 +359,7 @@ Fixed
 Removed
 ```````
 
+- ``rubem.validation.cli_validators.file_path_cli_arg_validator()``, the argparse check of the configuration file path: the ``--configfile`` option calls ``rubem.validation.config_path.validate_config_path()`` instead (`#406 <https://github.com/LabSid-USP/RUBEM/issues/406>`__).
 - Replaced the PyInstaller bundles with sdist/wheel distributions verified by
   the release pipeline.
 

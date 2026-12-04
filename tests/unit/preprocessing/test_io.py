@@ -68,6 +68,22 @@ class TestReadWrite:
         assert read_raster(target).nodata == sentinel
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "values, expected",
+        [
+            ([1.5, float("nan"), -9999, 4], (2, 1.5, 4)),
+            ([float("inf"), -9999], (0, None, None)),
+            ([2**62 + 1], (1, 2**62 + 1, 2**62 + 1)),
+        ],
+    )
+    def test_statistics_use_only_valid_cells(self, values, expected):
+        data = RasterData(np.array([values]), -9999, TRANSFORM, "")
+        stats = data.statistics()
+        # ``item()`` keeps the exact value, so a range that went through float64 fails.
+        extrema = [None if v is None else v.item() for v in (stats.minimum, stats.maximum)]
+        assert (stats.valid_cells, *extrema) == expected
+
+    @pytest.mark.unit
     def test_geotiff_round_trip_keeps_values_geometry_and_nodata(self, tmp_path):
         ensure_gdal_drivers()
         array = sample()

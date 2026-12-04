@@ -162,6 +162,10 @@ class CalibrationError(RuntimeError):
     """A calibration that could not start or complete the requested search or rerun."""
 
 
+class CalibrationWorkerError(CalibrationError):
+    """A calibration worker exited before reporting its evaluation."""
+
+
 @dataclass(frozen=True)
 class CalibrationSettings:
     """How the differential evolution is run.
@@ -335,6 +339,11 @@ class CalibrationResult:
     calibrated_config: Path
     best_series: Path
     stations_csv: Path
+
+    @property
+    def observed_csv(self) -> Path:
+        """The summary of the observations used by this calibration."""
+        return self.run_dir / OBSERVED_CSV
 
 
 def _prepare_worker() -> None:
@@ -830,11 +839,11 @@ def calibrate(
         if isinstance(error, _FailedPopulation):
             raise CalibrationError(f"{error}{saved}") from error
         if isinstance(error, BrokenProcessPool):
-            raise CalibrationError(
+            raise CalibrationWorkerError(
                 "A worker process died before finishing its evaluation, most often "
                 "because the system killed it for lack of memory: every worker holds "
-                "the rasters of one model run. Run the calibration again with a lower "
-                f"--workers.{saved}"
+                "the rasters of one model run. Run the calibration again with fewer "
+                f"workers.{saved}"
             ) from error
         raise
 

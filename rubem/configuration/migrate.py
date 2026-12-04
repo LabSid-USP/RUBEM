@@ -14,6 +14,10 @@ from .model_configuration_file_v1 import ModelConfigurationFileV1
 logger = logging.getLogger(__name__)
 
 
+class DestinationExistsError(FileExistsError):
+    """The migration destination already exists and overwriting was disabled."""
+
+
 def migrate_legacy_file(
     source: PathInput,
     destination: PathInput | None = None,
@@ -44,7 +48,7 @@ def migrate_legacy_file(
         else source_path.with_name(f"{source_path.stem}-v1.json")
     )
     if target.exists() and not force:
-        raise FileExistsError(f"{target} already exists; pass --force to overwrite it.")
+        raise DestinationExistsError(f"{target} already exists.")
 
     duplicates: list[str] = []
     data = read_json(source_path, on_duplicate=duplicates.extend)

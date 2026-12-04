@@ -40,7 +40,7 @@ The function of the script allows to convert a file in format :file:`.tif` to a 
 
     The model requires input rasters to be in PCRaster map format, each file also has to match the appropriate PCRaster value format, see :doc:`File Formats </fileformats>` for more information.
 
-For correct output file format code, change the line 55 (``outputType``) from :file:`preprocessing/tif2map.py` must be modified according to table follows:
+In the legacy script :file:`preprocessing/tif2map.py`, set ``outputType`` to the GDAL type for the desired value scale.
 
 +-------------+--------------------+
 | Soutce type | Target value scale |

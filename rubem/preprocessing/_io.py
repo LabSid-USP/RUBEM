@@ -61,6 +61,15 @@ class AllNoDataPolicy(StrEnum):
 
 
 @dataclass(frozen=True)
+class RasterStatistics:
+    """Count and range of the valid cells in one band."""
+
+    valid_cells: int
+    minimum: np.generic | None
+    maximum: np.generic | None
+
+
+@dataclass(frozen=True)
 class RasterData:
     """The content and geometry of one single-band raster."""
 
@@ -104,6 +113,13 @@ class RasterData:
         if self.nodata is not None:
             valid &= self.array != self.nodata
         return valid
+
+    def statistics(self) -> RasterStatistics:
+        """Summarize valid cells, leaving the range empty for an all-missing band."""
+        values = self.array[self.mask()]
+        if values.size == 0:
+            return RasterStatistics(0, None, None)
+        return RasterStatistics(values.size, values.min(), values.max())
 
     def all_nodata(self) -> bool:
         return not self.mask().any()
