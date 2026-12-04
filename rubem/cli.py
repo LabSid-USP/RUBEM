@@ -342,6 +342,26 @@ def calibrate(
     maxiter: Annotated[
         int, typer.Option("--maxiter", min=1, help="Maximum number of generations.")
     ] = 100,
+    tol: Annotated[
+        float, typer.Option("--tol", min=0, help="Relative tolerance of population energies.")
+    ] = 0.01,
+    atol: Annotated[
+        float, typer.Option("--atol", min=0, help="Absolute tolerance of population energies.")
+    ] = 0.0,
+    stall_generations: Annotated[
+        int,
+        typer.Option(
+            "--stall-generations",
+            min=0,
+            help="Generations over which to check NSE gain (0 disables).",
+        ),
+    ] = 0,
+    stall_min_delta_nse: Annotated[
+        float,
+        typer.Option(
+            "--stall-min-delta-nse", min=0, help="Minimum best NSE gain over the stall window."
+        ),
+    ] = 0.001,
     popsize: Annotated[
         int, typer.Option("--popsize", min=1, help="Population multiplier of the search.")
     ] = 15,
@@ -410,6 +430,10 @@ def calibrate(
         "variable": variable,
         "spinup_steps": spinup_steps,
         "maxiter": maxiter,
+        "tol": tol,
+        "atol": atol,
+        "stall_generations": stall_generations,
+        "stall_min_delta_nse": stall_min_delta_nse,
         "popsize": popsize,
         "seed": seed,
         "init": init.value,

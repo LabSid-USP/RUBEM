@@ -42,9 +42,16 @@ Added
   Interrupted or failed calibration searches save the best recorded
   parameters, station metrics and calibrated configuration. The new
   ``termination`` field in :file:`result.json` identifies how the search
-  ended. A finished search also preserves its summary if the final model
+  ended, including convergence, the generation limit or a stalled best NSE.
+  A finished search also preserves its summary if the final model
   run for ``best_<variable>.csv`` fails
   (`#359 <https://github.com/LabSid-USP/RUBEM/issues/359>`__).
+- Added relative and absolute calibration tolerances and an optional stopping
+  rule for a stalled best NSE. A wholly failed initial population or generation
+  ends the search immediately. The summary records the tolerances, window and
+  minimum gain alongside SciPy's success flag. Generation logs include the
+  batch's failure count and elapsed time
+  (`#360 <https://github.com/LabSid-USP/RUBEM/issues/360>`__).
 - Added ``rubem run --allow-blocking-problems``, which runs the model even when the input
   validation finds blocking problems: the same checks run, every problem is still reported
   (the non-blocking ones as warnings, the blocking ones as errors, followed by one error line

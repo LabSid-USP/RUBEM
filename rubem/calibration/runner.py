@@ -58,6 +58,8 @@ import secrets
 import shutil
 import sys
 import tempfile
+import time
+from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -78,7 +80,7 @@ from ..configuration.model_configuration_file_v1 import (
 from . import InitMethod
 from ._provenance import write_provenance
 from ._worker import _INADMISSIBLE_ERROR, EvaluationContext, evaluate, simulate_best
-from .objective import Series, align_series, read_series, valid_mask
+from .objective import INADMISSIBLE_OBJECTIVE, Series, align_series, read_series, valid_mask
 from .parameters import (
     CALIBRATION_PARAMETERS,
     FREE_PARAMETERS,
@@ -157,7 +159,7 @@ _STRATEGIES = tuple(
 
 
 class CalibrationError(RuntimeError):
-    """A calibration that could not start, or that produced no usable evaluation."""
+    """A calibration that could not start or complete the requested search or rerun."""
 
 
 @dataclass(frozen=True)
@@ -243,6 +245,11 @@ class CalibrationSettings:
         :file:`result.json`, since what the search fitted was measured on inputs
         the validation rejected.
     :type allow_blocking_problems: bool
+
+    :param tol: Relative tolerance of the population energies.
+    :param atol: Absolute tolerance of the population energies.
+    :param stall_generations: Window over which to measure NSE gain. Zero disables the test.
+    :param stall_min_delta_nse: Stop when the best NSE gains less than this over the window.
     """
 
     variable: str = "arn"
@@ -261,6 +268,10 @@ class CalibrationSettings:
     fixed: dict[str, float] | None = None
     stations: tuple[str, ...] | None = None
     allow_blocking_problems: bool = False
+    tol: float = 0.01
+    atol: float = 0.0
+    stall_generations: int = 0
+    stall_min_delta_nse: float = 0.001
 
 
 @dataclass(frozen=True)
@@ -343,13 +354,18 @@ def _prepare_worker() -> None:
     sys.stdout = Path(os.devnull).open("w", encoding="utf-8")
 
 
-def _report_failures(records: list[dict[str, Any]]) -> None:
-    """Log one summary of the evaluations that failed, if any did."""
-    failures = [
+def _failure_messages(records: list[dict[str, Any]]) -> list[str]:
+    """Return the model errors in evaluation-table order."""
+    return [
         record["error"]
         for record in records
         if record.get("error") not in (None, _INADMISSIBLE_ERROR)
     ]
+
+
+def _report_failures(records: list[dict[str, Any]]) -> None:
+    """Log one summary of the evaluations that failed, if any did."""
+    failures = _failure_messages(records)
     if failures:
         logger.warning(
             "%d of %d evaluation(s) failed and were ranked behind every evaluated candidate; "
@@ -360,40 +376,113 @@ def _report_failures(records: list[dict[str, Any]]) -> None:
         )
 
 
+class _FailedPopulation(CalibrationError):
+    """Every evaluation dispatched for a population reported a model error."""
+
+
+def _best_nse(value: float) -> float | None:
+    """Invert the calibration objective, excluding failure and infeasibility penalties."""
+    if not math.isfinite(value) or value == INADMISSIBLE_OBJECTIVE:
+        return None
+    return 1.0 - math.sqrt(value / 10_000_000.0)
+
+
 @dataclass
 class _Progress:
-    """Checkpoint the evaluation table and log progress after each generation."""
+    """Monitor the initial population and each completed DE generation."""
 
     evaluations_dir: Path
     evaluations_csv: Path
-    generations: int = field(default=0)
+    stall_generations: int = 0
+    stall_min_delta_nse: float = 0.001
+    batch_size: int | None = None
+    generations: int = 0
+    stalled: bool = False
+    previous_line: float = field(default_factory=time.monotonic)
+    records: dict[Path, dict[str, Any]] = field(default_factory=dict)
+    seen: set[Path] = field(default_factory=set)
+    nse_history: deque[float] = field(default_factory=deque)
+
+    def _collect_records(self) -> set[Path]:
+        """Cache readable records and return the paths first seen in this batch."""
+        paths = _record_paths(self.evaluations_dir)
+        batch = paths - self.seen
+        for path in paths - self.records.keys():
+            record = _read_record(path)
+            if record is not None:
+                self.records[path] = record
+        self.seen = paths
+        return batch
+
+    def final_records(self) -> list[dict[str, Any]]:
+        """Include records from polishing or an interrupted batch after workers exit."""
+        self._collect_records()
+        return sorted(self.records.values(), key=_record_order)
+
+    def _batch_failures(self, expected: int | None) -> tuple[int, str | None]:
+        batch = self._collect_records()
+        new_records = sorted(
+            (self.records[path] for path in batch if path in self.records), key=_record_order
+        )
+        errors = _failure_messages(new_records)
+        first = errors[0] if errors and len(errors) == expected == len(batch) else None
+        return len(errors), first
+
+    def initial_population(self, values: list[float]) -> None:
+        _, first = self._batch_failures(len(values))
+        if first is not None:
+            raise _FailedPopulation(
+                f"Every evaluation of the calibration failed; the first failure was: {first.rstrip('.')}."
+            )
+        best = _best_nse(min(values, default=math.inf))
+        if self.stall_generations and best is not None:
+            self.nse_history.append(best)
 
     def __call__(self, intermediate_result) -> bool:
-        """Publish a checkpoint and log the best objective and efficiency so far.
-
-        The best efficiency is read from the records the workers have written,
-        which is where the efficiencies live: what SciPy reports is the
-        objective, and the efficiency behind it is what a person watching a
-        calibration reads.
-
-        SciPy inspects the signature of the callback and passes the
-        intermediate result by keyword under exactly this name; returning
-        ``True`` would halt the search, so the callback always returns
-        ``False``.
-        """
-        self.generations = int(getattr(intermediate_result, "nit", 0) or 0)
-        records = _read_records(self.evaluations_dir)
-        _checkpoint_evaluations(self.evaluations_csv, records)
-        best = _best_record(records)
-        best_nse = None if best is None else best.get("nse")
-        progress.info(
-            "Generation %d: best objective %.6g, best NSE %s, %d evaluation(s) recorded.",
-            self.generations,
-            float(intermediate_result.fun),
-            "n/a" if best_nse is None else f"{float(best_nse):.6f}",
-            len(records),
+        """SciPy passes its best objective under exactly this keyword after each generation."""
+        self.generations = int(intermediate_result.nit)
+        failed, first = self._batch_failures(self.batch_size)
+        _checkpoint_evaluations(
+            self.evaluations_csv, sorted(self.records.values(), key=_record_order)
         )
-        return False
+        value = float(intermediate_result.fun)
+        best = _best_nse(value)
+        now = time.monotonic()
+        progress.info(
+            "Generation %d: best objective %.6g, best NSE %s, %d evaluation(s) recorded, "
+            "%d failed this generation, %.2f s elapsed.",
+            self.generations,
+            value,
+            "n/a" if best is None else f"{best:.6f}",
+            len(self.records),
+            failed,
+            now - self.previous_line,
+        )
+        self.previous_line = now
+        if first is not None:
+            raise _FailedPopulation(
+                f"Every evaluation of generation {self.generations} failed; "
+                f"the first failure was: {first.rstrip('.')}."
+            )
+        if self.stall_generations and best is not None:
+            if len(self.nse_history) == self.stall_generations:
+                previous = self.nse_history.popleft()
+                gain = best - previous
+                # Forming and inverting each objective rounds the distance from NSE 1.
+                # Allow for both round trips at equality, but keep small gains distinct
+                # when the requested threshold itself approaches machine precision.
+                precision = 8 * math.ulp(max(1.0, 1.0 - previous, 1.0 - best))
+                threshold = self.stall_min_delta_nse
+                at_threshold = threshold - gain <= precision and math.isclose(gain, threshold)
+                self.stalled = gain < threshold and not at_threshold
+            self.nse_history.append(best)
+            if self.stalled:
+                progress.info(
+                    "Stopping after the best NSE gained less than %g over %d generation(s).",
+                    self.stall_min_delta_nse,
+                    self.stall_generations,
+                )
+        return self.stalled
 
 
 def calibrate(
@@ -431,9 +520,9 @@ def calibrate(
         step or no station with what the configuration will sample, if the
         station selection names none of those stations, if the temporary or
         evaluation directory cannot be created, if a worker process
-        died before finishing its evaluation, or if every evaluation of the run
-        failed. If the search raises, the runner also saves the best usable
-        candidate from the evaluation records.
+        died before finishing its evaluation, or if every evaluation of the initial
+        population or a later generation failed. If the search raises, the runner
+        also saves the best usable candidate from the evaluation records.
     :raises ValueError: If the search settings or initial population are invalid,
         the seed is negative, or the decision space is invalid (an unknown or
         derived parameter, a fixed value or an overridden bound outside the
@@ -462,6 +551,14 @@ def calibrate(
         raise CalibrationError(
             f"The calibration needs at least one worker process, got {settings.workers}."
         )
+    if operator.index(settings.stall_generations) < 0:
+        raise CalibrationError("stall_generations must be non-negative.")
+    if settings.stall_generations == 0:
+        settings = replace(settings, stall_min_delta_nse=CalibrationSettings.stall_min_delta_nse)
+    for name in ("tol", "atol", "stall_min_delta_nse"):
+        value = getattr(settings, name)
+        if not math.isfinite(value) or value < 0:
+            raise CalibrationError(f"{name} must be finite and non-negative, got {value}.")
     _check_stations(settings.stations)
     space = decision_space(fixed=settings.fixed, bounds=settings.bounds)
     _check_search_settings(settings, space)
@@ -620,11 +717,25 @@ def calibrate(
     # a different code path for a constrained search, so the argument is left
     # out instead of being passed as ``None``.
     constraint = space.weights_constraint()
-    callback = _Progress(evaluations_dir, evaluations_csv)
+    callback = _Progress(
+        evaluations_dir, evaluations_csv, settings.stall_generations, settings.stall_min_delta_nse
+    )
     executor = _pool(workers)
+
+    def population_map(function, candidates):
+        values = list(executor.map(function, candidates))
+        # The initial population has no callback. Subsequent generations do, whereas
+        # the same map may also receive individual evaluations during polishing.
+        if callback.batch_size is None:
+            callback.initial_population(values)
+        callback.batch_size = len(values)
+        return values
+
     arguments: dict[str, Any] = {
         "strategy": settings.strategy,
         "maxiter": settings.maxiter,
+        "tol": settings.tol,
+        "atol": settings.atol,
         "popsize": settings.popsize,
         "mutation": settings.mutation,
         "recombination": settings.recombination,
@@ -633,7 +744,7 @@ def calibrate(
         "init": settings.init,
         "x0": x0,
         "updating": "deferred",
-        "workers": executor.map,
+        "workers": population_map,
         "callback": callback,
     }
     if constraint is not None:
@@ -692,7 +803,7 @@ def calibrate(
     except BaseException as error:
         saved = ""
         try:
-            records = _read_records(evaluations_dir)
+            records = callback.final_records()
             if records:
                 table_complete = _checkpoint_evaluations(evaluations_csv, records) is None
                 location = evaluations_csv if table_complete else evaluations_dir
@@ -716,6 +827,8 @@ def calibrate(
             logger.warning("Could not save the interrupted calibration: %s", write_error)
         if saved:
             logger.warning("The search ended early.%s", saved)
+        if isinstance(error, _FailedPopulation):
+            raise CalibrationError(f"{error}{saved}") from error
         if isinstance(error, BrokenProcessPool):
             raise CalibrationError(
                 "A worker process died before finishing its evaluation, most often "
@@ -725,12 +838,13 @@ def calibrate(
             ) from error
         raise
 
-    records = _read_records(evaluations_dir)
+    records = callback.final_records()
     table_error = _checkpoint_evaluations(evaluations_csv, records)
 
     _report_failures(records)
-    best_parameters = space.to_parameters(optimum.x)
-    best = _best_record(records, preferred_parameters=best_parameters)
+    infeasible = getattr(optimum, "maxcv", 0) > 0
+    winner = None if infeasible else (space.to_parameters(optimum.x), float(optimum.fun))
+    best = _best_record(records, winner=winner)
     if best is None:
         location = evaluations_csv if table_error is None else evaluations_dir
         raise CalibrationError(
@@ -750,13 +864,24 @@ def calibrate(
             planned_members,
         )
 
-    best_objective = float(optimum.fun)
+    best_parameters = best["parameters"]
+    best_objective = float(best["objective"])
+    if infeasible:
+        termination = "error"
+    elif callback.stalled:
+        termination = "stalled"
+    elif optimum.success:
+        termination = "converged"
+    elif optimum.nit >= settings.maxiter:
+        termination = "maxiter"
+    else:
+        termination = "error"
     summary = save_candidate(
         best,
         best_parameters,
         best_objective,
         table_complete=table_error is None,
-        termination="finished",
+        termination=termination,
         nfev=int(optimum.nfev),
         nit=int(optimum.nit),
         success=bool(optimum.success),
@@ -1361,25 +1486,21 @@ def _population_size(settings: CalibrationSettings, dimension: int = len(FREE_PA
     return members
 
 
-def _record_paths(evaluations_dir: Path) -> list[Path]:
+def _record_paths(evaluations_dir: Path) -> set[Path]:
     """Return the JSON records written so far, without the files still being staged."""
-    return sorted(path for path in evaluations_dir.glob("*.json") if not path.name.startswith("."))
+    return {path for path in evaluations_dir.glob("*.json") if not path.name.startswith(".")}
 
 
-def _read_records(evaluations_dir: Path) -> list[dict[str, Any]]:
-    """Read every JSON record of the run, in the order of :func:`_record_order`.
-
-    A record that cannot be read is reported and skipped: an unreadable record
-    of one evaluation must not hide the result of all the others.
-    """
-    records = []
-    for path in _record_paths(evaluations_dir):
-        try:
-            records.append(json.loads(path.read_text(encoding="utf-8")))
-        except (OSError, ValueError) as error:
-            logger.warning("Skipping the unreadable evaluation record %s: %s", path, error)
-    records.sort(key=_record_order)
-    return records
+def _read_record(path: Path) -> dict[str, Any] | None:
+    """Read one published worker record, logging any read or decoding failure."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            raise ValueError("Expected a JSON object")
+        return record
+    except (OSError, ValueError) as error:
+        logger.warning("Skipping the unreadable evaluation record %s: %s", path, error)
+        return None
 
 
 def _record_order(record: dict[str, Any]) -> tuple[tuple[float, ...], str]:
@@ -1478,29 +1599,20 @@ def _cell(value) -> str:
 
 
 def _best_record(
-    records: list[dict[str, Any]], *, preferred_parameters: dict[str, float] | None = None
+    records: list[dict[str, Any]], *, winner: tuple[dict[str, float], float] | None = None
 ) -> dict[str, Any] | None:
-    """Return the record of the lowest objective among those that were evaluated.
-
-    A record without an objective is not a candidate for the best one: the
-    records are written by other processes, and the parent reads whatever is in
-    the directory rather than assuming every file there is complete. When SciPy
-    returns a winner, prefer its station metrics over another candidate tied with it.
-    """
-    evaluated = [
-        record
-        for record in records
-        if not record.get("error") and record.get("objective") is not None
-    ]
-    if not evaluated:
-        return None
-    return min(
-        evaluated,
-        key=lambda record: (
-            float(record["objective"]),
-            record.get("parameters") != preferred_parameters,
-        ),
-    )
+    """Use the optimizer's accepted evaluation or recover the best usable record."""
+    best = None
+    for record in records:
+        value = record.get("objective")
+        if record.get("error") or value is None:
+            continue
+        # Polishing can probe a better point without accepting it.
+        if winner == (record.get("parameters"), value):
+            return record
+        if best is None or float(value) < float(best["objective"]):
+            best = record
+    return best
 
 
 def _first_error(records: list[dict[str, Any]]) -> str:
@@ -1551,11 +1663,15 @@ def _settings_document(
         "variable": settings.variable,
         "spinup_steps": settings.spinup_steps,
         "maxiter": settings.maxiter,
+        "tol": settings.tol,
+        "atol": settings.atol,
         "popsize": settings.popsize,
         "seed": settings.seed,
         "workers": workers,
         "temp_dir": str(temp_dir),
         "init": init,
+        "stall_generations": settings.stall_generations,
+        "stall_min_delta_nse": settings.stall_min_delta_nse,
         "strategy": _strategy_name(settings.strategy),
         "mutation": list(settings.mutation),
         "recombination": settings.recombination,

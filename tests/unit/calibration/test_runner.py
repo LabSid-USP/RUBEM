@@ -13,7 +13,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
@@ -23,7 +23,8 @@ import pytest
 from rubem import _deps
 from rubem.api import Model
 from rubem.calibration import runner
-from rubem.calibration.objective import Series
+from rubem.calibration._worker import _write_record
+from rubem.calibration.objective import INADMISSIBLE_OBJECTIVE, Series, objective
 from rubem.calibration.parameters import (
     CALIBRATION_PARAMETERS,
     FREE_PARAMETERS,
@@ -218,7 +219,7 @@ class TestCalibration:
         data, result = calibrated
         summary = json.loads(result.result_json.read_text(encoding="utf-8"))
 
-        assert summary["termination"] == "finished"
+        assert summary["termination"] == "maxiter"
         assert summary["success"] is result.success
         assert summary["message"] == result.message
         assert summary["nfev"] == result.evaluations
@@ -249,16 +250,17 @@ class TestCalibration:
         assert "CALIBRATION" in document, "a legacy configuration stays legacy"
 
     @pytest.mark.unit
-    def test_station_metrics_follow_the_optimizer_winner_when_objectives_tie(
-        self, dataset, monkeypatch
+    @pytest.mark.parametrize("probe_objective", [1.0, 0.5], ids=["tie", "rejected-polish-probe"])
+    def test_station_metrics_follow_the_optimizer_winner(
+        self, dataset, monkeypatch, probe_objective
     ):
-        def tied_search(function, search_bounds, **kwargs):
+        def search(function, search_bounds, **kwargs):
             context = function.keywords["context"]
             members = kwargs["init"][:2]
             for index, member in enumerate(members):
                 record = {
                     "parameters": context.space.to_parameters(member),
-                    "objective": 1.0,
+                    "objective": probe_objective if index == 0 else 1.0,
                     "nse": 0.99,
                     "station_metrics": {"1": {"pairs": 3, "rmse": index + 1.0}},
                 }
@@ -273,7 +275,7 @@ class TestCalibration:
                 population=members,
             )
 
-        monkeypatch.setattr(scipy_optimize, "differential_evolution", tied_search)
+        monkeypatch.setattr(scipy_optimize, "differential_evolution", search)
         result = dataset.calibrate()
 
         assert result.best_parameters["alpha"] == INIT[1, 0]
@@ -454,17 +456,17 @@ class TestProcessTopology:
         assert executor.built_with["max_workers"] == 2
         assert executor.built_with["max_tasks_per_child"] == 1
         assert executor.built_with["mp_context"].get_start_method() == "spawn"
-        # The pool is closed even though the search raised, and the map of that
-        # very pool is what the search was told to evaluate with.
+        # The pool is also closed when the optimizer raises.
         assert executor.shutdowns == 1
-        assert broken_search["workers"].__self__ is executor
         assert multiprocessing.active_children() == []
 
     @pytest.mark.unit
     def test_the_search_is_given_the_documented_arguments(self, dataset, broken_search):
         with pytest.raises(RuntimeError, match="the search broke"):
-            dataset.calibrate()
+            dataset.calibrate(tol=0.03, atol=1.5)
 
+        assert broken_search["tol"] == 0.03
+        assert broken_search["atol"] == 1.5
         assert broken_search["bounds"] == bounds()
         assert broken_search["strategy"] == "best1exp"
         assert broken_search["maxiter"] == 1
@@ -508,7 +510,7 @@ class TestProgress:
         ) == {"intermediate_result"}
 
     @pytest.mark.unit
-    def test_the_first_generation_checkpoints_evaluations_before_the_search_returns(
+    def test_each_generation_checkpoints_all_evaluations_before_the_search_returns(
         self, dataset, monkeypatch
     ):
         table = dataset.run_dir / "evaluations.csv"
@@ -516,31 +518,49 @@ class TestProgress:
         def search(function, search_bounds, **kwargs):
             context = function.keywords["context"]
             directory = Path(context.evaluations_dir)
-            for index, objective in ((1, 3.0), (0, 1.0)):
+            callback = kwargs["callback"]
+
+            def write_member(index):
                 record = {
                     "id": f"candidate-{index}",
                     "parameters": context.space.to_parameters(INIT[index]),
-                    "objective": objective,
+                    "objective": float(index + 1),
                     "nse": 0.75,
                 }
                 (directory / f"{index}.json").write_text(json.dumps(record), encoding="utf8")
 
-            stop = kwargs["callback"](
-                intermediate_result=scipy_optimize.OptimizeResult(nit=1, fun=1.0)
-            )
-            assert stop is False
-
-            rows = read_evaluations(table)
-            assert [(row["id"], float(row["objective"])) for row in rows] == [
-                ("candidate-0", 1.0),
-                ("candidate-1", 3.0),
-            ]
-            assert [float(row["alpha"]) for row in rows] == INIT[:2, 0].tolist()
+            write_member(1)
+            callback.initial_population([2.0])
+            for generation, index in enumerate([0, 2], start=1):
+                write_member(index)
+                callback.batch_size = 1
+                assert not callback(scipy_optimize.OptimizeResult(nit=generation, fun=1.0))
+                rows = read_evaluations(table)
+                indices = sorted(range(generation + 1), key=lambda i: INIT[i, 0])
+                assert [row["id"] for row in rows] == [f"candidate-{i}" for i in indices]
+                assert [float(row["alpha"]) for row in rows] == INIT[indices, 0].tolist()
             raise KeyboardInterrupt
 
         monkeypatch.setattr(scipy_optimize, "differential_evolution", search)
         with pytest.raises(KeyboardInterrupt):
             dataset.calibrate()
+
+    @pytest.mark.unit
+    def test_retrying_an_older_record_does_not_count_its_error_in_this_generation(
+        self, tmp_path, progress_log
+    ):
+        table = tmp_path / "evaluations.csv"
+        callback = _Progress(tmp_path, table)
+        initial = tmp_path / "initial.json"
+        initial.write_text("{")
+        callback.initial_population([INADMISSIBLE_OBJECTIVE])
+
+        initial.write_text(json.dumps({"id": "initial", "error": "initial failure"}))
+        (tmp_path / "current.json").write_text(json.dumps({"id": "current", "error": None}))
+        callback.batch_size = 1
+        assert not callback(scipy_optimize.OptimizeResult(nit=1, fun=1.0))
+        assert [row["id"] for row in read_evaluations(table)] == ["current", "initial"]
+        assert "2 evaluation(s) recorded, 0 failed this generation" in progress_log.text
 
     @pytest.mark.unit
     def test_a_failed_evaluations_update_preserves_the_previous_checkpoint(
@@ -620,47 +640,180 @@ class TestProgress:
         assert [row["id"] for row in read_evaluations(table)] == ["published"]
 
     @pytest.mark.unit
-    def test_the_callback_logs_the_generation_and_lets_the_search_go_on(
-        self, tmp_path, progress_log, capfd
+    def test_generation_lines_report_batch_failures_and_time_between_lines(
+        self, tmp_path, progress_log, monkeypatch
     ):
-        evaluations = tmp_path / "evaluations"
-        evaluations.mkdir()
-        (evaluations / "one.json").write_text("{}", encoding="utf8")
-        callback = _Progress(evaluations, tmp_path / "evaluations.csv")
+        callback = _Progress(tmp_path, tmp_path / "evaluations.csv", previous_line=10.0)
+        times = iter([12.0, 15.5])
+        monkeypatch.setattr(runner.time, "monotonic", lambda: next(times))
+        for name, error in [("a", "model failed"), ("b", "inadmissible"), ("c", None)]:
+            (tmp_path / f"{name}.json").write_text(json.dumps({"error": error}))
 
-        stop = callback(scipy_optimize.OptimizeResult(fun=12.5, nit=3))
-
-        assert stop is False, "the callback never halts the search"
-        assert callback.generations == 3
-        assert "Generation 3" in progress_log.text
-        assert "12.5" in progress_log.text
-        assert "1 evaluation" in progress_log.text
-        # A record without an objective is not the best one; a callback that
-        # read it as a candidate would end the search it is only watching.
-        assert "best NSE n/a" in progress_log.text
-        assert capfd.readouterr().out == "", "the library logs, it does not print"
+        assert not callback(scipy_optimize.OptimizeResult(nit=1, fun=objective(0.75)))
+        assert (
+            "best NSE 0.750000, 3 evaluation(s) recorded, 1 failed this generation, 2.00 s"
+            in progress_log.text
+        )
+        assert not callback(scipy_optimize.OptimizeResult(nit=2, fun=objective(0.75)))
+        assert "3 evaluation(s) recorded, 0 failed this generation, 3.50 s" in progress_log.text
 
     @pytest.mark.unit
-    def test_the_generation_line_carries_the_best_efficiency_of_the_records(
+    @pytest.mark.parametrize(
+        ("initial", "nse", "threshold", "expected_stop"),
+        [
+            (0.378, 0.503, 0.125, False),
+            (-0.767, -0.718, 0.049, False),
+            (0.378, 0.502999, 0.125, True),
+            (0.5, 0.500000000000001, 2e-15, True),
+            (0.378, 0.378, 1e-20, True),
+        ],
+    )
+    def test_stall_threshold_at_floating_point_precision(
+        self, tmp_path, initial, nse, threshold, expected_stop
+    ):
+        callback = _Progress(
+            tmp_path,
+            tmp_path / "evaluations.csv",
+            stall_generations=1,
+            stall_min_delta_nse=threshold,
+        )
+        callback.initial_population([objective(initial)])
+
+        assert callback(scipy_optimize.OptimizeResult(nit=1, fun=objective(nse))) is expected_stop
+
+    @pytest.mark.unit
+    def test_gain_is_measured_over_the_whole_sliding_window(self, tmp_path):
+        callback = _Progress(
+            tmp_path, tmp_path / "evaluations.csv", stall_generations=2, stall_min_delta_nse=0.125
+        )
+        callback.initial_population([objective(0.5)])
+        stops = [
+            callback(scipy_optimize.OptimizeResult(nit=i, fun=objective(nse)))
+            for i, nse in enumerate([0.5625, 0.625, 0.6875, 0.6875], start=1)
+        ]
+        assert stops == [False, False, False, True]
+
+    @pytest.mark.unit
+    def test_empty_and_inadmissible_batches_do_not_trigger_model_failure(
         self, tmp_path, progress_log
     ):
-        evaluations = tmp_path / "evaluations"
-        evaluations.mkdir()
-        for name, objective_value, nse in (("a", 4.0, 0.25), ("b", 1.0, 0.75)):
-            (evaluations / f"{name}.json").write_text(
-                json.dumps({"id": name, "objective": objective_value, "nse": nse, "error": None}),
-                encoding="utf8",
+        callback = _Progress(tmp_path, tmp_path / "evaluations.csv", stall_generations=1)
+        callback.initial_population([])
+        (tmp_path / "rejected.json").write_text(json.dumps({"error": "inadmissible"}))
+        callback.batch_size = 1
+        assert not callback(scipy_optimize.OptimizeResult(nit=1, fun=INADMISSIBLE_OBJECTIVE))
+        assert "best NSE n/a" in progress_log.text
+        assert "0 failed this generation" in progress_log.text
+
+
+class TestStopping:
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("success", "nit", "maxcv", "expected"),
+        [(False, 0, 0, "error"), (False, 1, 0.1, "error"), (True, 1, 0, "converged")],
+    )
+    def test_optimizer_status_at_and_before_the_limit(
+        self, dataset, monkeypatch, success, nit, maxcv, expected
+    ):
+        def search(function, search_bounds, **kwargs):
+            member = kwargs["x0"]
+            value = function(member)
+            winner = member.copy()
+            if maxcv:
+                winner[2:4] = (0.6, 0.5)
+            return scipy_optimize.OptimizeResult(
+                x=winner,
+                fun=np.inf if maxcv else value,
+                success=success,
+                nit=nit,
+                maxcv=maxcv,
+                message="optimizer status",
+                nfev=1,
+                population=kwargs["init"],
             )
 
-        _Progress(evaluations, tmp_path / "evaluations.csv")(
-            scipy_optimize.OptimizeResult(fun=1.0, nit=2)
+        monkeypatch.setattr(scipy_optimize, "differential_evolution", search)
+        result = dataset.calibrate(maxiter=1)
+        summary = json.loads(result.result_json.read_text())
+        assert summary["termination"] == expected
+        assert summary["success"] is success
+        assert summary["message"] == "optimizer status"
+        assert summary["best_parameters"] == pytest.approx(dataset.parameters)
+        assert summary["best_objective"] == float(
+            read_evaluations(result.evaluations_csv)[0]["objective"]
         )
 
-        # SciPy reports the objective; the efficiency behind it is read from
-        # the records, which is where the workers write it.
-        assert "Generation 2" in progress_log.text
-        assert "best NSE 0.750000" in progress_log.text
-        assert "2 evaluation(s) recorded" in progress_log.text
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("window", "delta", "atol", "reason", "generations", "success"),
+        [(2, 0.001, 0, "stalled", 2, False), (0, -1, 1e25, "converged", 1, True)],
+    )
+    def test_search_records_the_stopping_reason(
+        self, dataset, window, delta, atol, reason, generations, success
+    ):
+        result = dataset.calibrate(
+            init="sobol",
+            fixed={"w_1": 0.2, "w_2": 0.2},
+            popsize=1,
+            maxiter=10,
+            tol=0,
+            atol=atol,
+            stall_generations=window,
+            stall_min_delta_nse=delta,
+        )
+        summary = json.loads(result.result_json.read_text())
+        assert summary["termination"] == reason
+        assert summary["success"] is result.success is success
+        assert summary["nit"] == generations
+        assert summary["settings"]["stall_generations"] == window
+        assert summary["settings"]["stall_min_delta_nse"] == 0.001
+        assert summary["settings"]["tol"] == 0
+        assert summary["settings"]["atol"] == atol
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("polishing", [False, True], ids=["failed-generation", "failed-polish"])
+    def test_failures_after_a_usable_initial_population(self, dataset, monkeypatch, polishing):
+        count = 0
+
+        def evaluate(vector, *, context):
+            nonlocal count
+            count += 1
+            nse = count / 10 if count <= 8 else None
+            value = objective(nse) if nse is not None else INADMISSIBLE_OBJECTIVE
+            _write_record(
+                context,
+                "",
+                context.space.to_parameters(vector),
+                nse,
+                {},
+                value,
+                0,
+                None if nse is not None else "model failed",
+            )
+            return value
+
+        # A single thread keeps the injected objective deterministic. SciPy still calls
+        # the real map and callback, including its singleton map calls during polishing.
+        monkeypatch.setattr(runner, "_pool", lambda _: ThreadPoolExecutor(max_workers=1))
+        monkeypatch.setattr(runner, "evaluate", evaluate)
+        settings = dict(init="sobol", fixed={"w_1": 0.2, "w_2": 0.2}, popsize=1)
+        if polishing:
+            dataset.calibrate(maxiter=0, polish=True, **settings)
+        else:
+            with pytest.raises(
+                CalibrationError, match="Every evaluation of generation 1 failed.*model failed"
+            ):
+                dataset.calibrate(maxiter=5, **settings)
+
+        summary = json.loads((dataset.run_dir / "result.json").read_text())
+        assert summary["termination"] == ("maxiter" if polishing else "error")
+        assert summary["best_nse"] == 0.8
+        assert summary["nfev"] == count
+        assert ("best_series" in summary["artifacts"]) is polishing
+        if polishing:
+            assert count > 8
+        else:
+            assert count == 16
 
 
 class TestReproducibility:
@@ -920,12 +1073,12 @@ class TestFailures:
         with pytest.raises(CalibrationError, match="Nash-Sutcliffe") as failure:
             dataset.calibrate(observed=gaps, maxiter=1)
 
-        # The search ran: what is reported is the summary of the finished run,
-        # carrying the first error a worker recorded, not a refusal of the parent.
+        # The error comes from the failed initial population.
         assert "Every evaluation of the calibration failed" in str(failure.value)
 
         rows = read_evaluations(dataset.run_dir / "evaluations.csv")
-        assert rows, "the table of the evaluations is written even when every one failed"
+        assert len(rows) == len(INIT), "a whole failed initial population stops before generation 1"
+        assert not (dataset.run_dir / "result.json").exists()
         assert all(row["error"] for row in rows)
         assert all(row["nse"] == "" for row in rows)
 
@@ -1688,7 +1841,7 @@ class TestInterruptedSearch:
                 f"The evaluations made so far are in {dataset.run_dir / 'evaluations'}."
                 in caplog.text
             )
-        assert summary["termination"] == ("interrupted" if interrupted else "finished")
+        assert summary["termination"] == ("interrupted" if interrupted else "maxiter")
         assert summary["nfev"] == len(list((dataset.run_dir / "evaluations").glob("*.json")))
         assert Path(summary["artifacts"]["stations_csv"]).is_file()
         assert Path(summary["artifacts"]["calibrated_config"]).is_file()
@@ -1742,7 +1895,7 @@ class TestInterruptedSearch:
             dataset.calibrate()
 
         summary = json.loads(result.read_text())
-        assert summary["termination"] == "finished"
+        assert summary["termination"] == "maxiter"
         assert "best_series" not in summary["artifacts"]
         assert all(Path(path).is_file() for path in summary["artifacts"].values())
         assert not (dataset.run_dir / "best_arn.csv").exists()
