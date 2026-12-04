@@ -34,6 +34,13 @@ mask bands. To exclude a cell that only a mask marks as missing, first write
 into it a value that the band declares as no-data. ``krige`` uses only the
 grid of its clone, not its cell values.
 
+These commands also read the stored values without applying the band's scale
+or offset. Unpack a band that has them first, for example with
+``gdal_translate -unscale -ot Float32 -a_nodata nan wind.tif wind_unscaled.tif``.
+GDAL then writes the source no-data cells as NaN. Declaring NaN as the new
+no-data value keeps a valid cell that unpacks to the old no-data value, such
+as a calm wind cell, from becoming missing.
+
 info
 ----
 
@@ -175,12 +182,13 @@ the clone has no CRS.
 
 The command writes one scalar PCRaster map per step, such as
 :file:`rain/prec0000.001`. By default it processes every step in the file.
-Use ``--steps`` to take the first *N* steps, up to the number available, and
-``--first-step`` to change the starting number in the output names. The
-supported variogram models are ``spherical`` (the default), ``exponential``,
-and ``gaussian``. For a Gaussian model, RUBEM passes seven eighths of the
-range fitted by scikit-gstat to PyKrige so interpolation uses the fitted
-curve. The two libraries use the same range for spherical and exponential
+Use ``--steps`` to take only the first *N* steps. A value of *N* larger than
+the number of steps in the file is rejected. Use ``--first-step`` to change
+the starting number in the output names. The supported variogram models are
+``spherical`` (the default), ``exponential``, and ``gaussian``. For a
+Gaussian model, RUBEM passes seven eighths of the range fitted by
+scikit-gstat to PyKrige so interpolation uses the fitted curve. The two
+libraries use the same range for spherical and exponential
 models. The default negative-value policy clamps negative results to zero.
 After applying the policy, the command rejects any valid output cell that
 equals the requested no-data value.
@@ -229,7 +237,8 @@ A cell missing from any input is missing in the output, with a warning.
 Supply coverage for the model clone to avoid missing-cell reports during a
 simulation. If any valid cell has a non-positive or non-finite result, the
 tool reports each offending member and aborts before writing any member.
-It also rejects a valid result that equals the output no-data value.
+In either output format, it also rejects a valid result that equals
+``--nodata``.
 Results above the maximum of the ``kp`` input range, 1 by default, are
 written with a warning.
 
