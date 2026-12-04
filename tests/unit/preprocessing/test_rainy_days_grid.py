@@ -179,6 +179,28 @@ def test_outputs_cannot_replace_clone_files_or_join_the_series(tmp_path, name, d
     assert not (tmp_path / "table.txt").exists()
 
 
+def test_outputs_cannot_replace_the_mask_of_a_vrt_clone_source(tmp_path):
+    # GetFileList() of a VRT names its sources but not their external masks.
+    with gdal.config_option("GDAL_TIFF_INTERNAL_MASK", "NO"):
+        source = raster(tmp_path / "source.tif", [[1, 1]])
+        with gdal.Open(str(source), gdal.GA_Update) as ds:
+            ds.GetRasterBand(1).CreateMaskBand(gdal.GMF_PER_DATASET)
+            ds.GetRasterBand(1).GetMaskBand().WriteArray(np.array([[255, 0]], dtype=np.uint8))
+    clone = tmp_path / "clone.vrt"
+    gdal.Translate(str(clone), str(source), format="VRT").Close()
+    mask = tmp_path / "source.tif.msk"
+    content = mask.read_bytes()
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    raster(daily / "2020-01-01.tif", [[1, 1]])
+
+    with pytest.raises(PreprocessingError, match="file of the clone"):
+        build_rainy_days(daily, tmp_path / "table.txt", clone=clone, inspection=mask)
+
+    assert mask.read_bytes() == content
+    assert not (tmp_path / "table.txt").exists()
+
+
 def test_outputs_cannot_replace_a_linked_daily_sidecar(tmp_path):
     clone = raster(tmp_path / "clone.tif", [[1, 1]])
     daily = tmp_path / "daily"

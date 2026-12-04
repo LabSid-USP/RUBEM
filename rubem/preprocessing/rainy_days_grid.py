@@ -62,19 +62,22 @@ def check_outputs_outside_inputs(
     """Reject outputs that would replace a clone file or join the daily raster series.
 
     The clone's files are those GDAL reads with it, such as an external mask or
-    an auxiliary metadata file. In the daily directory, an output may neither
-    be a GeoTIFF nor start with a date, as the rasters and their sidecars do.
+    an auxiliary metadata file, and for a VRT its sources and their own files.
+    In the daily directory, an output may neither be a GeoTIFF nor start with a
+    date, as the rasters and their sidecars do.
     """
+    from .alignment import _backing_files
+
     clone = as_path(clone)
     if not clone.is_file():
         raise FileNotFoundError(f"Raster not found: {clone}")
     gdal = _gdal()
     try:
-        dataset = gdal.OpenEx(str(clone), gdal.OF_RASTER)
+        # Report a clone that GDAL cannot open before any daily raster is read.
+        gdal.OpenEx(str(clone), gdal.OF_RASTER)
     except RuntimeError as e:
         raise PreprocessingError(f"{clone} cannot be opened as a raster: {e}") from e
-    clone_files = {Path(name).resolve() for name in dataset.GetFileList() or ()}
-    dataset = None
+    clone_files = _backing_files(clone)
     directory = as_path(directory).resolve()
     for output in (as_path(path).resolve() for path in outputs):
         if output in clone_files:

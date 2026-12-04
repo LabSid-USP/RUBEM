@@ -509,6 +509,6 @@ a dry day. ``--max-missing`` applies to each cell and month.
 For each calendar month, the cells with eligible years enter the mean with
 equal weight. The companion ``rainy_days_cells.csv`` summarizes each month
 with the number of active cells, the number of those with eligible years,
-and the mean, minimum and maximum of their rainy days. Neither output may replace a file of the clone, such as its
-external mask, or be written into the daily directory as a GeoTIFF or under
+and the mean, minimum and maximum of their rainy days. Neither output may replace a file GDAL reads with the clone,
+such as its external mask or the sources of a VRT clone, or be written into the daily directory as a GeoTIFF or under
 a name that starts with a date, as the rasters and their sidecar files do.
