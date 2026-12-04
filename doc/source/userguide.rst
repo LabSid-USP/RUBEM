@@ -1232,25 +1232,28 @@ Use ``-h`` or ``--help`` to get a brief description of each command and its argu
                                      or PCRaster TSS).  [required]
      -o, --run-dir <path>            Directory for the calibration artifacts.
                                      [required]
-     --resume                        Resume from the last completed generation
-                                     in the run directory.
+     --resume                        Resume from the last completed generation in
+                                     the run directory.
      --variable <str>                Output variable compared with the observed
                                      series.  [default: arn]
-     --spinup-steps <int range>      Leading time steps excluded from the NSE.
-                                     [default: 0; x>=0]
-     --maxiter <int range>           Total generation target. Defaults to 100
-                                     for a new search or the saved target on
-                                     resume.  [x>=1]
+     --efficiency <nse|kge|kge-prime>
+                                     Efficiency maximized across the selected
+                                     stations.  [default: nse]
+     --spinup-steps <int range>      Leading time steps excluded from the
+                                     efficiency.  [default: 0; x>=0]
+     --maxiter <int range>           Total generation target. Defaults to 100 for
+                                     a new search or the saved target on resume.
+                                     [x>=1]
      --tol <float range>             Relative tolerance of population energies.
                                      [default: 0.01; x>=0]
      --atol <float range>            Absolute tolerance of population energies.
                                      [default: 0.0; x>=0]
      --stall-generations <int range>
-                                     Generations over which to check NSE gain (0
-                                     disables).  [default: 0; x>=0]
-     --stall-min-delta-nse <float range>
-                                     Minimum best NSE gain over the stall window.
-                                     [default: 0.001; x>=0]
+                                     Generations over which to check efficiency
+                                     gain (0 disables).  [default: 0; x>=0]
+     --stall-min-delta, --stall-min-delta-nse <float range>
+                                     Minimum best efficiency gain over the stall
+                                     window.  [default: 0.001; x>=0]
      --popsize <int range>           Population multiplier of the search.
                                      [default: 15; x>=1]
      --seed <int>                    Search seed. Omit to draw a new seed or
@@ -1265,6 +1268,8 @@ Use ``-h`` or ``--help`` to get a brief description of each command and its argu
                                      NAME=VALUE.
      --stations <str>                Station ids of the objective, comma-
                                      separated (default: every shared station).
+     --allow-undefined-stations      Ignore selected stations whose observations
+                                     cannot be scored.
      --init <sobol|latinhypercube|halton|random>
                                      Initial population of the search.  [default:
                                      sobol]
@@ -1273,9 +1278,8 @@ Use ``-h`` or ``--help`` to get a brief description of each command and its argu
      --polish / --no-polish          Refine the best candidate with a local
                                      search.  [default: no-polish]
      --allow-blocking-problems       Search even if the input validation finds
-                                     blocking problems; they are logged as
-                                     errors instead of stopping the
-                                     calibration.
+                                     blocking problems; they are logged as errors
+                                     instead of stopping the calibration.
      -h, --help                      Show this message and exit.
 
 ``calibrate`` needs SciPy, which comes with ``pip install
@@ -1293,12 +1297,15 @@ which must be free of earlier provenance and evaluation records — unless
 the records of both parts are consolidated and the summary counts them both.
 ``--bound`` and ``--fix`` are repeatable, one parameter each; ``--stations`` names
 the gauges the objective averages, and the others are still measured and
-reported. ``--allow-blocking-problems`` is the counterpart of the option of
+reported. When the observations cannot support the chosen efficiency at a
+selected gauge, RUBEM names the gauge and the cause. Use
+``--allow-undefined-stations`` to fit the remaining gauges. At least one must be
+usable. ``--allow-blocking-problems`` is the counterpart of the option of
 ``run``: the inputs are validated once, before the search, and the option lets
 a configuration whose inputs carry blocking problems be searched on anyway.
 The search ends on SciPy's convergence test
 (``--tol``, ``--atol``), on the stall rule of ``--stall-generations`` and
-``--stall-min-delta-nse``, or at ``--maxiter``. It also stops if every
+``--stall-min-delta`` (``--stall-min-delta-nse`` is retained as an alias), or at ``--maxiter``. It also stops if every
 evaluation in the initial population or a later generation fails. A saved
 :file:`result.json` records the reason in ``termination``. For the objective,
 parameter bounds, derivation of ``w3``, evaluation budget, progress reports

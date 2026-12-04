@@ -23,13 +23,18 @@ class PopulationCheckpoint:
     members: np.ndarray
     settings: dict[str, Any]
     inputs: dict[str, Any]
-    nse_history: list[float]
+    efficiency_history: list[float]
     record_digests: dict[str, str]
     discarded_probes: list[str]
 
     @classmethod
     def read(
-        cls, path: Path, space: DecisionSpace, provenance_digest: str
+        cls,
+        path: Path,
+        space: DecisionSpace,
+        provenance_digest: str,
+        *,
+        legacy_ignored_stations: bool = False,
     ) -> "PopulationCheckpoint":
         """Reject incomplete checkpoints before SciPy can clip or replace their members."""
         try:
@@ -57,7 +62,12 @@ class PopulationCheckpoint:
                 energy is not None and not math.isfinite(energy) for energy in energies
             ):
                 raise ValueError("invalid population energies")
-            history = document["nse_history"]
+            # Checkpoints predating selectable efficiencies always optimized NSE.
+            settings.setdefault("efficiency", "nse")
+            # Older runs implicitly omitted observation-defined gaps in the objective.
+            # Preflight requires explicit consent to continue such a run today.
+            settings.setdefault("allow_undefined_stations", legacy_ignored_stations)
+            history = document[f"{settings['efficiency']}_history"]
             if len(history) > settings["stall_generations"] or not all(map(math.isfinite, history)):
                 raise ValueError("invalid stall history")
             digests = document["record_digests"]
