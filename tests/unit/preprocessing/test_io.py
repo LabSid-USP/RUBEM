@@ -114,6 +114,24 @@ class TestReadWrite:
         np.testing.assert_array_equal(decoded.mask(), [[True, True, False, False]])
 
     @pytest.mark.unit
+    def test_physical_values_mask_the_cells_gdal_masks_as_nodata(self, tmp_path):
+        # GDAL's no-data mask also covers float readings within its tolerance of
+        # the no-data value, such as the float32 neighbors of 1.
+        from osgeo import gdal
+
+        one = np.float32(1)
+        near = [np.nextafter(one, np.float32(0)), one, np.nextafter(one, np.float32(2))]
+        path = write_geotiff(
+            tmp_path / "rain.tif", np.array([[*near, 2]], dtype=np.float32), TRANSFORM, nodata=1
+        )
+        with gdal.Open(str(path)) as ds:
+            gdal_mask = ds.GetRasterBand(1).GetMaskBand().ReadAsArray()
+        assert gdal_mask.tolist() == [[0, 0, 0, 255]]
+
+        decoded = read_raster(path, physical_values=True)
+        np.testing.assert_array_equal(decoded.array, [[np.nan, np.nan, np.nan, 2]])
+
+    @pytest.mark.unit
     @pytest.mark.parametrize(
         "scale, offset",
         [(0.0, None), (float("nan"), None), (float("inf"), None), (1.0, float("-inf"))],

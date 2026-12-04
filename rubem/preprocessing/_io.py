@@ -137,7 +137,8 @@ def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False
     """Read one band of a GDAL-readable raster and close it.
 
     With ``physical_values``, require a single-band raster, apply its scale and
-    offset, and represent no-data and masked cells as NaN.
+    offset, and represent no-data cells and the cells GDAL's mask band marks
+    invalid as NaN.
 
     :raises FileNotFoundError: If the file does not exist.
     :raises PreprocessingError: If the raster cannot be opened or has no such band,
@@ -171,7 +172,10 @@ def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False
             values = array.astype(np.float64)
             if nodata is not None:
                 values[array == nodata] = np.nan
-            if raster_band.GetMaskFlags() not in (gdal.GMF_ALL_VALID, gdal.GMF_NODATA):
+            # The mask band holds the cells of a mask or alpha band or, without one,
+            # the no-data cells as GDAL finds them, which include floating-point
+            # readings within its tolerance of the no-data value.
+            if raster_band.GetMaskFlags() != gdal.GMF_ALL_VALID:
                 values[raster_band.GetMaskBand().ReadAsArray() == 0] = np.nan
             scale, offset = raster_band.GetScale(), raster_band.GetOffset()
             # A zero or non-finite scale, or a non-finite offset, would turn every
