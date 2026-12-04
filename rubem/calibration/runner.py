@@ -237,7 +237,8 @@ class CalibrationSettings:
 
     :param polish: Whether a local search refines the best candidate. ``False``:
         the local search would spend model runs on gradients the objective, a
-        simulation read from a table, does not provide reliably.
+        simulation read from a table, does not provide reliably. A KGE search
+        of both weights cannot be polished; see :func:`calibrate`.
     :type polish: bool
 
     :param bounds: The ``(minimum, maximum)`` range to search a parameter in, by
@@ -599,7 +600,8 @@ def calibrate(
     :raises CalibrationError: If SciPy is not installed, if the configuration
         cannot be calibrated as asked, if the observed series shares no time
         step or no station with what the configuration will sample, if the
-        station selection names none of those stations, if the temporary or
+        station selection names none of those stations, if polishing is
+        asked of a KGE search of both weights, if the temporary or
         evaluation directory cannot be created, if a worker process
         died before finishing its evaluation, or if every evaluation of the initial
         population or a later generation failed. If the search raises, the runner
@@ -662,6 +664,26 @@ def _calibrate(
     _check_stations(settings.stations)
     space = decision_space(fixed=settings.fixed, bounds=settings.bounds)
     _check_search_settings(settings, space)
+    # A search with at most one free weight has no constraint to hand over: the
+    # sum of the weights is then a bound of the decision space, and SciPy takes
+    # a different code path for a constrained search, so the argument is left
+    # out instead of being passed as ``None``.
+    constraint = space.weights_constraint()
+    if settings.polish and settings.efficiency != Efficiency.nse and constraint is not None:
+        # SciPy polishes a constrained search with trust-constr, which raises on the
+        # infinite cost of a failed or inadmissible KGE evaluation. A resume must keep
+        # the free parameters of its checkpoint, so fixing a weight needs a new search.
+        remedy = (
+            "Resume without --polish; to polish, start a new search in an empty run "
+            "directory with w_1 or w_2 fixed by --fix."
+            if settings.resume
+            else "Omit --polish, or fix w_1 or w_2 with --fix."
+        )
+        raise CalibrationError(
+            f"A {settings.efficiency} search of both weights cannot be polished: "
+            "trust-constr, the local search SciPy uses under their constraint, cannot "
+            f"handle the infinite cost of a failed evaluation. {remedy}"
+        )
 
     config_file = as_path(config_path).absolute()
     # A resume recognizes the inputs by these digests. Each file is hashed before
@@ -915,11 +937,6 @@ def _calibrate(
     if warning:
         logger.warning(warning)
 
-    # A search with at most one free weight has no constraint to hand over: the
-    # sum of the weights is then a bound of the decision space, and SciPy takes
-    # a different code path for a constrained search, so the argument is left
-    # out instead of being passed as ``None``.
-    constraint = space.weights_constraint()
     callback = _Progress(
         evaluations_dir,
         evaluations_csv,

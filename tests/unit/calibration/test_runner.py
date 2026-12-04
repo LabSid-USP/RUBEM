@@ -1584,6 +1584,56 @@ class TestSettings:
         assert seen["allow_blocking_problems"] is allowed
         assert seen["validate_input"] is True
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize("efficiency", ["kge", "kge-prime"])
+    @pytest.mark.parametrize(
+        ("resume", "remedy"),
+        [
+            (False, "Omit --polish, or fix w_1 or w_2 with --fix"),
+            (True, "Resume without --polish; to polish, start a new search in an empty run"),
+        ],
+        ids=["fresh", "resume"],
+    )
+    def test_a_kge_search_of_both_weights_is_not_polished(
+        self, dataset, monkeypatch, efficiency, resume, remedy
+    ):
+        # SciPy polishes a constrained search with trust-constr, which raises on the
+        # infinite cost of a failed KGE evaluation once the whole search has run.
+        def unreachable(*_args, **_keywords):
+            raise AssertionError("the configuration was loaded")
+
+        monkeypatch.setattr(Model, "from_file", staticmethod(unreachable))
+
+        with pytest.raises(CalibrationError, match=f"cannot be polished: .*{remedy}"):
+            dataset.calibrate(efficiency=efficiency, polish=True, resume=resume)
+        assert not dataset.run_dir.exists()
+
+    @pytest.mark.unit
+    def test_a_kge_search_with_a_fixed_weight_polishes_past_failed_probes(
+        self, dataset, monkeypatch
+    ):
+        # Without the weight constraint SciPy polishes with L-BFGS-B, which backs off
+        # from an infinite cost instead of raising.
+        alphas = []
+
+        def run_and_evaluate(_context, parameters, _output_dir):
+            alphas.append(parameters["alpha"])
+            if parameters["alpha"] > 5.0:
+                raise RuntimeError("model failed")
+            return 1.0 - abs(parameters["alpha"] - 5.0) / 10.0, {}
+
+        monkeypatch.setattr(runner, "_pool", lambda _: ThreadPoolExecutor(max_workers=1))
+        monkeypatch.setattr("rubem.calibration._worker._run_and_evaluate", run_and_evaluate)
+        settings = dict(efficiency="kge", init="sobol", popsize=1, fixed={"w_1": 0.3})
+        result = dataset.calibrate(maxiter=0, polish=True, **settings)
+
+        summary = json.loads((dataset.run_dir / "result.json").read_text())
+        population = _population_size(dataset.settings(**settings), len(FREE_PARAMETERS) - 1)
+        assert any(alpha > 5.0 for alpha in alphas[population:])
+        assert summary["termination"] == "maxiter"
+        assert "best_series" in summary["artifacts"]
+        assert 4.5 <= result.best_parameters["alpha"] <= 5.0
+
 
 @pytest.fixture(scope="class")
 def calibrated_v1(tmp_path_factory):

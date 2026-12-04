@@ -388,7 +388,8 @@ method and are fixed.
 
 ``--polish`` / ``--no-polish`` (default ``--no-polish``)
    Whether the best candidate is refined by a local search once the last
-   generation is over; see `Polishing`_.
+   generation is over; see `Polishing`_. A KGE search of both weights cannot be
+   polished.
 
 ``mutation=(0.5, 1.0)``
    A pair, not a number: the mutation constant is drawn anew for every
@@ -457,7 +458,11 @@ Polishing is **off by default**, and on request with ``--polish``. When it is
 on, the best candidate of the last generation is handed to a local search
 (L-BFGS-B, or trust-constr when both weights are searched and the linear
 constraint is therefore present), which keeps the result only if it improves
-the objective.
+the objective. With ``--efficiency kge`` or ``kge-prime``, a failed or
+inadmissible evaluation costs infinity, which trust-constr cannot handle, so a
+KGE search of both weights is refused with ``--polish`` before anything is
+written. Fix ``w_1`` or ``w_2`` with ``--fix`` to polish a KGE search with
+L-BFGS-B.
 
 The reason not to pay for it by default is the price of a gradient here. The
 local search has no derivatives to work from, so it estimates them by finite
