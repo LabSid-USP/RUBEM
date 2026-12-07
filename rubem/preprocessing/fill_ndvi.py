@@ -2,9 +2,9 @@
 
 import csv
 import logging
+import os
 import re
 from bisect import bisect_right
-from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
@@ -28,7 +28,6 @@ from ._io import (
     RasterData,
     _gdal,
     check_same_geometry,
-    natural_sorted,
     read_raster,
     write_geotiff,
     write_manifest,
@@ -36,9 +35,6 @@ from ._io import (
 from ._ndvi_statistics import fill_plan, month_statistics
 
 progress = logging.getLogger("rubem.progress")
-
-# Files named in an error about a missing series member.
-_LISTED_FILES = 10
 
 
 @dataclass(frozen=True)
@@ -68,8 +64,9 @@ def _members(directory: Path, prefix: str, *, annual: bool = False) -> dict[int,
         if maps and maps.fullmatch(path.name):
             digits = path.name[len(prefix) :].replace(".", "")
             raster_format = "PCRaster"
-        elif (tiffs and tiffs.fullmatch(path.name)) or (
-            annual_tiff and annual_tiff.fullmatch(path.name)
+        elif is_geotiff(path) and (
+            (tiffs and tiffs.fullmatch(path.name))
+            or (annual_tiff and annual_tiff.fullmatch(path.name))
         ):
             digits = path.stem[len(prefix) :]
             raster_format = "GeoTIFF"
@@ -90,7 +87,7 @@ def _members(directory: Path, prefix: str, *, annual: bool = False) -> dict[int,
 def _missing_member(
     what: str, directory: Path, prefix: str, key: int, members: dict[int, Path], *, annual: bool
 ) -> PreprocessingError:
-    """Name the file that would hold a missing member and the files that start with the prefix.
+    """Name the file that would hold a missing member and list the files that start with the prefix.
 
     Only the names :func:`_members` recognizes are given, in the format of the
     members already found; other names are not accepted.
@@ -98,33 +95,40 @@ def _missing_member(
     known = next(iter(members.values()), None)
     geotiff = None if known is None else is_geotiff(known)
     expected = []
+    reason = ""
     if geotiff is not True and len(prefix) < RASTER_SERIES_BASENAME_LENGTH:
-        with suppress(ValueError):
+        try:
             expected.append(raster_series_filename(prefix, key))
+        except ValueError as error:
+            reason = str(error)
     if geotiff is not False:
         if not annual or len(prefix) < OUTPUT_RASTER_NAME_LENGTH:
-            with suppress(ValueError):
+            try:
                 expected.append(output_raster_filename(prefix, key, "tif"))
+            except ValueError as error:
+                reason = reason or str(error)
         if annual:
             expected.append(f"{prefix}{key:04d}.tif")
-    message = f"Missing {what}"
+    # A six-character annual prefix gives the same GeoTIFF name in both patterns.
+    expected = list(dict.fromkeys(expected))
     if expected:
         names = expected[-1]
         if len(expected) > 1:
             names = f"{', '.join(expected[:-1])} or {names}"
-        message += f": expected {names} in {directory}"
-    folded = prefix.casefold()
-    found = [
-        path.name
-        for path in natural_sorted(directory.iterdir())
-        if path.is_file() and path.name.casefold().startswith(folded)
-    ]
+        message = f"Missing {what}: expected {names} in {directory}."
+    else:
+        message = f"Missing {what} in {directory}: {reason}"
+    # Match the prefix as _members does, case-insensitively.
+    starts = re.compile(re.escape(prefix), re.IGNORECASE)
+    found = sorted(
+        (path.name for path in directory.iterdir() if path.is_file() and starts.match(path.name)),
+        key=lambda name: (name.casefold(), name),
+    )
     if not found:
-        return PreprocessingError(f"{message}. No file there starts with '{prefix}'.")
-    listed = ", ".join(found[:_LISTED_FILES])
-    if len(found) > _LISTED_FILES:
-        listed += f" and {len(found) - _LISTED_FILES} more"
-    return PreprocessingError(f"{message}. Files there that start with '{prefix}': {listed}.")
+        return PreprocessingError(f"{message} No file there starts with '{prefix}'.")
+    return PreprocessingError(
+        f"{message} Files there that start with '{prefix}': {', '.join(found)}."
+    )
 
 
 def _read_months(months: list[_Month], clone: RasterData):
@@ -133,12 +137,12 @@ def _read_months(months: list[_Month], clone: RasterData):
     previous = None
     for month in months:
         if month.cover != previous:
-            cover = read_raster(month.cover)
+            cover = read_raster(month.cover, apply_mask_band=True)
             check_same_geometry(reference, cover, "Land cover")
             if not reference.projection and cover.projection:
                 reference = replace(clone, projection=cover.projection)
             previous = month.cover
-        ndvi = read_raster(month.ndvi)
+        ndvi = read_raster(month.ndvi, apply_mask_band=True)
         check_same_geometry(reference, ndvi, "NDVI")
         if not reference.projection and ndvi.projection:
             reference = replace(clone, projection=ndvi.projection)
@@ -244,6 +248,12 @@ def fill_ndvi(
         raise PreprocessingError("Steps must satisfy 1 <= first step <= last step.")
     if land_cover_mode not in {"annual", "steps"}:
         raise PreprocessingError("Land cover mode must be annual or steps.")
+    for label, value in (("NDVI", prefix), ("Land cover", land_cover_prefix)):
+        if not value or any(sep in value for sep in {"/", "\\", os.sep}):
+            raise PreprocessingError(
+                f"{label} prefix {value!r} must be the nonempty start of a file name, "
+                "without a path separator."
+            )
     start = date(start_year, start_month, 1)
     destination = as_path(output_dir)
     if destination.exists() or destination.is_symlink():

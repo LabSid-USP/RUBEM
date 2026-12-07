@@ -56,6 +56,27 @@ class TestReadWrite:
         assert not target.exists()
 
     @pytest.mark.unit
+    def test_mask_band_is_applied_only_on_request(self, tmp_path):
+        from osgeo import gdal
+
+        ensure_gdal_drivers()
+        target = write_geotiff(
+            tmp_path / "masked.tif",
+            np.array([[1.0, 2.0, -99.0]], np.float32),
+            TRANSFORM,
+            nodata=-99,
+        )
+        dataset = gdal.Open(str(target), gdal.GA_Update)
+        dataset.GetRasterBand(1).CreateMaskBand(gdal.GMF_PER_DATASET)
+        dataset.GetRasterBand(1).GetMaskBand().WriteArray(np.array([[255, 0, 255]], np.uint8))
+        dataset = None
+
+        np.testing.assert_array_equal(read_raster(target).mask(), [[True, True, False]])
+        masked = read_raster(target, apply_mask_band=True)
+        np.testing.assert_array_equal(masked.array, [[1.0, 2.0, -99.0]])
+        np.testing.assert_array_equal(masked.mask(), [[True, False, False]])
+
+    @pytest.mark.unit
     def test_64_bit_geotiff_keeps_an_exact_integer_no_data_value(self, tmp_path):
         ensure_gdal_drivers()
         sentinel = 2**62 + 1

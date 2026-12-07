@@ -59,13 +59,13 @@ def test_uses_effective_cover_at_a_year_boundary(tmp_path, mode, cover_numbers):
         assert data.projection == read_raster(path).projection
         assert data.geotransform == TRANSFORM
     assert december.read_bytes() == original
-    with (out / "summary.csv").open(newline="") as stream:
+    with (out / "summary.csv").open(newline="", encoding="utf-8") as stream:
         assert list(csv.reader(stream)) == [
             ["step", "class", "criterion", "cells"],
             ["5", "1", "1", "1"],
             ["6", "1", "1", "1"],
         ]
-    with (out / "manifest.csv").open(newline="") as stream:
+    with (out / "manifest.csv").open(newline="", encoding="utf-8") as stream:
         assert list(csv.reader(stream)) == [
             ["source", "target"],
             [str(december), str(out / december.name)],
@@ -162,19 +162,95 @@ def test_names_only_the_format_of_the_members_found(tmp_path):
     )
 
 
-def test_missing_ndvi_member_lists_at_most_ten_prefixed_files(tmp_path):
+def test_missing_ndvi_member_lists_every_prefixed_file(tmp_path):
     ndvi_dir, cover_dir = series_dirs(tmp_path)
-    for month in range(12, 0, -1):
-        (ndvi_dir / f"ndvi_{month}.tif").touch()
+    for month in range(1, 14):
+        (ndvi_dir / f"ndvi_{month:02d}.tif").touch()
+    (ndvi_dir / "²").mkdir()  # str.isdigit() accepts it, int() does not.
+
+    with pytest.raises(PreprocessingError) as error:
+        fill_steps(ndvi_dir, cover_dir, 13, 13, "steps")
+
+    listed = ", ".join(f"ndvi_{month:02d}.tif" for month in range(1, 14))
+    assert str(error.value) == (
+        f"Missing NDVI raster for step 13: expected ndvi0000.013 or ndvi000013.tif in {ndvi_dir}. "
+        f"Files there that start with 'ndvi': {listed}."
+    )
+
+
+def test_a_suffix_that_only_folds_to_tif_is_not_a_member(tmp_path):
+    ndvi_dir, cover_dir = series_dirs(tmp_path)
+    (ndvi_dir / "ndvi000001.t\u0131f").touch()  # Dotless i: matched by IGNORECASE, not a .tif.
 
     with pytest.raises(PreprocessingError) as error:
         fill_steps(ndvi_dir, cover_dir, 1, 1, "steps")
 
-    listed = ", ".join(f"ndvi_{month}.tif" for month in range(1, 11))
     assert str(error.value) == (
         f"Missing NDVI raster for step 1: expected ndvi0000.001 or ndvi000001.tif in {ndvi_dir}. "
-        f"Files there that start with 'ndvi': {listed} and 2 more."
+        "Files there that start with 'ndvi': ndvi000001.t\u0131f."
     )
+
+
+def test_explains_a_step_the_prefix_leaves_no_digits_for(tmp_path):
+    ndvi_dir, cover_dir = series_dirs(tmp_path, 13)
+
+    with pytest.raises(PreprocessingError) as error:
+        fill_steps(ndvi_dir, cover_dir, 13, 13, "steps", cover_prefix="landcover")
+
+    assert str(error.value) == (
+        f"Missing land cover at or before step 13 in {cover_dir}: Time step 13 does not fit "
+        "the 1 digits left by the prefix 'landcover'. No file there starts with 'landcover'."
+    )
+
+
+def test_names_an_annual_file_once_when_two_patterns_coincide(tmp_path):
+    ndvi_dir, cover_dir = series_dirs(tmp_path, 1)
+
+    with pytest.raises(PreprocessingError) as error:
+        fill_steps(ndvi_dir, cover_dir, 1, 1, "annual", cover_prefix="canopy")
+
+    assert str(error.value).startswith(
+        f"Missing land cover for year 2020 (step 1): expected canopy02.020 or canopy2020.tif "
+        f"in {cover_dir}."
+    )
+
+
+@pytest.mark.parametrize("prefix", ["covers/annual", "covers\\annual", ""])
+def test_refuses_a_prefix_that_no_file_name_can_start_with(tmp_path, prefix):
+    ndvi_dir, cover_dir = series_dirs(tmp_path, 1)
+
+    with pytest.raises(PreprocessingError, match="Land cover prefix"):
+        fill_steps(ndvi_dir, cover_dir, 1, 1, "annual", cover_prefix=prefix)
+
+
+def masked_tiff(path, values, valid):
+    from osgeo import gdal
+
+    write_geotiff(path, np.array([values], np.float32), TRANSFORM, PROJECTION, nodata=-99)
+    dataset = gdal.Open(str(path), gdal.GA_Update)
+    band = dataset.GetRasterBand(1)
+    band.CreateMaskBand(gdal.GMF_PER_DATASET)
+    band.GetMaskBand().WriteArray(np.array([valid], np.uint8) * 255)
+    dataset = None
+    return path
+
+
+def test_cells_outside_the_gdal_mask_are_gaps(tmp_path):
+    ndvi_dir, cover_dir = series_dirs(tmp_path)
+    cover = masked_tiff(
+        cover_dir / output_raster_filename("cob", 1, "tif"), [1, 1, 1, 1], [1, 1, 1, 0]
+    )
+    ndvi = masked_tiff(
+        ndvi_dir / output_raster_filename("ndvi", 1, "tif"), [0.25, 0.75, -99, -99], [1, 0, 0, 1]
+    )
+    (ndvi_dir / "clone.tif").write_bytes(cover.read_bytes())
+
+    fill_steps(ndvi_dir, cover_dir, 1, 1, "steps")
+
+    out = ndvi_dir / "filled"
+    np.testing.assert_array_equal(read_raster(out / ndvi.name).array, [[0.25, 0.25, 0.25, -99]])
+    with (out / "summary.csv").open(newline="", encoding="utf-8") as stream:
+        assert list(csv.reader(stream))[1:] == [["1", "1", "1", "2"]]
 
 
 def test_native_pcraster_round_trip_includes_projection_and_valid_sentinel(tmp_path):

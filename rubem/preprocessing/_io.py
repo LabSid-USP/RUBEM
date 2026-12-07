@@ -80,6 +80,8 @@ class RasterData:
     source: str = ""
     scale: float = 1.0
     offset: float = 0.0
+    #: Cells the GDAL mask band marks valid, recorded by ``read_raster(apply_mask_band=True)``.
+    mask_band: np.ndarray | None = None
 
     @property
     def rows(self) -> int:
@@ -114,6 +116,8 @@ class RasterData:
         )
         if self.nodata is not None:
             valid &= self.array != self.nodata
+        if self.mask_band is not None:
+            valid &= self.mask_band
         return valid
 
     def statistics(self) -> RasterStatistics:
@@ -135,13 +139,16 @@ def _gdal():
     return gdal
 
 
-def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False) -> RasterData:
+def read_raster(
+    path: PathInput, band: int = 1, *, physical_values: bool = False, apply_mask_band: bool = False
+) -> RasterData:
     """Read one band of a GDAL-readable raster and close it.
 
     With ``physical_values``, require a single-band raster, apply its scale and
     offset, and represent no-data cells and the cells GDAL's mask band marks
     invalid as NaN. Otherwise keep the stored values and record the band scale
-    and offset on the result.
+    and offset on the result; with ``apply_mask_band``, :meth:`RasterData.mask`
+    also excludes the cells GDAL's mask band marks invalid.
 
     :raises FileNotFoundError: If the file does not exist.
     :raises PreprocessingError: If the raster cannot be opened or has no such band,
@@ -197,6 +204,13 @@ def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False
                 values += offset
             # The values are now decoded; no scale or offset remains to record.
             array, nodata, scale, offset = values, None, None, None
+        mask_band = None
+        if (
+            apply_mask_band
+            and not physical_values
+            and raster_band.GetMaskFlags() != gdal.GMF_ALL_VALID
+        ):
+            mask_band = raster_band.GetMaskBand().ReadAsArray() != 0
 
         return RasterData(
             array=array,
@@ -206,6 +220,7 @@ def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False
             source=str(file),
             scale=scale if scale is not None else 1.0,
             offset=offset if offset is not None else 0.0,
+            mask_band=mask_band,
         )
     except RuntimeError as e:
         raise PreprocessingError(f"{file}: could not read raster band {band}: {e}") from e
