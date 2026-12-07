@@ -591,7 +591,7 @@ The `toolkit soil script <https://github.com/LabSid-USP/rubem-data-toolkit/blob/
 Each run creates its output directory after every member has downloaded successfully. Choose a new directory for each variable or date range. :file:`provenance.json` records the recipe, source bands, scaling and masks, period, grid, member dates and UTC download time. :file:`manifest.csv` maps the source periods to output paths. A missing collection or month with no valid cells fails the run. To exercise a small live SRTM download with configured credentials, set ``RUBEM_GEE_PROJECT`` to your registered project and run ``pytest -m gee_live``.
 
 Fill gaps in monthly NDVI
--------------------------
+`````````````````````````
 
 Use ``rubem preprocess fill-ndvi`` to fill missing NDVI cells on the clone grid. The method pairs each month with its land cover and fills each class using observations from that class, as described in section 3.1.5 and illustrated in Figure S6 of the `RUBEM supplementary document <https://doi.org/10.5281/zenodo.6614981>`__.
 
