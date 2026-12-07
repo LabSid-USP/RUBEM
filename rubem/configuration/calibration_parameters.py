@@ -19,7 +19,10 @@ class CalibrationParameters(BaseModel):
     :param w_3: Slope factor weight [-].
     :param rcd: Regional consecutive dryness level [mm].
     :param f: Flow direction factor [-].
-    :param alpha_gw: Baseflow recession coefficient [-].
+    :param alpha_gw: Baseflow recession coefficient [-], per time step: the fraction
+        kept from one step to the next is ``exp(-alpha_gw)`` and the memory is
+        ``1/alpha_gw`` steps (months in monthly mode, days in daily mode). The value is
+        not converted between modes.
     :param x: Flow recession coefficient [-].
 
     :raises ValueError: If any parameter is out of range or the weights do not add up to 1.

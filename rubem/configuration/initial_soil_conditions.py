@@ -9,9 +9,12 @@ class InitialSoilConditions(BaseModel):
     """Initial soil conditions of the simulation.
 
     :param initial_soil_moisture_content: Initial soil moisture content, as a fraction of saturation [-].
-    :param initial_baseflow: Initial baseflow [mm].
-    :param baseflow_limit: Baseflow threshold [mm].
-    :param initial_saturated_zone_storage: Initial saturated zone storage [mm].
+    :param initial_baseflow: Initial baseflow, BF_0 [mm per time step]. It is a flux: the
+        depth of one month in monthly mode and of one day in daily mode. Not converted.
+    :param baseflow_limit: Saturated zone storage above which there is baseflow [mm]. It
+        is compared with the storage TU_S and does not depend on the time step.
+    :param initial_saturated_zone_storage: Initial saturated zone storage [mm]. It does not
+        depend on the time step.
 
     :raises ValueError: If any value is outside the range configured in the application settings.
     """

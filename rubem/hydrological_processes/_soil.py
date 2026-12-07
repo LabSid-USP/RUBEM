@@ -95,13 +95,24 @@ class Soil:
         of the previous timestep plus the recharge, so that the saturated-zone
         balance never becomes negative.
 
-        :param previous_baseflow: Baseflow at timestep t-1 [mm]
+        Equation S33 of the supplement, a linear reservoir discretised over the step:
+        ``BF_t = BF_{t-1} * exp(-alpha_gw) + (1 - exp(-alpha_gw)) * REC_t``.
+        ``exp(-alpha_gw)`` is the fraction of the baseflow kept from one step to the
+        next and ``1/alpha_gw`` is the memory in steps, so ``alpha_gw`` is per time
+        step: the same value gives a memory of ``1/alpha_gw`` months in monthly mode
+        and of ``1/alpha_gw`` days in daily mode. The code does not convert it; in
+        daily mode the value should come from the observed daily recession. The
+        baseflow equation of SPHY (Terink et al., 2015), a daily model, has the same
+        form.
+
+        :param previous_baseflow: Baseflow at timestep t-1 [mm per time step]
         :type previous_baseflow: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param baseflow_recession_coef: Baseflow recession coefficient (Calibrated) [-]
+        :param baseflow_recession_coef: Baseflow recession coefficient alpha_gw (calibrated),
+            per time step [-]
         :type baseflow_recession_coef: float
 
-        :param recharge: Monthly Recharge at timestep t [mm]
+        :param recharge: Recharge at timestep t [mm]
         :type recharge: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
         :param water_cont_sat_zone: Water content at saturated zone at timestep t-1 [mm]
@@ -110,7 +121,7 @@ class Soil:
         :param threshold_for_baseflow_ocurrence: Threshold for baseflow occurrence [mm]
         :type threshold_for_baseflow_ocurrence: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :returns: Monthly Baseflow [mm], limited to ``water_cont_sat_zone + recharge``
+        :returns: Baseflow of the step [mm], limited to ``water_cont_sat_zone + recharge``
         :rtype: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
         """
 
@@ -212,13 +223,17 @@ class Soil:
     ) -> Field:
         """Return Actual Water Content at saturated zone in the pixel [mm].
 
+        ``TU_S,t = TU_S,t-1 + REC_t - BF_t``: mass balance of the saturated zone,
+        without a time constant. It holds in both modes, with the storage in mm and
+        the fluxes in mm per time step.
+
         :param previous_water_cont_sat_zone: Water content at saturated zone at timestep t-1 [mm]
         :type previous_water_cont_sat_zone: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param recharge: Monthly Recharge [mm]
+        :param recharge: Recharge of the step [mm]
         :type recharge: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param baseflow: Monthly Baseflow[mm]
+        :param baseflow: Baseflow of the step [mm]
         :type baseflow: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
         :returns: Water content at saturated zone [mm]

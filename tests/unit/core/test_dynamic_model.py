@@ -777,6 +777,72 @@ class TestDailyRecharge:
         assert np.allclose(scaled * 30, full, rtol=1e-5)
 
 
+class TestDailyBaseflow:
+    @staticmethod
+    def _recession_document(base_dir, timesteps=3):
+        """Daily run without recharge (K_R = 0) and a saturated zone far above the threshold.
+
+        The baseflow is then the pure recession of S33, BF_t = BF_0 * exp(-alpha_gw * t),
+        counted in steps (days).
+        """
+        document = write_synthetic_daily_document(str(base_dir), timesteps=timesteps)
+        with open(document["lookup_tables"]["k_sat"], "w", encoding="utf8") as handle:
+            handle.write("1 0\n")
+        document["model_initial_soil_conditions"].update(
+            {"bfw_ini": 1.0, "bfw_lim": 1.0, "s_sat_ini": 1000.0}
+        )
+        return document
+
+    @pytest.mark.unit
+    def test_the_recession_is_exp_minus_alpha_gw_per_day(self, tmp_path):
+        import math
+
+        import numpy as np
+
+        document = self._recession_document(tmp_path)
+        alpha_gw = document["model_calibration_parameters"]["alpha_gw"]
+
+        DynamicFrameworkWrapper.load(ModelConfiguration(document, validate_input=False)).run()
+
+        for step in (1, 2, 3):
+            assert np.allclose(
+                _read_output(tmp_path, "bfw", step), math.exp(-alpha_gw * step), rtol=1e-5
+            )
+
+    @pytest.mark.unit
+    def test_the_formula_is_the_same_in_both_modes(self, tmp_path):
+        """At the first step the daily BF is the monthly one (same alpha_gw, BF_0 and recharge)."""
+        daily_dir = tmp_path / "daily"
+        monthly_dir = tmp_path / "monthly"
+
+        _run_daily(daily_dir)
+        run_model(str(monthly_dir))
+
+        name = series_name("bfw", 1)
+        same = compare_rasters(daily_dir / "out" / name, monthly_dir / "out" / name)
+        assert same.equal, f"{name}:\n{same.report()}"
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("alpha_gw", [0.027, 0.091, 0.178])
+    def test_the_current_range_accepts_typical_daily_recessions(self, tmp_path, alpha_gw):
+        """The range [0.01, 1.0] accepts daily recessions with memories of about 6 to 37 days."""
+        document = write_synthetic_daily_document(str(tmp_path))
+        document["model_calibration_parameters"]["alpha_gw"] = alpha_gw
+
+        loaded = ModelConfiguration(document, validate_input=False)
+
+        assert loaded.calibration_parameters.alpha_gw == alpha_gw
+
+    @pytest.mark.unit
+    def test_a_value_below_the_range_is_refused_in_daily_mode_too(self, tmp_path):
+        """The range does not change with the time step: a value below 0.01 is refused."""
+        document = write_synthetic_daily_document(str(tmp_path))
+        document["model_calibration_parameters"]["alpha_gw"] = 0.006207
+
+        with pytest.raises(ValueError, match="alpha_gw"):
+            ModelConfiguration(document, validate_input=False)
+
+
 class TestSeriesResolvers:
     @pytest.mark.unit
     def test_the_run_reads_the_rasters_the_resolvers_answer(self, tmp_path):
