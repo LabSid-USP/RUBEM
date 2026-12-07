@@ -55,6 +55,21 @@ class SimulationPeriod(BaseModel):
 
     @model_validator(mode="after")
     def _check_order(self) -> Self:
+        # A daily simulation covers at least 2 days: start and end are compared
+        # by calendar day, so two hours of the same day do not pass for a
+        # one-step period.
+        if self.is_daily and self.start_date.toordinal() >= self.end_date.toordinal():
+            logger.error(
+                "A daily simulation needs at least 2 days: start date (%s) must be before "
+                "end date (%s).",
+                self.start_date.strftime(DATE_FORMAT),
+                self.end_date.strftime(DATE_FORMAT),
+            )
+            raise ValueError(
+                "A daily simulation needs at least 2 days: start date "
+                f"({self.start_date.strftime(DATE_FORMAT)}) must be before end date "
+                f"({self.end_date.strftime(DATE_FORMAT)})."
+            )
         if self.start_date >= self.end_date:
             logger.error(
                 "Start date (%s) must be before end date (%s).",

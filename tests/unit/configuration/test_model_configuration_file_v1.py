@@ -483,6 +483,39 @@ class TestTimeStep:
         assert ModelConfigurationFileV1.model_validate(document).to_legacy() == legacy
 
 
+class TestShortestDailyPeriod:
+    @pytest.mark.unit
+    @pytest.mark.parametrize("finish", ["2000-01-01", "1999-12-31"])
+    def test_a_daily_simulation_needs_at_least_2_days(self, document, finish):
+        document["simulation_period"] = {
+            "start": "2000-01-01",
+            "finish": finish,
+            "time_step": "daily",
+        }
+
+        with pytest.raises(ValidationError, match="daily simulation needs at least 2 days"):
+            ModelConfigurationFileV1.model_validate(document)
+
+    @pytest.mark.unit
+    def test_two_days_are_accepted(self, document):
+        document["simulation_period"] = {
+            "start": "2000-01-01",
+            "finish": "2000-01-02",
+            "time_step": "daily",
+        }
+
+        assert ModelConfigurationFileV1.model_validate(document).simulation_period.step == "daily"
+
+    @pytest.mark.unit
+    def test_the_monthly_message_is_unchanged(self, document):
+        document["simulation_period"] = {"start": "2000-01-01", "finish": "2000-01-01"}
+
+        with pytest.raises(ValidationError) as error:
+            ModelConfigurationFileV1.model_validate(document)
+        assert "start (2000-01-01) must be before finish (2000-01-01)" in str(error.value)
+        assert "daily" not in str(error.value)
+
+
 class TestLeafAreaIndexMaxTable:
     @pytest.mark.unit
     def test_an_absent_table_is_left_out_of_the_document(self, document):

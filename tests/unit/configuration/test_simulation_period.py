@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 
 import pytest
 from pydantic import ValidationError
@@ -180,6 +180,25 @@ class TestDailyTimeStep:
     def test_daily_step_seconds_are_one_day(self, day):
         sp = SimulationPeriod(start=date(2000, 1, 1), end=date(2001, 12, 31), time_step="daily")
         assert sp.seconds_in_step(day) == 86400
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "start, end",
+        [
+            (date(2000, 1, 1), date(2000, 1, 1)),
+            (datetime(2000, 1, 1, 0), datetime(2000, 1, 1, 18)),
+        ],
+        ids=["same_day", "hours_of_the_same_day"],
+    )
+    def test_a_daily_period_needs_at_least_2_days(self, start, end):
+        with pytest.raises(ValidationError, match="daily simulation needs at least 2 days"):
+            SimulationPeriod(start=start, end=end, time_step="daily")
+
+    @pytest.mark.unit
+    def test_two_days_are_a_valid_daily_period(self):
+        sp = SimulationPeriod(start=date(2000, 1, 1), end=date(2000, 1, 2), time_step="daily")
+
+        assert (sp.first_step, sp.last_step) == (1, 2)
 
     @pytest.mark.unit
     def test_an_unknown_time_step_is_refused(self):

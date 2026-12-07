@@ -104,6 +104,12 @@ class SimulationPeriod(_Strict):
     @model_validator(mode="after")
     def _check_order(self) -> Self:
         if self.start >= self.finish:
+            if self.step is TimeStep.DAILY:
+                # finish is inclusive: the shortest daily simulation has 2 days.
+                raise ValueError(
+                    f"a daily simulation needs at least 2 days: start ({self.start}) must be "
+                    f"before finish ({self.finish})."
+                )
             raise ValueError(f"start ({self.start}) must be before finish ({self.finish}).")
         if self.alignment is not None and self.alignment > self.start:
             raise ValueError(
