@@ -253,6 +253,152 @@ def test_cells_outside_the_gdal_mask_are_gaps(tmp_path):
         assert list(csv.reader(stream))[1:] == [["1", "1", "1", "2"]]
 
 
+def test_output_marker_avoids_values_gdal_reads_as_nodata(tmp_path):
+    ndvi_dir, cover_dir = series_dirs(tmp_path)
+    cover = write_geotiff(
+        cover_dir / output_raster_filename("cob", 1, "tif"),
+        np.array([[1, 1, 1]], np.float32),
+        TRANSFORM,
+        PROJECTION,
+        nodata=-99,
+    )
+    # The class mean rounds to 0.50000006, one Float32 step above the no-data value.
+    ndvi = write_geotiff(
+        ndvi_dir / output_raster_filename("ndvi", 1, "tif"),
+        np.array([[0.4, 0.6000001, 0.5]], np.float32),
+        TRANSFORM,
+        PROJECTION,
+        nodata=0.5,
+    )
+    (ndvi_dir / "clone.tif").write_bytes(cover.read_bytes())
+
+    fill_steps(ndvi_dir, cover_dir, 1, 1, "steps")
+
+    data = read_raster(ndvi_dir / "filled" / ndvi.name, apply_mask_band=True)
+    assert data.mask().all()
+    np.testing.assert_array_equal(data.array, np.array([[0.4, 0.6000001, 0.50000006]], np.float32))
+
+
+def test_refuses_a_mask_band_of_another_size(tmp_path):
+    from osgeo import gdal
+
+    ndvi_dir, cover_dir = series_dirs(tmp_path)
+    cover = tiff(cover_dir, "cob", 1, [1, 1])
+    tiff(ndvi_dir, "ndvi", 1, [0.25, -99])
+    (ndvi_dir / "clone.tif").write_bytes(cover.read_bytes())
+    stale = gdal.GetDriverByName("GTiff").Create(f"{cover}.msk", 1, 1, 1, gdal.GDT_Byte)
+    stale.SetMetadataItem("INTERNAL_MASK_FLAGS_1", str(gdal.GMF_PER_DATASET))
+    stale.GetRasterBand(1).Fill(255)
+    stale = None
+
+    with pytest.raises(PreprocessingError, match="mask band has 1 x 1 cells, not 2 x 1"):
+        fill_steps(ndvi_dir, cover_dir, 1, 1, "steps")
+
+
+def test_reads_annual_geotiffs_whose_prefix_has_a_dot(tmp_path):
+    ndvi_dir, cover_dir = series_dirs(tmp_path)
+    cover = write_geotiff(
+        cover_dir / "lu.v2020.tif",
+        np.array([[1, 1]], np.float32),
+        TRANSFORM,
+        PROJECTION,
+        nodata=-99,
+    )
+    ndvi = tiff(ndvi_dir, "ndvi", 1, [0.25, -99])
+    (ndvi_dir / "clone.tif").write_bytes(cover.read_bytes())
+
+    fill_steps(ndvi_dir, cover_dir, 1, 1, "annual", cover_prefix="lu.v")
+
+    np.testing.assert_array_equal(
+        read_raster(ndvi_dir / "filled" / ndvi.name).array, [[0.25, 0.25]]
+    )
+
+
+def test_a_last_alpha_band_masks_a_band_with_a_nodata_value(tmp_path):
+    from osgeo import gdal
+
+    ndvi_dir, cover_dir = series_dirs(tmp_path)
+    cover = tiff(cover_dir, "cob", 1, [1, 1, 1, 1])
+    ndvi = ndvi_dir / output_raster_filename("ndvi", 1, "tif")
+    dataset = gdal.GetDriverByName("GTiff").Create(str(ndvi), 4, 1, 2, gdal.GDT_Byte, ["ALPHA=YES"])
+    dataset.SetGeoTransform(TRANSFORM)
+    dataset.SetProjection(PROJECTION)
+    dataset.GetRasterBand(1).SetNoDataValue(255)
+    dataset.GetRasterBand(1).WriteArray(np.array([[10, 90, 255, 30]], np.uint8))
+    dataset.GetRasterBand(2).WriteArray(np.array([[255, 0, 0, 255]], np.uint8))
+    dataset = None
+    (ndvi_dir / "clone.tif").write_bytes(cover.read_bytes())
+
+    fill_steps(ndvi_dir, cover_dir, 1, 1, "steps")
+
+    out = ndvi_dir / "filled"
+    np.testing.assert_array_equal(read_raster(out / ndvi.name).array, [[10, 20, 20, 30]])
+    with (out / "summary.csv").open(newline="", encoding="utf-8") as stream:
+        assert list(csv.reader(stream))[1:] == [["1", "1", "1", "2"]]
+
+
+def test_a_value_near_the_nodata_value_stays_an_observation(tmp_path):
+    ndvi_dir, cover_dir = series_dirs(tmp_path)
+    cover = tiff(cover_dir, "cob", 1, [1, 1, 1])
+    # GDAL's own no-data mask would hide -0.9999999; RUBEM compares no-data exactly.
+    ndvi = write_geotiff(
+        ndvi_dir / output_raster_filename("ndvi", 1, "tif"),
+        np.array([[0.5, -0.9999999, -1.0]], np.float32),
+        TRANSFORM,
+        PROJECTION,
+        nodata=-1.0,
+    )
+    (ndvi_dir / "clone.tif").write_bytes(cover.read_bytes())
+
+    fill_steps(ndvi_dir, cover_dir, 1, 1, "steps")
+
+    data = read_raster(ndvi_dir / "filled" / ndvi.name, apply_mask_band=True)
+    assert data.mask().all()
+    expected = np.float32((np.float64(0.5) + np.float32(-0.9999999)) / 2)
+    np.testing.assert_array_equal(data.array, [[0.5, np.float32(-0.9999999), expected]])
+
+
+@pytest.mark.parametrize("option", ["prefix", "land_cover_prefix"])
+def test_refuses_a_step_prefix_that_leaves_no_digit(tmp_path, option):
+    ndvi_dir, cover_dir = series_dirs(tmp_path, 1)
+    prefixes = {"prefix": "ndvi", "land_cover_prefix": "cob", option: "ndvi_month"}
+
+    with pytest.raises(PreprocessingError, match="'ndvi_month' leaves no digit for the step"):
+        fill_ndvi(
+            ndvi_dir,
+            prefixes["prefix"],
+            cover_dir,
+            prefixes["land_cover_prefix"],
+            ndvi_dir / "clone.tif",
+            ndvi_dir / "filled",
+            first_step=1,
+            last_step=1,
+            start_year=2020,
+            start_month=1,
+            land_cover_mode="steps",
+        )
+
+
+def test_a_source_nodata_beyond_the_output_type_is_replaced(tmp_path):
+    ndvi_dir, cover_dir = series_dirs(tmp_path)
+    cover = tiff(cover_dir, "cob", 1, [1, -99])
+    ndvi = ndvi_dir / output_raster_filename("ndvi", 1, "tif")
+    write_geotiff(ndvi, np.array([[100, 7]], np.int16), TRANSFORM, PROJECTION, nodata=1e39)
+    from osgeo import gdal
+
+    dataset = gdal.Open(str(ndvi), gdal.GA_Update)
+    dataset.GetRasterBand(1).CreateMaskBand(gdal.GMF_PER_DATASET)
+    dataset.GetRasterBand(1).GetMaskBand().WriteArray(np.array([[255, 0]], np.uint8))
+    dataset = None
+    (ndvi_dir / "clone.tif").write_bytes(cover.read_bytes())
+
+    fill_steps(ndvi_dir, cover_dir, 1, 1, "steps")
+
+    data = read_raster(ndvi_dir / "filled" / ndvi.name)
+    assert data.nodata == np.finfo(np.float32).min
+    np.testing.assert_array_equal(data.array, [[100, np.finfo(np.float32).min]])
+
+
 def test_native_pcraster_round_trip_includes_projection_and_valid_sentinel(tmp_path):
     import pcraster as pcr
     from osgeo import gdal

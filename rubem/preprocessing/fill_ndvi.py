@@ -47,7 +47,7 @@ class _Month:
 
 def _members(directory: Path, prefix: str, *, annual: bool = False) -> dict[int, Path]:
     """Index the model series once, retaining the actual spelling of each name."""
-    maps = raster_series_pattern(prefix) if len(prefix) < RASTER_SERIES_BASENAME_LENGTH else None
+    maps = raster_series_pattern(prefix) if _fits_map_names(prefix) else None
     tiffs = (
         geotiff_series_pattern(prefix)
         if not annual or len(prefix) < OUTPUT_RASTER_NAME_LENGTH
@@ -84,6 +84,11 @@ def _members(directory: Path, prefix: str, *, annual: bool = False) -> dict[int,
     return members
 
 
+def _fits_map_names(prefix: str) -> bool:
+    """Whether the prefix can start an 8.3 PCRaster series name, whose dot separates the step."""
+    return len(prefix) < RASTER_SERIES_BASENAME_LENGTH and "." not in prefix
+
+
 def _missing_member(
     what: str, directory: Path, prefix: str, key: int, members: dict[int, Path], *, annual: bool
 ) -> PreprocessingError:
@@ -96,7 +101,7 @@ def _missing_member(
     geotiff = None if known is None else is_geotiff(known)
     expected = []
     reason = ""
-    if geotiff is not True and len(prefix) < RASTER_SERIES_BASENAME_LENGTH:
+    if geotiff is not True and _fits_map_names(prefix):
         try:
             expected.append(raster_series_filename(prefix, key))
         except ValueError as error:
@@ -175,15 +180,31 @@ def _fill_values(
     return values
 
 
+def _reads_as(values: np.ndarray, marker: float) -> bool:
+    """Whether a value equals the no-data marker or lies close enough for GDAL to mask it.
+
+    GDAL's no-data mask treats floating-point values within a few units of
+    single precision of the marker as missing; a wider margin keeps clear of it.
+    """
+    values = values.astype(np.float64)
+    near = np.abs(values - marker) <= 4 * np.finfo(np.float32).eps * np.abs(values + marker)
+    return bool(np.any((values == marker) | near))
+
+
 def _write_member(target: Path, ndvi: RasterData, values: np.ndarray) -> None:
     if is_geotiff(target):
         # RUBEM validators compare no-data by equality, so prefer a finite marker.
         missing = ndvi.nodata
-        if missing is None or not np.isfinite(missing) or np.any(values == missing):
+        if (
+            missing is None
+            or not np.isfinite(missing)
+            or abs(missing) > float(np.finfo(values.dtype).max)
+            or _reads_as(values, missing)
+        ):
             missing = None
             if np.isnan(values).any():
                 missing = np.finfo(values.dtype).min
-                while np.any(values == missing):
+                while _reads_as(values, missing):
                     missing = np.nextafter(missing, values.dtype.type(0))
         if missing is not None:
             values[np.isnan(values)] = missing
@@ -248,11 +269,20 @@ def fill_ndvi(
         raise PreprocessingError("Steps must satisfy 1 <= first step <= last step.")
     if land_cover_mode not in {"annual", "steps"}:
         raise PreprocessingError("Land cover mode must be annual or steps.")
-    for label, value in (("NDVI", prefix), ("Land cover", land_cover_prefix)):
+    annual = land_cover_mode == "annual"
+    for label, value, by_step in (
+        ("NDVI", prefix, True),
+        ("Land cover", land_cover_prefix, not annual),
+    ):
         if not value or any(sep in value for sep in {"/", "\\", os.sep}):
             raise PreprocessingError(
                 f"{label} prefix {value!r} must be the nonempty start of a file name, "
                 "without a path separator."
+            )
+        if by_step and len(value) >= OUTPUT_RASTER_NAME_LENGTH:
+            raise PreprocessingError(
+                f"{label} prefix {value!r} leaves no digit for the step: step-numbered "
+                f"series names take at most {OUTPUT_RASTER_NAME_LENGTH - 1} prefix characters."
             )
     start = date(start_year, start_month, 1)
     destination = as_path(output_dir)
@@ -260,7 +290,6 @@ def fill_ndvi(
         raise PreprocessingError(f"Choose a new output directory: {destination} already exists.")
 
     ndvi_dir, cover_dir = as_path(input_dir), as_path(land_cover)
-    annual = land_cover_mode == "annual"
     members = _members(ndvi_dir, prefix)
     covers = _members(cover_dir, land_cover_prefix, annual=annual)
     cover_steps = sorted(covers)
