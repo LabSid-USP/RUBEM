@@ -843,6 +843,37 @@ class TestDailyBaseflow:
             ModelConfiguration(document, validate_input=False)
 
 
+class TestDailySoilMoisture:
+    @pytest.mark.unit
+    def test_the_root_zone_balance_closes_every_day(self, tmp_path):
+        """S1/S2: TU_R,t = TU_R,t-1 + (P - I) - SR - LF - REC - ET_R, step by step.
+
+        Starting at half saturation, with 5 mm/day of rainfall and 2 mm/day of ETp,
+        the moisture stays inside (0, TU_sat), away from the bounds of S12, and the
+        balance residual computed from the model outputs is zero (Float32).
+        """
+        import numpy as np
+
+        document = write_synthetic_daily_document(str(tmp_path), timesteps=3)
+        document["model_initial_soil_conditions"]["t_ini"] = 0.5
+        for step in (1, 2, 3):
+            _write_uniform_series_member(document, "precipitation", "prec", step, 5.0)
+            _write_uniform_series_member(document, "etp", "etp", step, 2.0)
+
+        DynamicFrameworkWrapper.load(ModelConfiguration(document, validate_input=False)).run()
+
+        # TU_sat = Tsat * dg * Zr * 10 of the synthetic dataset; TU_R,0 = t_ini * TU_sat.
+        tu_sat = 0.46 * 1.54 * 150.39 * 10
+        previous = np.full((ROWS, COLS), 0.5 * tu_sat)
+        for step in (1, 2, 3):
+            out = {v: _read_output(tmp_path, v, step) for v in ("smc", "itp", "srn", "lfw", "rec")}
+            eta = _read_output(tmp_path, "eta", step)
+            expected = previous + 5.0 - out["itp"] - out["srn"] - out["lfw"] - out["rec"] - eta
+            assert np.all((out["smc"] > 0) & (out["smc"] < tu_sat))
+            assert np.allclose(out["smc"], expected, atol=1e-3)
+            previous = out["smc"]
+
+
 class TestSeriesResolvers:
     @pytest.mark.unit
     def test_the_run_reads_the_rasters_the_resolvers_answer(self, tmp_path):

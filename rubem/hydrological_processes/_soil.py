@@ -158,25 +158,33 @@ class Soil:
     ) -> Field:
         """Return Actual Soil Moisture Content at non-saturated zone in the pixel [mm].
 
+        Equations S1, S2 and S12 of the supplement:
+        ``TU_R,t = TU_R,t-1 + (P - I) - SR - LF - REC - ET_R``, bounded to
+        ``[0, TU_sat]``; on a cell fully covered by water, ``TU_R = TU_sat``. It is an
+        explicit mass balance without a time constant: it holds in both modes, with
+        the storage in mm and the fluxes in mm per time step (mm/month or mm/day).
+        The outgoing fluxes (SR, LF, REC, ET_R) use the moisture at the start of the
+        step.
+
         :param previous_soil_moist_cont: Soil moisture content at timestep t-1 [mm]
         :type previous_soil_moist_cont: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param precipitation: Monthly precipitation [mm]
+        :param precipitation: Precipitation of the step [mm]
         :type precipitation: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param interception: Monthly Interception [mm]
+        :param interception: Interception of the step [mm]
         :type interception: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param surface_runoff: Monthly Surface Runoff [mm]
+        :param surface_runoff: Surface runoff of the step [mm]
         :type surface_runoff: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param lateral_flow: Monthly Lateral Flow [mm]
+        :param lateral_flow: Lateral flow of the step [mm]
         :type lateral_flow: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param recharge: Monthly Recharge [mm]
+        :param recharge: Recharge of the step [mm]
         :type recharge: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param actual_evapotranspiration: Monthly Actual Evapotranspiration [mm]
+        :param actual_evapotranspiration: Actual evapotranspiration of the step [mm]
         :type actual_evapotranspiration: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
         :param open_water_area_fraction: Open Water Area Fraction [-]
