@@ -101,7 +101,7 @@ class SimulationPeriod(BaseModel):
     @property
     def is_daily(self) -> bool:
         """Whether the time step is daily."""
-        return self.time_step is TimeStep.DAILY
+        return self.time_step == TimeStep.DAILY
 
     def _step_of(self, day: date | datetime) -> int:
         """Number of the step that contains ``day``; step 1 contains the alignment date.

@@ -107,7 +107,7 @@ class SimulationPeriod(_Strict):
     @model_validator(mode="after")
     def _check_order(self) -> Self:
         if self.start >= self.finish:
-            if self.step is TimeStep.DAILY:
+            if self.step == TimeStep.DAILY:
                 # finish is inclusive: the shortest daily simulation has 2 days.
                 raise ValueError(
                     f"a daily simulation needs at least 2 days: start ({self.start}) must be "
@@ -374,7 +374,7 @@ class ModelConfigurationFileV1(_Strict):
         it is not, its own error is enough.
         """
         period = info.data.get("simulation_period")
-        if period is None or period.step is not TimeStep.MONTHLY or value.rainy_days:
+        if period is None or period.step != TimeStep.MONTHLY or value.rainy_days:
             return value
         raise ValidationError.from_exception_data(
             "LookupTables",
@@ -573,7 +573,7 @@ class ModelConfigurationFileV1(_Strict):
         """
         # The legacy format has no time step key and is always monthly: converting
         # a daily configuration would change the model silently.
-        if self.simulation_period.step is TimeStep.DAILY:
+        if self.simulation_period.step == TimeStep.DAILY:
             raise ValueError(
                 "the legacy format only expresses the monthly time step; "
                 "simulation_period.time_step is 'daily'."

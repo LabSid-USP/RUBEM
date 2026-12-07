@@ -76,6 +76,51 @@ class TestStepDates:
         assert date_to_step(date(2000, 2, 1), date(2000, 1, 15), TimeStep.DAILY) == 18
 
 
+class TestTimeStepAsText:
+    """The time step given as text ("daily") counts the same as the enum member."""
+
+    @pytest.mark.unit
+    def test_the_conversions_accept_the_text(self):
+        alignment = date(2000, 1, 1)
+
+        assert step_to_date(40, alignment, "daily") == date(2000, 2, 9)
+        assert date_to_step(date(2000, 2, 9), alignment, "daily") == 40
+        assert step_to_date(2, alignment, "monthly") == date(2000, 2, 1)
+
+    @pytest.mark.unit
+    def test_an_unknown_text_is_refused(self):
+        with pytest.raises(ValueError):
+            step_to_date(1, date(2000, 1, 1), "weekly")
+
+    @pytest.mark.unit
+    def test_the_resolvers_normalise_the_text(self, tmp_path):
+        dated = DatedSeriesResolver(
+            "ndvi",
+            [(str(tmp_path / "a.map"), date(2000, 1, 1), date(2000, 1, 2))],
+            date(2000, 1, 1),
+            "daily",
+        )
+        monthly = MonthlySeriesResolver(
+            "ndvi",
+            {m: str(tmp_path / "a.map") for m in range(1, 13)},
+            date(2000, 1, 1),
+            time_step="daily",
+        )
+
+        assert dated.time_step is TimeStep.DAILY
+        assert monthly.time_step is TimeStep.DAILY
+        # Step 2 is 2 January in daily mode (covered); it would be February in monthly mode.
+        assert dated.path_for_step(2) == str(tmp_path / "a.map")
+
+    @pytest.mark.unit
+    def test_a_period_copied_with_the_text_is_still_daily(self):
+        from rubem.configuration.simulation_period import SimulationPeriod
+
+        period = SimulationPeriod(start=date(2000, 1, 1), end=date(2000, 1, 3))
+
+        assert period.model_copy(update={"time_step": "daily"}).is_daily
+
+
 class TestDirectorySeriesResolver:
     @pytest.mark.unit
     def test_answers_the_pcraster_file_names(self, tmp_path):

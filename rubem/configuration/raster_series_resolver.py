@@ -51,14 +51,14 @@ def step_to_date(step: int, alignment: date, time_step: TimeStep = TimeStep.MONT
     """
     if step < 1:
         raise ValueError(f"steps start at 1, got {step}.")
-    if time_step is TimeStep.DAILY:
+    if TimeStep(time_step) == TimeStep.DAILY:
         return date.fromordinal(alignment.toordinal() + step - 1)
     return date(alignment.year, alignment.month, 1) + relativedelta(months=step - 1)
 
 
 def date_to_step(day: date, alignment: date, time_step: TimeStep = TimeStep.MONTHLY) -> int:
     """The step that contains ``day``: that of its month (monthly) or of the day (daily)."""
-    if time_step is TimeStep.DAILY:
+    if TimeStep(time_step) == TimeStep.DAILY:
         return day.toordinal() - alignment.toordinal() + 1
     return (day.year - alignment.year) * 12 + (day.month - alignment.month) + 1
 
@@ -147,7 +147,8 @@ class DatedSeriesResolver:
     ) -> None:
         self.series = series
         self.alignment = alignment
-        self.time_step = time_step
+        # The string "daily" is accepted as well; an unknown value is refused.
+        self.time_step = TimeStep(time_step)
         # Bounds are resolved by month (path_for_step below), so they are
         # normalised to the first of the month before the inversion and
         # overlap checks: two entries sharing a month must collide even when
@@ -155,7 +156,7 @@ class DatedSeriesResolver:
         # disjoint entries given out of order are not mistaken for overlapping.
         # In daily mode the bounds are resolved by day and kept as given: two
         # entries in the same month, on different days, do not overlap.
-        daily = time_step is TimeStep.DAILY
+        daily = self.time_step == TimeStep.DAILY
         normalised = []
         for path, start, end in entries:
             if not daily:
@@ -183,7 +184,7 @@ class DatedSeriesResolver:
         for path, start, end in self.entries:
             if start <= day <= end:
                 return path
-        shown = f"{day:%Y-%m-%d}" if self.time_step is TimeStep.DAILY else f"{day:%Y-%m}"
+        shown = f"{day:%Y-%m-%d}" if self.time_step == TimeStep.DAILY else f"{day:%Y-%m}"
         return MissingStep(self.series, step, f"no entry covers {shown}")
 
 
@@ -211,7 +212,8 @@ class MonthlySeriesResolver:
             raise ValueError(f"{series} series needs yearly_from and yearly_file_path together.")
         self.series = series
         self.alignment = alignment
-        self.time_step = time_step
+        # The string "daily" is accepted as well; an unknown value is refused.
+        self.time_step = TimeStep(time_step)
         self.monthly = {month: str(as_path(path)) for month, path in monthly.items()}
         self.yearly_from = yearly_from
         self.yearly_file_path = str(as_path(yearly_file_path)) if yearly_file_path else None
