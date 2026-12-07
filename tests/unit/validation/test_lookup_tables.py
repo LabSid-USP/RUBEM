@@ -112,6 +112,29 @@ class TestCheckLookupTables:
         assert all(p.blocking for p in matching)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "1 0\n2 5\n3 5\n4 5\n5 5\n6 5\n7 5\n8 5\n9 5\n10 5\n11 5\n12 5\n",
+            "1 5\n2 5\n",
+            "1 nope\n",
+        ],
+    )
+    def test_daily_does_not_check_the_rainy_days_table(self, tmp_path, text):
+        config = write_synthetic_dataset(str(tmp_path))
+        rewrite(config["TABLES"]["rainydays"], text)
+
+        assert check_lookup_tables(tables_of(config), rainy_days_used=False) == []
+        assert check_lookup_tables(tables_of(config)) != []
+
+    @pytest.mark.unit
+    def test_daily_an_absent_rainy_days_table_is_no_problem(self, tmp_path):
+        config = write_synthetic_dataset(str(tmp_path))
+        config["TABLES"]["rainydays"] = None
+
+        assert check_lookup_tables(tables_of(config), rainy_days_used=False) == []
+
+    @pytest.mark.unit
     def test_kc_max_below_kc_min_is_reported_without_blocking(self, tmp_path):
         config = write_synthetic_dataset(str(tmp_path))
         rewrite(config["TABLES"]["k_c_max"], "3 0.5\n4 0.5\n")

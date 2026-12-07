@@ -351,3 +351,57 @@ class TestTimeStepInTheConfiguration:
         loaded = ModelConfiguration(write_synthetic_dataset(str(tmp_path)), validate_input=False)
 
         assert loaded.simulation_period.time_step == "monthly"
+
+
+class TestRainyDaysTableInTheConfiguration:
+    @staticmethod
+    def _rainy_days_problems(loaded):
+        return [p for p in loaded.problems if "Rainy days" in p.description]
+
+    @pytest.mark.unit
+    def test_daily_without_the_table_loads_without_problems(self, tmp_path):
+        from tests.helpers.synthetic import write_synthetic_daily_document
+
+        document = write_synthetic_daily_document(str(tmp_path))
+        del document["lookup_tables"]["rainy_days"]
+
+        loaded = ModelConfiguration(document)
+
+        assert loaded.lookuptable_files.rainy_days is None
+        assert self._rainy_days_problems(loaded) == []
+
+    @pytest.mark.unit
+    def test_daily_with_the_table_warns_that_it_is_ignored(self, tmp_path):
+        from tests.helpers.synthetic import write_synthetic_daily_document
+
+        document = write_synthetic_daily_document(str(tmp_path))
+        # A table that would block the monthly mode (it does not cover the twelve months).
+        with open(document["lookup_tables"]["rainy_days"], "w", encoding="utf8") as handle:
+            handle.write("1 5\n")
+
+        loaded = ModelConfiguration(document)
+
+        problems = self._rainy_days_problems(loaded)
+        assert [p.description for p in problems] == ["Rainy days lookup table is ignored."]
+        assert not problems[0].blocking
+
+    @pytest.mark.unit
+    def test_monthly_without_the_table_is_blocked(self, tmp_path):
+        from rubem.configuration._problems import ConfigurationError
+        from rubem.configuration.input_table_files import InputTableFiles
+
+        config = write_synthetic_dataset(str(tmp_path))
+        loaded = ModelConfiguration(config, validate_input=False)
+        # The file schemas already require the table in monthly mode; the
+        # configuration check covers callers that build the tables through the API.
+        loaded.lookuptable_files = InputTableFiles(
+            **{
+                **loaded.lookuptable_files.model_dump(),
+                "rainy_days": None,
+                "validate_input": False,
+            }
+        )
+        loaded.problems = []
+
+        with pytest.raises(ConfigurationError, match="Rainy days lookup table is not set"):
+            loaded._ModelConfiguration__check_inconsistencies(False)

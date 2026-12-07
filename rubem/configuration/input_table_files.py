@@ -32,7 +32,9 @@ class InputTableFiles(BaseModel):
     """
     Represents the lookup table files used by the model.
 
-    :param rainy_days: Path to the rainy days lookup table file.
+    :param rainy_days: Path to the rainy days lookup table file. Required by the monthly
+        time step; the daily time step does not read it and it may be absent (``None``).
+        An empty path is not an absent table and is still refused.
     :param a_i: Path to the impervious area fraction lookup table file.
     :param a_o: Path to the open water area fraction lookup table file.
     :param a_s: Path to the bare soil area fraction lookup table file.
@@ -57,7 +59,7 @@ class InputTableFiles(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    rainy_days: str
+    rainy_days: str | None = None
     a_i: str
     a_o: str
     a_s: str
@@ -77,6 +79,10 @@ class InputTableFiles(BaseModel):
     @field_validator(*TABLE_FIELDS, mode="before")
     @classmethod
     def _normalise(cls, value):
+        # Only the rainy days table accepts None (absent in daily mode); the type
+        # of the other fields requires them.
+        if value is None:
+            return None
         return str(as_path(value))
 
     @field_validator(*OPTIONAL_TABLE_FIELDS, mode="before")
@@ -105,7 +111,7 @@ class InputTableFiles(BaseModel):
 
     def __str__(self) -> str:
         return (
-            f"Rainy Days: {self.rainy_days}\n"
+            f"Rainy Days: {self.rainy_days if self.rainy_days else 'Not specified.'}\n"
             f"Impervious Area Fraction (A_i): {self.a_i}\n"
             f"Open Water Area Fraction (A_o): {self.a_o}\n"
             f"Bare Soil Area Fraction (A_s): {self.a_s}\n"

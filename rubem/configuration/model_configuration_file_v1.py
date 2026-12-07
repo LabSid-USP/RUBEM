@@ -192,7 +192,10 @@ class Rasters(_Strict):
 
 
 class LookupTables(_Strict):
-    rainy_days: str
+    # Required by the monthly time step; the daily time step does not read it
+    # (n_r = 1) and it may be absent. The requirement depends on the time step,
+    # so ModelConfigurationFileV1._check_rainy_days_table checks it.
+    rainy_days: str | None = None
     a_i: str
     a_o: str
     a_s: str
@@ -349,6 +352,16 @@ class ModelConfigurationFileV1(_Strict):
     model_initial_soil_conditions: InitialSoilConditions
     model_constants: Constants
     model_simulation_output: SimulationOutput
+
+    @model_validator(mode="after")
+    def _check_rainy_days_table(self) -> Self:
+        """The rainy days table is required in monthly mode and optional in daily mode."""
+        if self.simulation_period.step is TimeStep.MONTHLY and not self.lookup_tables.rainy_days:
+            raise ValueError(
+                "lookup_tables.rainy_days is required for the monthly time step "
+                "(it is only optional when simulation_period.time_step is 'daily')."
+            )
+        return self
 
     @model_validator(mode="after")
     def _check_aggregation_inputs(self) -> Self:

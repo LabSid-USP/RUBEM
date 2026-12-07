@@ -179,7 +179,9 @@ def _check_pair(
         )
 
 
-def check_lookup_tables(tables, *, lai_max_from_table: bool = True) -> list[Problem]:
+def check_lookup_tables(
+    tables, *, lai_max_from_table: bool = True, rainy_days_used: bool = True
+) -> list[Problem]:
     """Check the content of the model's lookup tables.
 
     Blocking: unreadable tables; ``dg``, ``Zr``, ``Tsat``, ``manning`` and the
@@ -194,11 +196,18 @@ def check_lookup_tables(tables, *, lai_max_from_table: bool = True) -> list[Prob
     :param tables: An :class:`~rubem.configuration.input_table_files.InputTableFiles`.
     :param lai_max_from_table: Whether the run reads the ``lai_max`` table; its content
         is checked only then (the file must exist either way, like every table given).
+    :param rainy_days_used: Whether the run reads the rainy days table (monthly time step).
+        The daily time step does not read it (n_r = 1), so its content, when the table is
+        given, is not checked: neither the positive values nor the twelve months.
     :return: The problems found, blocking ones flagged.
     """
     problems: list[Problem] = []
 
-    rainy_days = _check_positive("Rainy days", tables.rainy_days, problems)
+    rainy_days = (
+        _check_positive("Rainy days", tables.rainy_days, problems)
+        if rainy_days_used and tables.rainy_days is not None
+        else None
+    )
     if rainy_days is not None:
         months = set(range(1, 13))
         covered: set[float] = set()

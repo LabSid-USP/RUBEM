@@ -125,6 +125,7 @@ class ModelConfiguration:
                 check_lookup_tables(
                     self.lookuptable_files,
                     lai_max_from_table=self.constants.leaf_area_interception_max_from_table,
+                    rainy_days_used=not self.simulation_period.is_daily,
                 )
             )
             self.problems.extend(
@@ -527,6 +528,31 @@ class ModelConfiguration:
                 Problem(
                     description="Simulation will not produce any Time Series tables.",
                     reason="Time Series generation was enabled but no Sample Locations raster was provided.",
+                )
+            )
+
+        # The rainy days table is read only by the monthly time step (n_r of the
+        # interception and of the runoff coefficient); in daily mode n_r = 1.
+        if self.simulation_period.is_daily:
+            if self.lookuptable_files.rainy_days:
+                self.problems.append(
+                    Problem(
+                        description="Rainy days lookup table is ignored.",
+                        reason=(
+                            "simulation_period.time_step is 'daily': every step is a single "
+                            "rain event (n_r = 1), so lookup_tables.rainy_days is not read and "
+                            "its content is not checked."
+                        ),
+                        file=self.lookuptable_files.rainy_days,
+                    )
+                )
+        elif not self.lookuptable_files.rainy_days:
+            self.problems.append(
+                Problem(
+                    description="Rainy days lookup table is not set.",
+                    reason="The monthly time step reads the number of rainy days of each month.",
+                    implication="The interception and the runoff coefficient cannot be computed.",
+                    blocking=True,
                 )
             )
 

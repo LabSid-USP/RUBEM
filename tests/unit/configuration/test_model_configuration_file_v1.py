@@ -455,6 +455,27 @@ class TestTimeStep:
             ModelConfigurationFileV1.model_validate(document).to_legacy()
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("time_step", [None, "monthly"])
+    def test_monthly_requires_the_rainy_days_table(self, document, time_step):
+        del document["lookup_tables"]["rainy_days"]
+        if time_step:
+            document["simulation_period"]["time_step"] = time_step
+
+        with pytest.raises(ValidationError, match="rainy_days is required"):
+            ModelConfigurationFileV1.model_validate(document)
+
+    @pytest.mark.unit
+    def test_daily_does_not_require_the_rainy_days_table(self, document, tmp_path):
+        del document["lookup_tables"]["rainy_days"]
+        document["simulation_period"]["time_step"] = "daily"
+
+        model = ModelConfigurationFileV1.model_validate(document)
+
+        assert model.lookup_tables.rainy_days is None
+        assert "rainy_days" not in model.to_dict()["lookup_tables"]
+        assert model.resolve_paths(tmp_path).lookup_tables.rainy_days is None
+
+    @pytest.mark.unit
     def test_a_declared_monthly_step_still_converts_to_legacy(self, legacy):
         document = ModelConfigurationFileV1.from_legacy(legacy).to_dict()
         document["simulation_period"]["time_step"] = "monthly"
