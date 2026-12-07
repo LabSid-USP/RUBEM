@@ -532,3 +532,93 @@ class TestValidateResolvedSeriesCrs:
             p for p in problems if p.blocking and "coordinate reference system" in p.description
         ]
         assert blocking, problems
+
+
+class TestPrefixCapacity:
+    """The step takes the digits the prefix leaves free in the file name."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "prefix, capacity", [("prec", 9_999_999), ("landuse", 9_999), ("cob", 99_999_999)]
+    )
+    def test_capacity_of_the_8_3_names(self, prefix, capacity):
+        from rubem.file._naming import raster_series_capacity
+
+        assert raster_series_capacity(prefix) == capacity
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("prefix, capacity", [("prec", 999_999), ("landuse", 999)])
+    def test_capacity_of_the_geotiff_names(self, prefix, capacity):
+        from rubem.file._naming import output_raster_capacity
+
+        assert output_raster_capacity(prefix) == capacity
+
+    @staticmethod
+    def _geotiff_series(tmp_path, prefix):
+        directory = tmp_path / "series"
+        directory.mkdir()
+        (directory / geotiff_series_name(prefix, 1)).write_bytes(b"")
+        return DirectorySeriesResolver("landuse", directory, prefix)
+
+    @pytest.mark.unit
+    def test_a_step_that_does_not_fit_the_name_is_missing(self, tmp_path):
+        resolver = self._geotiff_series(tmp_path, "landuse")
+
+        assert resolver.format == "geotiff"
+        assert resolver.max_step == 999
+        answer = resolver.path_for_step(1000)
+        assert isinstance(answer, MissingStep)
+        assert "does not fit" in answer.reason
+
+    @pytest.mark.unit
+    def test_a_last_step_beyond_the_capacity_blocks(self, tmp_path):
+        from rubem.configuration.raster_series_resolver import check_step_capacity
+
+        resolvers = {"landuse": self._geotiff_series(tmp_path, "landuse")}
+
+        assert check_step_capacity(resolvers, 999) == []
+        problems = check_step_capacity(resolvers, 1000)
+        assert [p.description for p in problems] == [
+            "The landuse raster series prefix cannot name every step."
+        ]
+        assert problems[0].blocking
+        assert "at most step 999" in problems[0].reason
+
+    @pytest.mark.unit
+    def test_dated_and_monthly_series_are_not_checked(self, tmp_path):
+        from rubem.configuration.raster_series_resolver import check_step_capacity
+
+        resolver = MonthlySeriesResolver(
+            "ndvi", {month: str(tmp_path / "x.map") for month in range(1, 13)}, date(2000, 1, 1)
+        )
+
+        assert check_step_capacity({"ndvi": resolver}, 100_000) == []
+
+    @pytest.mark.unit
+    def test_a_daily_configuration_blocks_a_prefix_too_long_for_the_period(self, tmp_path):
+        """The scenario of the review: GeoTIFF with a 7-letter prefix and 1 000 days."""
+        from datetime import timedelta
+
+        config = write_synthetic_dataset(str(tmp_path), timesteps=2, raster_format="tif")
+        landuse = config["DIRECTORIES"]["landuse"]
+        for step in (1, 2):
+            os.rename(
+                os.path.join(landuse, geotiff_series_name("cob", step)),
+                os.path.join(landuse, geotiff_series_name("landuse", step)),
+            )
+        config["FILENAME_PREFIXES"]["landuse_prefix"] = "landuse"
+        document = ModelConfigurationFileV1.from_legacy(
+            ModelConfigurationFile.model_validate(config)
+        ).to_dict()
+        finish = date(2000, 1, 1) + timedelta(days=999)
+        document["simulation_period"] = {
+            "start": "2000-01-01",
+            "finish": finish.isoformat(),
+            "time_step": "daily",
+        }
+
+        loaded = ModelConfiguration(document, allow_blocking_problems=True)
+
+        capacity = [p for p in loaded.problems if "cannot name every step" in p.description]
+        assert len(capacity) == 1
+        assert capacity[0].blocking

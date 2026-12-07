@@ -31,6 +31,7 @@ from ..configuration.output_variables import OutputVariable, OutputVariables
 from ..configuration.raster_grid_area import RasterGrid
 from ..configuration.raster_series_resolver import (
     resolvers_from_legacy,
+    check_step_capacity,
     resolvers_from_v1,
     validate_resolved_series,
 )
@@ -119,6 +120,10 @@ class ModelConfiguration:
             raise
 
         self.problems.extend(self._series_problems)
+        if validate_input:
+            self.problems.extend(
+                check_step_capacity(self.series_resolvers, self.simulation_period.last_step)
+            )
         self.problems.extend(self.raster_files.problems)
         if validate_input:
             self.problems.extend(

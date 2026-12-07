@@ -17,7 +17,11 @@ from pathlib import Path
 from dateutil.relativedelta import relativedelta
 
 from .._paths import PathInput, as_path
-from ..file._naming import get_raster_series_filepath
+from ..file._naming import (
+    get_raster_series_filepath,
+    output_raster_capacity,
+    raster_series_capacity,
+)
 from ._problems import Problem
 from .simulation_period import TimeStep
 
@@ -95,7 +99,21 @@ class DirectorySeriesResolver:
             )
         return "geotiff" if geotiffs else "map"
 
+    @property
+    def max_step(self) -> int:
+        """The largest step the file names can hold, given the prefix and the format."""
+        if self.format == "geotiff":
+            return output_raster_capacity(self.prefix)
+        return raster_series_capacity(self.prefix)
+
     def path_for_step(self, step: int) -> str | MissingStep:
+        if step > self.max_step:
+            return MissingStep(
+                self.series,
+                step,
+                f"step {step} does not fit the file names of the prefix '{self.prefix}' "
+                f"(at most step {self.max_step})",
+            )
         if self.format == "geotiff":
             from ..file._readers import geotiff_series_member
 
@@ -208,6 +226,36 @@ class MonthlySeriesResolver:
         if self.yearly_from is not None and day.year >= self.yearly_from:
             return self.yearly_file_path
         return self.monthly[day.month]
+
+
+def check_step_capacity(resolvers: dict, last_step: int) -> list[Problem]:
+    """Block when the prefix of a directory series cannot name the last step.
+
+    The step is written in the digits the prefix leaves free in the file
+    name. A step that does not fit has no file; without this check, the
+    series that reuse the previous raster (NDVI and land use) would treat it
+    as a gap and the run would only fail on reaching it.
+    """
+    problems: list[Problem] = []
+    for name, resolver in resolvers.items():
+        if not isinstance(resolver, DirectorySeriesResolver) or last_step <= resolver.max_step:
+            continue
+        kind = "GeoTIFF" if resolver.format == "geotiff" else "PCRaster 8.3"
+        problems.append(
+            Problem(
+                description=f"The {name} raster series prefix cannot name every step.",
+                reason=(
+                    f"The {kind} names of the prefix '{resolver.prefix}' hold at most step "
+                    f"{resolver.max_step}, and the simulation reaches step {last_step}."
+                ),
+                implication=(
+                    "Shorten the prefix (and rename the files) or shorten the simulation period."
+                ),
+                file=resolver.directory,
+                blocking=True,
+            )
+        )
+    return problems
 
 
 def check_coverage(

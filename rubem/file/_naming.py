@@ -45,6 +45,31 @@ def raster_series_filename(prefix: str, timestep: int) -> str:
     return f"{joined[:RASTER_SERIES_BASENAME_LENGTH]}.{joined[RASTER_SERIES_BASENAME_LENGTH:]}"
 
 
+def raster_series_capacity(prefix: str) -> int:
+    """The largest step an 8.3 name with ``prefix`` can hold.
+
+    The prefix and the step share the 11 characters of the name (8 of the
+    base name and 3 of the extension): a 4-letter prefix leaves 7 digits
+    (9 999 999 steps), a 7-letter one leaves 4 (9 999 steps).
+    """
+    _validate_prefix(prefix)
+    return 10 ** (RASTER_SERIES_DIGITS - len(prefix)) - 1
+
+
+def output_raster_capacity(prefix: str) -> int:
+    """The largest step a GeoTIFF name with ``prefix`` can hold.
+
+    The prefix and the step share 10 characters: a 7-letter prefix leaves 3
+    digits (999 steps, less than 3 years in daily mode).
+    """
+    if not prefix or len(prefix) >= OUTPUT_RASTER_NAME_LENGTH:
+        raise ValueError(
+            f"Output prefix '{prefix}' must have between 1 and "
+            f"{OUTPUT_RASTER_NAME_LENGTH - 1} characters."
+        )
+    return 10 ** (OUTPUT_RASTER_NAME_LENGTH - len(prefix)) - 1
+
+
 def get_raster_series_filepath(directory, prefix: str, timestep: int) -> str:
     """Return the absolute path of a raster series member.
 
