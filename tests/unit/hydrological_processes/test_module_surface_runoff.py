@@ -192,12 +192,33 @@ class TestSurfaceRunoffModule:
         assert result == pytest.approx(expected)
 
     @pytest.mark.unit
-    def test_csrCalc_Cwp_P_24_RCD_eq_0(self):
+    def test_csrCalc_Cwp_RCD_eq_0_with_rain(self):
+        # With rain, C_wp = 0 and RCD = 0 still give 0/0 (outside the domain).
         cwp = pcr.scalar(0.0)
-        p_24 = pcr.scalar(0.0)
+        p_24 = pcr.scalar(1.0)
         rcd = pcr.scalar(0.0)
         with pytest.raises(RuntimeError, match="pcrfdiv: operator /: Domain Error"):
             SurfaceRunoff.get_actual_runoff_coef(cwp, p_24, rcd)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(("cwp", "rcd"), [(0.0, 0.0), (1.0, 4.0), (0.4, 4.0)])
+    def test_csr_is_zero_on_a_dry_step_without_division(self, cwp, rcd):
+        """P_MD = 0 gives C_SR = 0 also with C_wp = 1, where S5 would be 0/0."""
+        field = SurfaceRunoff.get_actual_runoff_coef(pcr.scalar(cwp), pcr.scalar(0.0), rcd)
+
+        assert generalfunctions.getCellValue(field, 0, 0) == 0.0
+
+    @pytest.mark.unit
+    def test_csr_field_with_cwp_1_on_a_dry_step_has_no_missing_value(self):
+        import numpy as np
+
+        cwp = pcr.spatial(pcr.scalar(1.0))
+        dry = pcr.spatial(pcr.scalar(0.0))
+
+        field = SurfaceRunoff.get_actual_runoff_coef(cwp, dry, 4.0)
+
+        values = pcr.pcr2numpy(field, np.nan)
+        assert np.all(values == 0.0)
 
     @pytest.mark.unit
     def test_csrCalc_None_values(self):

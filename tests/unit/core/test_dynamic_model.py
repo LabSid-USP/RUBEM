@@ -613,6 +613,41 @@ class TestDailySurfaceRunoff:
         assert np.all(itp == 0.0)
 
 
+class TestDryStepWithPotentialCoefficientOne:
+    @pytest.mark.unit
+    def test_a_dry_day_gives_no_missing_value_and_the_next_day_recovers(self, tmp_path):
+        """C_wp = 0.99999... in float64 becomes 1.0 in float32.
+
+        Manning 0.0175, theta_PM = 0.32 and weights (0.7875, 0.2125, 0) give
+        C_per = 0.9 + 0.1 (theta_CC = 0.40, above theta_PM). On a dry day S5
+        would be 0/0 and the missing value would enter the root zone moisture
+        and stay there for every later step.
+        """
+        import numpy as np
+
+        document = write_synthetic_daily_document(str(tmp_path), timesteps=3)
+        tables = document["lookup_tables"]
+        with open(tables["manning"], "w", encoding="utf8") as handle:
+            handle.write("3 0.0175\n4 0.0175\n")
+        with open(tables["t_wp"], "w", encoding="utf8") as handle:
+            handle.write("1 0.32\n")
+        # Field capacity above the wilting point, as in a real soil.
+        with open(tables["t_fcap"], "w", encoding="utf8") as handle:
+            handle.write("1 0.40\n")
+        document["model_calibration_parameters"].update(w_1=0.7875, w_2=0.2125, w_3=0.0)
+        document["model_initial_soil_conditions"]["t_ini"] = 0.6
+        _write_uniform_series_member(document, "precipitation", "prec", 1, 0.0)
+
+        DynamicFrameworkWrapper.load(ModelConfiguration(document, validate_input=False)).run()
+
+        for step in (1, 2, 3):
+            for variable in ("srn", "smc", "rnf", "arn"):
+                values = _read_output(tmp_path, variable, step)
+                assert np.all(np.isfinite(values)), f"{variable} at step {step}"
+        assert np.all(_read_output(tmp_path, "srn", 1) == 0.0)
+        assert np.all(_read_output(tmp_path, "srn", 2) > 0.0)
+
+
 def _write_uniform_series_member(document, series, prefix, step, value):
     """Overwrite the ``step`` raster of a series of the document with a uniform value."""
     import numpy as np

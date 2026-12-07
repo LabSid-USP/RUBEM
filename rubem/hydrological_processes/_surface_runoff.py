@@ -162,11 +162,18 @@ class SurfaceRunoff:
         ``P/n_r`` in monthly mode (the rainfall of the month divided by its rainy
         days) and the rainfall of the day in daily mode (``n_r = 1``). Since ``P_MD``
         is already a daily depth in monthly mode, ``RCD`` (mm, on the scale of
-        ``P_MD``) keeps its meaning with the time step. On a dry day ``P_MD = 0``
-        gives ``C_SR = 0``: the denominator is ``RCD * (1 - C_wp)``, not zero while
-        ``C_wp != 1``. The configuration check (``check_runoff_coefficient_domain``)
-        blocks ``C_wp >= 1`` coming from the tables and the weights and warns when
-        the slope can bring ``C_wp`` to 1.
+        ``P_MD``) keeps its meaning with the time step.
+
+        On a dry step ``P_MD = 0`` gives ``C_SR = 0`` without computing the
+        division: with ``C_wp = 1`` the denominator, ``RCD * (1 - C_wp)``, is zero
+        as well, and the 0/0 would become a missing value that the root zone
+        moisture would carry to every later step. The configuration check
+        (``check_runoff_coefficient_domain``) blocks ``C_wp >= 1`` coming from the
+        tables and the weights, but computes in float64, and a ``C_wp`` of
+        0.9999... can round to 1 in the float32 of PCRaster; it also warns when
+        the slope can bring ``C_wp`` to 1. With ``P_MD = 0`` the runoff of the
+        step is zero whatever ``C_SR`` is: the value 0 only avoids the missing
+        value.
 
         :param weighted_pot_runoff_coef: Weighted potential runoff coefficient (Cwp)
         :type weighted_pot_runoff_coef: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
@@ -180,10 +187,17 @@ class SurfaceRunoff:
         :returns: Actual runoff coefficient (Csr) [-]
         :rtype: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
         """
-        return (weighted_pot_runoff_coef * average_daily_rainfall) / (
+        denominator = (
             weighted_pot_runoff_coef * average_daily_rainfall
             - regional_consec_dryness * weighted_pot_runoff_coef
             + regional_consec_dryness
+        )
+        dry = average_daily_rainfall == 0
+        return pcr.ifthenelse(
+            dry,
+            pcr.scalar(0),
+            (weighted_pot_runoff_coef * average_daily_rainfall)
+            / pcr.ifthenelse(dry, pcr.scalar(1), denominator),
         )
 
     @staticmethod
