@@ -161,6 +161,26 @@ class TestDailyTimeStep:
         assert sp.date_of_step(12) == date(2000, 1, 12)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "day, days",
+        [
+            (date(2000, 1, 15), 31),
+            (date(2000, 2, 1), 29),
+            (date(2001, 2, 1), 28),
+            (date(2000, 4, 30), 30),
+        ],
+    )
+    def test_monthly_step_seconds_are_the_days_of_the_month(self, day, days):
+        sp = SimulationPeriod(start=date(2000, 1, 1), end=date(2001, 12, 1))
+        assert sp.seconds_in_step(day) == days * 86400
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("day", [date(2000, 1, 31), date(2000, 2, 29), date(2001, 2, 28)])
+    def test_daily_step_seconds_are_one_day(self, day):
+        sp = SimulationPeriod(start=date(2000, 1, 1), end=date(2001, 12, 31), time_step="daily")
+        assert sp.seconds_in_step(day) == 86400
+
+    @pytest.mark.unit
     def test_an_unknown_time_step_is_refused(self):
         with pytest.raises(Exception):
             SimulationPeriod(start=date(2000, 1, 1), end=date(2000, 1, 2), time_step="weekly")

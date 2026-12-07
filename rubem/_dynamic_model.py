@@ -1,7 +1,6 @@
 import logging
 import os
 import warnings
-from calendar import monthrange
 from collections.abc import Callable
 from pathlib import Path
 
@@ -542,7 +541,10 @@ class RainfallRunoffBalanceEnhancedModel(pcrfw.DynamicModel):
             self.current_surface_runoff + self.current_lateral_flow + self.current_baseflow
         )  # [mm]
 
-        conversion_den = monthrange(current_date.year, current_date.month)[1] * 24 * 3600
+        # S35: depth of the step (mm) to mean discharge over the step (m3/s),
+        # divided by the length of the step in seconds: the days of the month
+        # in monthly mode, one day (86 400 s) in daily mode.
+        conversion_den = self.config.simulation_period.seconds_in_step(current_date)
         current_cell_total_discharge_vol = (
             self.current_cell_total_discharge * self.config.grid.area * 0.001 / conversion_den
         )  # [m3/s]
@@ -551,6 +553,9 @@ class RainfallRunoffBalanceEnhancedModel(pcrfw.DynamicModel):
             self.ldd, current_cell_total_discharge_vol
         )
 
+        # First-order filter of S35, per step: x is the fraction of the previous
+        # step's discharge that remains. The time constant is -1/ln(x) steps
+        # (months in monthly mode, days in daily mode); x is not converted.
         self.current_runoff = (
             self.config.calibration_parameters.x * self.previous_cell_total_flow
             + (1 - self.config.calibration_parameters.x) * self.accumulated_cell_total_discharge

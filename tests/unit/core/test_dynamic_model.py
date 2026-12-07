@@ -874,6 +874,57 @@ class TestDailySoilMoisture:
             previous = out["smc"]
 
 
+class TestDailyDischarge:
+    @pytest.mark.unit
+    def test_the_daily_discharge_divides_the_depth_by_one_day(self, tmp_path):
+        """S35: the same depth gives 31 times more discharge over a day than over January.
+
+        At the first step the total cell depth (RNF = SR + LF + BF) of the daily run
+        is that of the monthly run with a rainydays table of 1, and the previous
+        discharge is zero in both modes. The daily discharge (ARN) must then be the
+        January monthly one times 31 (86 400 s against 31 x 86 400 s).
+        """
+        import numpy as np
+
+        daily_dir = tmp_path / "daily"
+        one_dir = tmp_path / "monthly_nr1"
+
+        _run_daily(daily_dir)
+        one_config = write_synthetic_dataset(str(one_dir))
+        _set_rainy_days(one_config, 1)
+        run_model(str(one_dir), config=one_config)
+
+        name = series_name("rnf", 1)
+        same = compare_rasters(daily_dir / "out" / name, one_dir / "out" / name)
+        assert same.equal, f"{name}:\n{same.report()}"
+        daily = _read_output(daily_dir, "arn", 1)
+        monthly = _read_output(one_dir, "arn", 1)
+        assert np.allclose(daily, 31 * monthly, rtol=1e-5)
+
+    @pytest.mark.unit
+    def test_the_x_filter_acts_per_day(self, tmp_path):
+        """S35: Q_t = x * Q_{t-1} + (1 - x) * accuflux(LDD, 0.001 * A * RNF_t / 86400), per day."""
+        import numpy as np
+        import pcraster as pcr
+
+        from tests.helpers.synthetic import CELL_SIZE, NORTH, WEST
+
+        document = _run_daily(tmp_path, timesteps=3)
+        x = document["model_calibration_parameters"]["x"]
+        pcr.setclone(ROWS, COLS, CELL_SIZE, WEST, NORTH)
+        ldd = pcr.readmap(document["rasters"]["ldd"])
+
+        previous = np.zeros((ROWS, COLS))
+        for step in (1, 2, 3):
+            rnf = pcr.readmap(str(tmp_path / "out" / series_name("rnf", step)))
+            volume = rnf * (CELL_SIZE * CELL_SIZE) * 0.001 / 86400
+            accumulated = pcr.pcr2numpy(pcr.accuflux(ldd, volume), np.nan)
+            expected = x * previous + (1 - x) * accumulated
+            arn = _read_output(tmp_path, "arn", step)
+            assert np.allclose(arn, expected, rtol=1e-5)
+            previous = arn
+
+
 class TestSeriesResolvers:
     @pytest.mark.unit
     def test_the_run_reads_the_rasters_the_resolvers_answer(self, tmp_path):

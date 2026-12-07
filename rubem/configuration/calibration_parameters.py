@@ -23,7 +23,10 @@ class CalibrationParameters(BaseModel):
         kept from one step to the next is ``exp(-alpha_gw)`` and the memory is
         ``1/alpha_gw`` steps (months in monthly mode, days in daily mode). The value is
         not converted between modes.
-    :param x: Flow recession coefficient [-].
+    :param x: First-order discharge filter coefficient (S35) [-], per time step: the
+        discharge of a step is ``x * Q_{t-1} + (1 - x) * accuflux(...)``. The time constant
+        is ``-1/ln(x)`` steps (months in monthly mode, days in daily mode). The value is not
+        converted between modes.
 
     :raises ValueError: If any parameter is out of range or the weights do not add up to 1.
     """

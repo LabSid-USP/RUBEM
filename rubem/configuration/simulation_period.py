@@ -1,4 +1,5 @@
 import logging
+from calendar import monthrange
 from datetime import date, datetime, timedelta
 from enum import StrEnum
 from typing import Self
@@ -7,6 +8,7 @@ from dateutil.relativedelta import relativedelta
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, computed_field, model_validator
 
 DATE_FORMAT = "%d/%m/%Y"
+SECONDS_PER_DAY = 24 * 3600
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +131,16 @@ class SimulationPeriod(BaseModel):
         if self.is_daily:
             return self.start_date + timedelta(days=offset)
         return self.start_date + relativedelta(months=offset)
+
+    def seconds_in_step(self, day: date | datetime) -> int:
+        """Length in seconds of the step that contains ``day`` (denominator of S35).
+
+        Monthly: the days of the calendar month of ``day`` (28 to 31, leap years
+        included) times 86 400 s, as before. Daily: 86 400 s.
+        """
+        if self.is_daily:
+            return SECONDS_PER_DAY
+        return monthrange(day.year, day.month)[1] * SECONDS_PER_DAY
 
     @property
     def step_label_format(self) -> str:
