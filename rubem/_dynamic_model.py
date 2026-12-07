@@ -161,6 +161,8 @@ class RainfallRunoffBalanceEnhancedModel(pcrfw.DynamicModel):
         self.logger.info("Reading soil attributes...")
         soil = self.__read_raster(self.config.raster_files.soil, FieldScale.NOMINAL)
 
+        # K_R (k_sat table) is a depth per time step: mm/month in monthly mode and
+        # mm/day in daily mode. The model does not convert it; the data sets the scale.
         self.logger.info("Reading hydraulic conductivity coefficient...")
         self.soil_hydraulic_conductivity_coef = self.__lookup_wrapper(
             file_path=self.config.lookuptable_files.k_sat,

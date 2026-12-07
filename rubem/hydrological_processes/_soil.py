@@ -17,12 +17,18 @@ class Soil:
         actual_soil_moist_cont: Field,
         soil_moist_cont_sat_point: Field,
     ):
-        """Return Lateral Flow in the pixel [mm].
+        """Return the lateral flow of the step in the pixel [mm] (equation S31 of the supplement).
+
+        ``LF = f * K_R * (TU_R / TU_sat)**2``. The ratio ``TU_R / TU_sat`` and ``f`` are
+        dimensionless, so ``LF`` has the unit of ``K_R``, a depth per time step. The
+        code does not convert ``K_R``: the ``k_sat`` table is in mm/month in monthly
+        mode and must be in mm/day in daily mode.
 
         :param preferred_flow_direction: preferred flow direction parameter [-]
         :type preferred_flow_direction: float
 
-        :param hydraulic_cond_coef: Hydraulic Conductivity of soil class [mm/month]
+        :param hydraulic_cond_coef: Hydraulic conductivity of the soil class, K_R
+            [mm per time step: mm/month in monthly mode, mm/day in daily mode]
         :type hydraulic_cond_coef: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
         :param actual_soil_moist_cont : Actual soil moisture content non-saturated zone [mm]
