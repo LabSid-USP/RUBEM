@@ -24,6 +24,7 @@ from pydantic import ValidationError
 
 from . import __release__
 from ._deps import require_calibration_deps, require_runtime_deps
+from .calibration import InitMethod
 from .configuration._problems import ConfigurationError
 from .configuration.app_settings import AppSettings
 from .preprocessing.cli import app as preprocess_app
@@ -70,15 +71,6 @@ class SchemaFormat(StrEnum):
 
     v1 = "v1"
     legacy = "legacy"
-
-
-class InitMethod(StrEnum):
-    """Initial populations the differential evolution can be started from."""
-
-    sobol = "sobol"
-    latinhypercube = "latinhypercube"
-    halton = "halton"
-    random = "random"
 
 
 def _parse_bounds(values: list[str] | None) -> dict[str, tuple[float, float]]:
@@ -317,6 +309,7 @@ def run(
 
 @app.command()
 def calibrate(
+    ctx: typer.Context,
     configfile: Annotated[
         Path,
         typer.Option(
@@ -349,11 +342,32 @@ def calibrate(
     maxiter: Annotated[
         int, typer.Option("--maxiter", min=1, help="Maximum number of generations.")
     ] = 100,
+    tol: Annotated[
+        float, typer.Option("--tol", min=0, help="Relative tolerance of population energies.")
+    ] = 0.01,
+    atol: Annotated[
+        float, typer.Option("--atol", min=0, help="Absolute tolerance of population energies.")
+    ] = 0.0,
+    stall_generations: Annotated[
+        int,
+        typer.Option(
+            "--stall-generations",
+            min=0,
+            help="Generations over which to check NSE gain (0 disables).",
+        ),
+    ] = 0,
+    stall_min_delta_nse: Annotated[
+        float,
+        typer.Option(
+            "--stall-min-delta-nse", min=0, help="Minimum best NSE gain over the stall window."
+        ),
+    ] = 0.001,
     popsize: Annotated[
         int, typer.Option("--popsize", min=1, help="Population multiplier of the search.")
     ] = 15,
     seed: Annotated[
-        int | None, typer.Option("--seed", help="Seed of the differential evolution.")
+        int | None,
+        typer.Option("--seed", help="Search seed. Omit to draw and record a 32-bit seed."),
     ] = None,
     workers: Annotated[
         int | None,
@@ -416,6 +430,10 @@ def calibrate(
         "variable": variable,
         "spinup_steps": spinup_steps,
         "maxiter": maxiter,
+        "tol": tol,
+        "atol": atol,
+        "stall_generations": stall_generations,
+        "stall_min_delta_nse": stall_min_delta_nse,
         "popsize": popsize,
         "seed": seed,
         "init": init.value,
@@ -441,7 +459,11 @@ def calibrate(
         print("Loading configuration and validating inputs...", flush=True)
         print("Calibration started...", flush=True)
         result = run_calibration(
-            configfile, observed, run_dir, CalibrationSettings(**settings_arguments)
+            configfile,
+            observed,
+            run_dir,
+            CalibrationSettings(**settings_arguments),
+            argv=ctx.obj or (),
         )
     except (ConfigurationError, ValidationError, ValueError) as e:
         # A configuration the user can fix: no traceback, the message says what.
@@ -588,12 +610,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     :raises SystemExit(2): If the arguments are invalid or the program is
         interrupted by the user.
     """
-    arguments = _legacy_arguments(sys.argv[1:] if argv is None else argv)
+    invocation = tuple(sys.argv) if argv is None else ("rubem", *argv)
+    _run_cli(invocation[1:], invocation)
+
+
+def _run_cli(arguments: Sequence[str], invocation: Sequence[str]) -> None:
+    """Dispatch RUBEM arguments and carry the original command through parsing."""
+    arguments = _legacy_arguments(arguments)
     try:
         # Outside standalone mode a ``typer.Exit`` (``--version``, ``--help``,
         # a failed run) comes back as its exit code; a command that returns
         # normally yields ``None``.
-        code = app(args=arguments, prog_name="rubem", standalone_mode=False)
+        code = app(args=arguments, prog_name="rubem", standalone_mode=False, obj=invocation)
     except typer.Abort as e:
         logger.critical("RUBEM was interrupted by the user.")
         raise SystemExit(2) from e

@@ -232,6 +232,68 @@ def minmax_command(
         print(path)
 
 
+@app.command("check-stations")
+def check_stations_command(
+    stations: Annotated[
+        Path, typer.Argument(exists=True, dir_okay=False, help="Monthly rainfall station CSV.")
+    ],
+    output: Annotated[
+        Path,
+        typer.Option("-o", "--output", dir_okay=False, help="Station summary CSV to write."),
+    ],
+    start_year: Annotated[int, typer.Option(min=1, max=9999, help="Calendar year of step 1.")],
+    series: Annotated[
+        Path | None,
+        typer.Option(
+            dir_okay=False,
+            help="Station-year CSV to write with the double mass and cumulative deviation columns.",
+        ),
+    ] = None,
+    start_month: Annotated[int, typer.Option(min=1, max=12, help="Calendar month of step 1.")] = 1,
+    year_start_month: Annotated[
+        int, typer.Option(min=1, max=12, help="First month of each reporting year.")
+    ] = 1,
+    min_months: Annotated[
+        int, typer.Option(min=1, max=12, help="Minimum observed months for a station-year total.")
+    ] = 12,
+    stations_format: Annotated[
+        str, typer.Option(help="Station layout: matrix or long.")
+    ] = "matrix",
+    delimiter: Annotated[str, typer.Option(help="Station file column delimiter.")] = ";",
+    significance: Annotated[
+        float,
+        typer.Option(help="Significance level of each statistic: 0.1, 0.05 or 0.01."),
+    ] = 0.01,
+    exclude_from_reference: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--exclude-from-reference",
+            help="Station to test but keep out of every reference (repeatable).",
+        ),
+    ] = None,
+) -> None:
+    """Test monthly rainfall stations for breaks against a regional vector before kriging."""
+    from .station_consistency import check_stations
+
+    print(
+        _run(
+            lambda: check_stations(
+                stations,
+                output,
+                start_year=start_year,
+                start_month=start_month,
+                year_start_month=year_start_month,
+                min_months=min_months,
+                stations_format=stations_format,
+                delimiter=delimiter,
+                series=series,
+                significance=significance,
+                exclude_from_reference=exclude_from_reference or (),
+            )
+        )
+    )
+
+
 @app.command("krige")
 def krige_command(
     stations: Annotated[
@@ -297,7 +359,8 @@ def krige_command(
 
     require_runtime_deps()
     require_preprocessing_deps()
-    from .kriging_series import CoordinatesType, NegativePolicy, StationsFormat, krige_file
+    from .kriging_series import CoordinatesType, NegativePolicy, krige_file
+    from .stations import StationsFormat
 
     def operation():
         return krige_file(

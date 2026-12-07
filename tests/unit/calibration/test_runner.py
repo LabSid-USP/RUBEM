@@ -1,15 +1,19 @@
 """The calibration runner: a small deterministic differential evolution and its artifacts."""
 
 import csv
+import errno
+import functools
 import inspect
 import json
 import logging
 import multiprocessing
 import os
+import platform
 import shutil
+import stat
 import subprocess
 import sys
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
@@ -19,7 +23,8 @@ import pytest
 from rubem import _deps
 from rubem.api import Model
 from rubem.calibration import runner
-from rubem.calibration.objective import Series
+from rubem.calibration._worker import _write_record
+from rubem.calibration.objective import INADMISSIBLE_OBJECTIVE, Series, objective
 from rubem.calibration.parameters import (
     CALIBRATION_PARAMETERS,
     FREE_PARAMETERS,
@@ -113,6 +118,20 @@ def read_evaluations(path):
         return list(csv.DictReader(table))
 
 
+def interrupt_artifact_write(monkeypatch, filename):
+    """Simulate a short write followed by an I/O error at the artifact's actual path."""
+    open_path = Path.open
+
+    def fail_write(path, mode="r", *args, **kwargs):
+        if path.name == filename and "w" in mode:
+            with open_path(path, mode, *args, **kwargs) as stream:
+                stream.write("partial output")
+            raise OSError("artifact write failed")
+        return open_path(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_write)
+
+
 def read_station_table(path):
     """Read one of the ``;``-separated per-station tables of a run directory."""
     with path.open(encoding="utf-8", newline="") as table:
@@ -200,6 +219,9 @@ class TestCalibration:
         data, result = calibrated
         summary = json.loads(result.result_json.read_text(encoding="utf-8"))
 
+        assert summary["termination"] == "maxiter"
+        assert summary["success"] is result.success
+        assert summary["message"] == result.message
         assert summary["nfev"] == result.evaluations
         assert summary["nit"] == result.generations
         assert summary["population_size"] == len(INIT)
@@ -226,6 +248,38 @@ class TestCalibration:
         )
         document = json.loads(result.calibrated_config.read_text(encoding="utf-8"))
         assert "CALIBRATION" in document, "a legacy configuration stays legacy"
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("probe_objective", [1.0, 0.5], ids=["tie", "rejected-polish-probe"])
+    def test_station_metrics_follow_the_optimizer_winner(
+        self, dataset, monkeypatch, probe_objective
+    ):
+        def search(function, search_bounds, **kwargs):
+            context = function.keywords["context"]
+            members = kwargs["init"][:2]
+            for index, member in enumerate(members):
+                record = {
+                    "parameters": context.space.to_parameters(member),
+                    "objective": probe_objective if index == 0 else 1.0,
+                    "nse": 0.99,
+                    "station_metrics": {"1": {"pairs": 3, "rmse": index + 1.0}},
+                }
+                (Path(context.evaluations_dir) / f"{index}.json").write_text(json.dumps(record))
+            return scipy_optimize.OptimizeResult(
+                x=members[1],
+                fun=1.0,
+                nfev=2,
+                nit=0,
+                success=True,
+                message="done",
+                population=members,
+            )
+
+        monkeypatch.setattr(scipy_optimize, "differential_evolution", search)
+        result = dataset.calibrate()
+
+        assert result.best_parameters["alpha"] == INIT[1, 0]
+        assert float(read_station_table(result.stations_csv)[0]["rmse"]) == 2.0
 
     @pytest.mark.unit
     def test_the_best_row_of_the_table_is_what_was_written_back(self, calibrated):
@@ -402,17 +456,17 @@ class TestProcessTopology:
         assert executor.built_with["max_workers"] == 2
         assert executor.built_with["max_tasks_per_child"] == 1
         assert executor.built_with["mp_context"].get_start_method() == "spawn"
-        # The pool is closed even though the search raised, and the map of that
-        # very pool is what the search was told to evaluate with.
+        # The pool is also closed when the optimizer raises.
         assert executor.shutdowns == 1
-        assert broken_search["workers"].__self__ is executor
         assert multiprocessing.active_children() == []
 
     @pytest.mark.unit
     def test_the_search_is_given_the_documented_arguments(self, dataset, broken_search):
         with pytest.raises(RuntimeError, match="the search broke"):
-            dataset.calibrate()
+            dataset.calibrate(tol=0.03, atol=1.5)
 
+        assert broken_search["tol"] == 0.03
+        assert broken_search["atol"] == 1.5
         assert broken_search["bounds"] == bounds()
         assert broken_search["strategy"] == "best1exp"
         assert broken_search["maxiter"] == 1
@@ -451,69 +505,349 @@ class TestProgress:
         # SciPy reads the signature of the callback: only a callback whose one
         # parameter is called ``intermediate_result`` is given the result of the
         # generation, any other is called with the old ``(x, convergence)`` pair.
-        assert set(inspect.signature(_Progress(Path())).parameters) == {"intermediate_result"}
+        assert set(
+            inspect.signature(_Progress(Path("evaluations"), Path("evaluations.csv"))).parameters
+        ) == {"intermediate_result"}
 
     @pytest.mark.unit
-    def test_the_callback_logs_the_generation_and_lets_the_search_go_on(
-        self, tmp_path, progress_log, capfd
+    def test_each_generation_checkpoints_all_evaluations_before_the_search_returns(
+        self, dataset, monkeypatch
     ):
-        evaluations = tmp_path / "evaluations"
-        evaluations.mkdir()
-        (evaluations / "one.json").write_text("{}", encoding="utf8")
-        callback = _Progress(evaluations)
+        table = dataset.run_dir / "evaluations.csv"
 
-        stop = callback(scipy_optimize.OptimizeResult(fun=12.5, nit=3))
+        def search(function, search_bounds, **kwargs):
+            context = function.keywords["context"]
+            directory = Path(context.evaluations_dir)
+            callback = kwargs["callback"]
 
-        assert stop is False, "the callback never halts the search"
-        assert callback.generations == 3
-        assert "Generation 3" in progress_log.text
-        assert "12.5" in progress_log.text
-        assert "1 evaluation" in progress_log.text
-        # A record without an objective is not the best one; a callback that
-        # read it as a candidate would end the search it is only watching.
-        assert "best NSE n/a" in progress_log.text
-        assert capfd.readouterr().out == "", "the library logs, it does not print"
+            def write_member(index):
+                record = {
+                    "id": f"candidate-{index}",
+                    "parameters": context.space.to_parameters(INIT[index]),
+                    "objective": float(index + 1),
+                    "nse": 0.75,
+                }
+                (directory / f"{index}.json").write_text(json.dumps(record), encoding="utf8")
+
+            write_member(1)
+            callback.initial_population([2.0])
+            for generation, index in enumerate([0, 2], start=1):
+                write_member(index)
+                callback.batch_size = 1
+                assert not callback(scipy_optimize.OptimizeResult(nit=generation, fun=1.0))
+                rows = read_evaluations(table)
+                indices = sorted(range(generation + 1), key=lambda i: INIT[i, 0])
+                assert [row["id"] for row in rows] == [f"candidate-{i}" for i in indices]
+                assert [float(row["alpha"]) for row in rows] == INIT[indices, 0].tolist()
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(scipy_optimize, "differential_evolution", search)
+        with pytest.raises(KeyboardInterrupt):
+            dataset.calibrate()
 
     @pytest.mark.unit
-    def test_the_generation_line_carries_the_best_efficiency_of_the_records(
+    def test_retrying_an_older_record_does_not_count_its_error_in_this_generation(
         self, tmp_path, progress_log
     ):
+        table = tmp_path / "evaluations.csv"
+        callback = _Progress(tmp_path, table)
+        initial = tmp_path / "initial.json"
+        initial.write_text("{")
+        callback.initial_population([INADMISSIBLE_OBJECTIVE])
+
+        initial.write_text(json.dumps({"id": "initial", "error": "initial failure"}))
+        (tmp_path / "current.json").write_text(json.dumps({"id": "current", "error": None}))
+        callback.batch_size = 1
+        assert not callback(scipy_optimize.OptimizeResult(nit=1, fun=1.0))
+        assert [row["id"] for row in read_evaluations(table)] == ["current", "initial"]
+        assert "2 evaluation(s) recorded, 0 failed this generation" in progress_log.text
+
+    @pytest.mark.unit
+    def test_a_failed_evaluations_update_preserves_the_previous_checkpoint(
+        self, tmp_path, monkeypatch
+    ):
+        table = tmp_path / "evaluations.csv"
+        completed = {"id": "completed", "objective": 1.0}
+        runner._write_evaluations_csv(table, [completed])
+        previous = table.read_bytes()
+
         evaluations = tmp_path / "evaluations"
         evaluations.mkdir()
-        for name, objective_value, nse in (("a", 4.0, 0.25), ("b", 1.0, 0.75)):
-            (evaluations / f"{name}.json").write_text(
-                json.dumps({"id": name, "objective": objective_value, "nse": nse, "error": None}),
-                encoding="utf8",
+        for record in (completed, {"id": "pending", "objective": 2.0}):
+            (evaluations / f"{record['id']}.json").write_text(json.dumps(record))
+        callback = _Progress(evaluations, table)
+        with monkeypatch.context() as locked:
+            interrupt_artifact_write(locked, table.name)
+            assert callback(scipy_optimize.OptimizeResult(fun=1.0, nit=2)) is False
+
+        assert table.read_bytes() == previous
+        assert not list(tmp_path.glob(".evaluations.csv-*"))
+        callback(scipy_optimize.OptimizeResult(fun=1.0, nit=3))
+        assert [row["id"] for row in read_evaluations(table)] == ["completed", "pending"]
+
+    @pytest.mark.unit
+    def test_open_file_hint_ignores_unrelated_checkpoint_errors(self):
+        staging_denied = PermissionError(errno.EACCES, "Access denied", "staging")
+        staging_denied.winerror = 5
+        assert runner._open_file_hint(staging_denied) == ""
+
+        posix_denied = PermissionError(errno.EACCES, "Access denied", "staged", None, "table")
+        assert runner._open_file_hint(posix_denied) == ""
+        assert runner._open_file_hint(OSError(errno.ENOSPC, "Disk full")) == ""
+
+    @pytest.mark.unit
+    @pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="requires directory fsync")
+    @pytest.mark.parametrize("directory_error", [errno.EINVAL, errno.EBADF, errno.EIO])
+    def test_checkpoint_syncs_the_file_before_publication_and_the_directory_afterwards(
+        self, tmp_path, monkeypatch, directory_error
+    ):
+        table = tmp_path / "evaluations.csv"
+        synced = []
+
+        def sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                assert table.is_file()
+                synced.append("directory")
+                raise OSError(directory_error, "directory sync")
+            assert not table.exists()
+            assert os.fstat(fd).st_size > 0
+            synced.append("file")
+
+        monkeypatch.setattr(os, "fsync", sync)
+        if directory_error != errno.EIO:
+            runner._write_evaluations_csv(table, [])
+        else:
+            with pytest.raises(OSError) as caught:
+                runner._write_evaluations_csv(table, [])
+            assert caught.value.errno == directory_error
+        assert synced == ["file", "directory"]
+
+    @pytest.mark.unit
+    @pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="requires directory fsync")
+    def test_table_is_published_when_directory_cannot_be_opened_for_sync(
+        self, tmp_path, monkeypatch
+    ):
+        table = tmp_path / "evaluations.csv"
+        original_open = os.open
+
+        def open_fd(path, flags, *args, **kwargs):
+            if path == tmp_path and flags & os.O_DIRECTORY:
+                raise PermissionError(errno.EACCES, "directory cannot be opened for sync")
+            return original_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", open_fd)
+        runner._write_evaluations_csv(table, [{"id": "published"}])
+        assert [row["id"] for row in read_evaluations(table)] == ["published"]
+
+    @pytest.mark.unit
+    def test_generation_lines_report_batch_failures_and_time_between_lines(
+        self, tmp_path, progress_log, monkeypatch
+    ):
+        callback = _Progress(tmp_path, tmp_path / "evaluations.csv", previous_line=10.0)
+        times = iter([12.0, 15.5])
+        monkeypatch.setattr(runner.time, "monotonic", lambda: next(times))
+        for name, error in [("a", "model failed"), ("b", "inadmissible"), ("c", None)]:
+            (tmp_path / f"{name}.json").write_text(json.dumps({"error": error}))
+
+        assert not callback(scipy_optimize.OptimizeResult(nit=1, fun=objective(0.75)))
+        assert (
+            "best NSE 0.750000, 3 evaluation(s) recorded, 1 failed this generation, 2.00 s"
+            in progress_log.text
+        )
+        assert not callback(scipy_optimize.OptimizeResult(nit=2, fun=objective(0.75)))
+        assert "3 evaluation(s) recorded, 0 failed this generation, 3.50 s" in progress_log.text
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("initial", "nse", "threshold", "expected_stop"),
+        [
+            (0.378, 0.503, 0.125, False),
+            (-0.767, -0.718, 0.049, False),
+            (0.378, 0.502999, 0.125, True),
+            (0.5, 0.500000000000001, 2e-15, True),
+            (0.378, 0.378, 1e-20, True),
+        ],
+    )
+    def test_stall_threshold_at_floating_point_precision(
+        self, tmp_path, initial, nse, threshold, expected_stop
+    ):
+        callback = _Progress(
+            tmp_path,
+            tmp_path / "evaluations.csv",
+            stall_generations=1,
+            stall_min_delta_nse=threshold,
+        )
+        callback.initial_population([objective(initial)])
+
+        assert callback(scipy_optimize.OptimizeResult(nit=1, fun=objective(nse))) is expected_stop
+
+    @pytest.mark.unit
+    def test_gain_is_measured_over_the_whole_sliding_window(self, tmp_path):
+        callback = _Progress(
+            tmp_path, tmp_path / "evaluations.csv", stall_generations=2, stall_min_delta_nse=0.125
+        )
+        callback.initial_population([objective(0.5)])
+        stops = [
+            callback(scipy_optimize.OptimizeResult(nit=i, fun=objective(nse)))
+            for i, nse in enumerate([0.5625, 0.625, 0.6875, 0.6875], start=1)
+        ]
+        assert stops == [False, False, False, True]
+
+    @pytest.mark.unit
+    def test_empty_and_inadmissible_batches_do_not_trigger_model_failure(
+        self, tmp_path, progress_log
+    ):
+        callback = _Progress(tmp_path, tmp_path / "evaluations.csv", stall_generations=1)
+        callback.initial_population([])
+        (tmp_path / "rejected.json").write_text(json.dumps({"error": "inadmissible"}))
+        callback.batch_size = 1
+        assert not callback(scipy_optimize.OptimizeResult(nit=1, fun=INADMISSIBLE_OBJECTIVE))
+        assert "best NSE n/a" in progress_log.text
+        assert "0 failed this generation" in progress_log.text
+
+
+class TestStopping:
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("success", "nit", "maxcv", "expected"),
+        [(False, 0, 0, "error"), (False, 1, 0.1, "error"), (True, 1, 0, "converged")],
+    )
+    def test_optimizer_status_at_and_before_the_limit(
+        self, dataset, monkeypatch, success, nit, maxcv, expected
+    ):
+        def search(function, search_bounds, **kwargs):
+            member = kwargs["x0"]
+            value = function(member)
+            winner = member.copy()
+            if maxcv:
+                winner[2:4] = (0.6, 0.5)
+            return scipy_optimize.OptimizeResult(
+                x=winner,
+                fun=np.inf if maxcv else value,
+                success=success,
+                nit=nit,
+                maxcv=maxcv,
+                message="optimizer status",
+                nfev=1,
+                population=kwargs["init"],
             )
 
-        _Progress(evaluations)(scipy_optimize.OptimizeResult(fun=1.0, nit=2))
+        monkeypatch.setattr(scipy_optimize, "differential_evolution", search)
+        result = dataset.calibrate(maxiter=1)
+        summary = json.loads(result.result_json.read_text())
+        assert summary["termination"] == expected
+        assert summary["success"] is success
+        assert summary["message"] == "optimizer status"
+        assert summary["best_parameters"] == pytest.approx(dataset.parameters)
+        assert summary["best_objective"] == float(
+            read_evaluations(result.evaluations_csv)[0]["objective"]
+        )
 
-        # SciPy reports the objective; the efficiency behind it is read from
-        # the records, which is where the workers write it.
-        assert "Generation 2" in progress_log.text
-        assert "best NSE 0.750000" in progress_log.text
-        assert "2 evaluation(s) recorded" in progress_log.text
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("window", "delta", "atol", "reason", "generations", "success"),
+        [(2, 0.001, 0, "stalled", 2, False), (0, -1, 1e25, "converged", 1, True)],
+    )
+    def test_search_records_the_stopping_reason(
+        self, dataset, window, delta, atol, reason, generations, success
+    ):
+        result = dataset.calibrate(
+            init="sobol",
+            fixed={"w_1": 0.2, "w_2": 0.2},
+            popsize=1,
+            maxiter=10,
+            tol=0,
+            atol=atol,
+            stall_generations=window,
+            stall_min_delta_nse=delta,
+        )
+        summary = json.loads(result.result_json.read_text())
+        assert summary["termination"] == reason
+        assert summary["success"] is result.success is success
+        assert summary["nit"] == generations
+        assert summary["settings"]["stall_generations"] == window
+        assert summary["settings"]["stall_min_delta_nse"] == 0.001
+        assert summary["settings"]["tol"] == 0
+        assert summary["settings"]["atol"] == atol
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("polishing", [False, True], ids=["failed-generation", "failed-polish"])
+    def test_failures_after_a_usable_initial_population(self, dataset, monkeypatch, polishing):
+        count = 0
+
+        def evaluate(vector, *, context):
+            nonlocal count
+            count += 1
+            nse = count / 10 if count <= 8 else None
+            value = objective(nse) if nse is not None else INADMISSIBLE_OBJECTIVE
+            _write_record(
+                context,
+                "",
+                context.space.to_parameters(vector),
+                nse,
+                {},
+                value,
+                0,
+                None if nse is not None else "model failed",
+            )
+            return value
+
+        # A single thread keeps the injected objective deterministic. SciPy still calls
+        # the real map and callback, including its singleton map calls during polishing.
+        monkeypatch.setattr(runner, "_pool", lambda _: ThreadPoolExecutor(max_workers=1))
+        monkeypatch.setattr(runner, "evaluate", evaluate)
+        settings = dict(init="sobol", fixed={"w_1": 0.2, "w_2": 0.2}, popsize=1)
+        if polishing:
+            dataset.calibrate(maxiter=0, polish=True, **settings)
+        else:
+            with pytest.raises(
+                CalibrationError, match="Every evaluation of generation 1 failed.*model failed"
+            ):
+                dataset.calibrate(maxiter=5, **settings)
+
+        summary = json.loads((dataset.run_dir / "result.json").read_text())
+        assert summary["termination"] == ("maxiter" if polishing else "error")
+        assert summary["best_nse"] == 0.8
+        assert summary["nfev"] == count
+        assert ("best_series" in summary["artifacts"]) is polishing
+        if polishing:
+            assert count > 8
+        else:
+            assert count == 16
 
 
 class TestReproducibility:
     @pytest.mark.unit
-    def test_two_runs_of_one_seed_write_the_same_table(self, dataset, capfd):
+    def test_two_runs_of_one_seed_write_the_same_table(self, dataset, capfd, progress_log):
+        # No seed was given, so the first run draws one. The second run is that
+        # integer passed back in, which is what repeating the calibration means.
         first = calibrate(
             dataset.config_file,
             dataset.observed,
             dataset.run_dir / "first",
-            dataset.settings(),
+            dataset.settings(seed=None),
         )
+        summary = json.loads(first.result_json.read_text(encoding="utf-8"))
+        provenance = json.loads((first.run_dir / "provenance.json").read_text(encoding="utf-8"))
+        seed = summary["settings"]["seed"]
+
+        assert isinstance(seed, int)
+        assert 0 <= seed < 2**32
+        assert provenance["settings"] == summary["settings"]
+        assert summary["artifacts"]["provenance_json"] == str(first.run_dir / "provenance.json")
+        assert provenance["argv"] == []
+        assert f"Seed: {seed} (drawn, none was given)" in progress_log.text
+
         second = calibrate(
             dataset.config_file,
             dataset.observed,
             dataset.run_dir / "second",
-            dataset.settings(),
+            dataset.settings(seed=seed),
         )
 
         def candidates(result):
             return [
-                tuple(row[name] for name in CALIBRATION_PARAMETERS)
+                tuple(row[name] for name in (*CALIBRATION_PARAMETERS, "nse", "objective", "error"))
                 for row in read_evaluations(result.evaluations_csv)
             ]
 
@@ -525,6 +859,9 @@ class TestReproducibility:
         assert first.best_parameters == second.best_parameters
         assert first.best_objective == second.best_objective
         assert first.evaluations == second.evaluations
+        replayed = json.loads(second.result_json.read_text(encoding="utf-8"))
+        assert replayed["settings"]["seed"] == seed
+        assert progress_log.text.count("drawn, none was given") == 1
         # The library logs, the command line prints, and the workers are silent:
         # the newline the PCRaster framework prints when a worker exits goes to
         # the null device, and the warnings of an unvalidated load, which the
@@ -536,7 +873,190 @@ class TestReproducibility:
         assert "WARNING" not in err and "No handlers could be found" not in err
 
 
+def _provenance(run_dir):
+    return json.loads((Path(run_dir) / "provenance.json").read_text(encoding="utf-8"))
+
+
+class TestProvenance:
+    @pytest.mark.unit
+    def test_names_for_wrapped_and_moduleless_strategies(self):
+        class Strategy:
+            def __call__(self, candidate, population, rng=None):
+                return population[candidate]
+
+        assert runner._strategy_name(Strategy()) == f"{Strategy.__module__}.{Strategy.__qualname__}"
+        Strategy.__module__ = None
+        assert runner._strategy_name(functools.partial(Strategy())) == (
+            f"functools.partial({Strategy.__qualname__})"
+        )
+
+    @pytest.mark.unit
+    def test_a_callable_strategy_runs_and_is_recorded_by_name(self, dataset):
+        candidates = []
+
+        def strategy(candidate, population, rng=None):
+            candidates.append(candidate)
+            return population[candidate]
+
+        result = dataset.calibrate(strategy=strategy)
+
+        assert candidates, "SciPy called the supplied strategy"
+        name = f"{strategy.__module__}.{strategy.__qualname__}"
+        assert _provenance(result.run_dir)["settings"]["strategy"] == name
+        summary = json.loads(result.result_json.read_text(encoding="utf-8"))
+        assert summary["settings"]["strategy"] == name
+
+    @pytest.mark.unit
+    def test_an_interrupted_search_already_has_provenance_with_the_resolved_settings(
+        self, dataset, broken_search, progress_log
+    ):
+        # The stand-in raises on the first call, before any evaluation. The
+        # provenance is written before that call, beside the observed summary,
+        # and the summary of a finished search does not exist yet.
+        with pytest.raises(RuntimeError, match="the search broke"):
+            dataset.calibrate(seed=None)
+
+        assert (dataset.run_dir / "observed.csv").is_file()
+        assert (dataset.run_dir / "provenance.json").is_file()
+        assert not (dataset.run_dir / "result.json").exists()
+
+        import datetime
+
+        import pcraster
+        import scipy
+        from osgeo import gdal
+
+        import rubem
+
+        document = _provenance(dataset.run_dir)
+        seed = document["settings"]["seed"]
+        started = datetime.datetime.fromisoformat(document["started_at"])
+
+        assert isinstance(seed, int)
+        assert 0 <= seed < 2**32
+        assert broken_search["rng"] == seed
+        assert f"Seed: {seed} (drawn, none was given)" in progress_log.text
+        assert started.utcoffset() == datetime.timedelta(0)
+        assert document["rubem"] == rubem.__version__
+        assert document["python"] == platform.python_version()
+        assert document["scipy"] == scipy.__version__
+        assert document["numpy"] == np.__version__
+        assert document["pcraster"] == pcraster.__version__
+        assert document["gdal"] == gdal.VersionInfo("RELEASE_NAME")
+        assert document["platform"] == platform.platform()
+        assert document["cpu_count"] == os.cpu_count()
+        assert document["workers"] == 2
+        assert document["argv"] == []
+        assert document["configuration"] == str(dataset.config_file.absolute())
+        assert document["observed"] == str(dataset.observed.absolute())
+        assert document["run_dir"] == str(dataset.run_dir.absolute())
+        assert document["settings"]["workers"] == document["workers"]
+        assert document["settings"]["init"] == INIT.tolist()
+
+    @pytest.mark.unit
+    def test_provenance_omits_the_source_when_git_is_not_on_path(
+        self, dataset, broken_search, monkeypatch
+    ):
+        # ``git`` is invoked by name, so an empty PATH is an installation with
+        # no checkout. The file is still written, without a source object.
+        monkeypatch.setenv("PATH", "")
+        with pytest.raises(RuntimeError, match="the search broke"):
+            dataset.calibrate(seed=1)
+
+        assert "source" not in _provenance(dataset.run_dir)
+
+
 class TestFailures:
+    @pytest.mark.unit
+    def test_an_invalid_strategy_leaves_the_run_directory_available_for_retry(self, dataset):
+        with pytest.raises(ValueError) as failure:
+            dataset.calibrate(strategy="best1expp")
+
+        assert not (dataset.run_dir / "provenance.json").exists()
+        assert "best1expp" in str(failure.value)
+        result = dataset.calibrate(maxiter=0)
+        assert result.result_json.is_file()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("blocked_directory", ["temp", "evaluations"])
+    def test_a_directory_creation_failure_leaves_the_run_directory_available_for_retry(
+        self, dataset, blocked_directory
+    ):
+        blocked = (
+            dataset.temp_dir if blocked_directory == "temp" else dataset.run_dir / "evaluations"
+        )
+        blocked.parent.mkdir(exist_ok=True)
+        blocked.touch()
+
+        with pytest.raises(CalibrationError) as failure:
+            dataset.calibrate()
+
+        assert str(blocked) in str(failure.value)
+        assert not (dataset.run_dir / "provenance.json").exists()
+        blocked.unlink()
+        result = dataset.calibrate(maxiter=0)
+        assert result.result_json.is_file()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("settings", "message"),
+        [
+            ({"mutation": (3, 3)}, "Mutation constants"),
+            ({"init": "foo"}, "initial population method"),
+            ({"init": INIT[:4]}, "at least five members"),
+        ],
+    )
+    def test_invalid_solver_settings_are_rejected_before_creating_artifacts(
+        self, dataset, settings, message
+    ):
+        with pytest.raises(ValueError, match=message):
+            dataset.calibrate(**settings)
+
+        assert not dataset.run_dir.exists()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("filename", ["provenance.json", "observed.csv", "result.json"])
+    def test_the_temp_directory_cannot_claim_an_output_file(self, dataset, filename):
+        with pytest.raises(CalibrationError, match=filename):
+            dataset.calibrate(temp_dir=str(dataset.run_dir / filename / "scratch"))
+
+        assert not dataset.run_dir.exists()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("input_attribute", ["config_file", "observed"])
+    def test_provenance_cannot_overwrite_an_input(self, dataset, progress_log, input_attribute):
+        dataset.run_dir.mkdir()
+        path = dataset.run_dir / "provenance.json"
+        original = getattr(dataset, input_attribute).read_bytes()
+        path.write_bytes(original)
+        setattr(dataset, input_attribute, path)
+
+        with pytest.raises(CalibrationError, match="would overwrite an input file"):
+            dataset.calibrate(seed=None)
+
+        assert path.read_bytes() == original
+        assert list(dataset.run_dir.iterdir()) == [path]
+        assert not dataset.temp_dir.exists()
+        assert "drawn, none was given" not in progress_log.text
+
+    @pytest.mark.unit
+    def test_negative_seed_is_refused_before_creating_artifacts(self, dataset):
+        with pytest.raises(ValueError, match="seed must be non-negative"):
+            dataset.calibrate(seed=-1)
+        assert not dataset.run_dir.exists()
+
+    @pytest.mark.unit
+    def test_a_retry_preserves_the_provenance_of_an_interrupted_run(self, dataset, broken_search):
+        with pytest.raises(RuntimeError, match="the search broke"):
+            dataset.calibrate(seed=0)
+        provenance = dataset.run_dir / "provenance.json"
+        original = provenance.read_bytes()
+
+        with pytest.raises(CalibrationError, match="Choose an empty run directory"):
+            dataset.calibrate(seed=1)
+
+        assert provenance.read_bytes() == original
+
     @pytest.mark.unit
     def test_a_run_whose_evaluations_all_fail_is_reported_with_its_first_error(
         self, dataset, tmp_path
@@ -553,12 +1073,12 @@ class TestFailures:
         with pytest.raises(CalibrationError, match="Nash-Sutcliffe") as failure:
             dataset.calibrate(observed=gaps, maxiter=1)
 
-        # The search ran: what is reported is the summary of the finished run,
-        # carrying the first error a worker recorded, not a refusal of the parent.
+        # The error comes from the failed initial population.
         assert "Every evaluation of the calibration failed" in str(failure.value)
 
         rows = read_evaluations(dataset.run_dir / "evaluations.csv")
-        assert rows, "the table of the evaluations is written even when every one failed"
+        assert len(rows) == len(INIT), "a whole failed initial population stops before generation 1"
+        assert not (dataset.run_dir / "result.json").exists()
         assert all(row["error"] for row in rows)
         assert all(row["nse"] == "" for row in rows)
 
@@ -575,6 +1095,27 @@ class TestFailures:
 
         with pytest.raises(CalibrationError, match="already holds 1 evaluation"):
             dataset.calibrate()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "input_name", ["result.json", "stations.csv", "observed.csv", "evaluations"]
+    )
+    def test_a_run_artifact_cannot_overwrite_an_input(self, dataset, input_name):
+        dataset.run_dir.mkdir()
+        source = dataset.run_dir / input_name
+        if input_name == "result.json":
+            source.write_bytes(dataset.config_file.read_bytes())
+            dataset.config_file = source
+        else:
+            source.write_bytes(dataset.observed.read_bytes())
+            dataset.observed = source
+        original = source.read_bytes()
+
+        with pytest.raises(CalibrationError, match="would overwrite an input file"):
+            dataset.calibrate()
+
+        assert source.read_bytes() == original
+        assert list(dataset.run_dir.iterdir()) == [source]
 
     @pytest.mark.unit
     def test_a_negative_spin_up_is_refused(self, dataset):
@@ -759,6 +1300,17 @@ class TestObservedSeries:
 
 
 class TestSettings:
+    @pytest.mark.unit
+    def test_named_strategies_match_the_installed_scipy_solver(self):
+        # SciPy keeps its strategy tables private. Check them here so upgrades
+        # flag changes without coupling calibration startup to solver internals.
+        from scipy.optimize._differentialevolution import DifferentialEvolutionSolver
+
+        assert set(runner._STRATEGIES) == (
+            DifferentialEvolutionSolver._binomial.keys()
+            | DifferentialEvolutionSolver._exponential.keys()
+        )
+
     @pytest.mark.unit
     def test_the_default_decision_vector_is_the_configuration_under_calibration(self, dataset):
         vector = parameters_to_vector(dataset.parameters)
@@ -1109,30 +1661,44 @@ class TestStationSelection:
         assert "the station(s) 1" in caplog.text
 
 
-def _record_then_raise(error):
-    """A search that records one evaluation and then fails, without a worker.
-
-    The records are what an interrupted calibration has to leave behind, and
-    the failure has to happen where the real one does, inside the search. The
-    evaluations directory is read out of the objective the search was handed,
-    which is where the parent put it.
-    """
+def _record_then_raise(error, *, generation=0, failed_only=False):
+    """Simulate a search failure after workers have published their records."""
 
     def stub(function, search_bounds, **kwargs):
-        evaluations_dir = Path(function.keywords["context"].evaluations_dir)
+        context = function.keywords["context"]
+        directory = Path(context.evaluations_dir)
         record = {
             "id": "deadbeef",
             "pid": 4321,
             "started_at": "2000-01-01T00:00:00+00:00",
-            "parameters": dict.fromkeys(CALIBRATION_PARAMETERS, 0.5),
+            "parameters": context.space.to_parameters(INIT[1]),
             "nse": 0.25,
             "station_nse": {"1": 0.25},
-            "station_metrics": {},
+            "station_metrics": {"1": {"pairs": 3, "nse": 0.25}},
             "objective": 5625000.0,
             "elapsed_seconds": 1.5,
             "error": None,
         }
-        (evaluations_dir / "deadbeef.json").write_text(json.dumps(record), encoding="utf8")
+        if not failed_only:
+            other = {
+                **record,
+                "id": "initial",
+                "parameters": context.space.to_parameters(kwargs["x0"]),
+                "nse": 0.0,
+                "objective": 10000000.0,
+                "station_metrics": {},
+            }
+            (directory / "initial.json").write_text(json.dumps(other), encoding="utf8")
+            (directory / "deadbeef.json").write_text(json.dumps(record), encoding="utf8")
+        if generation:
+            kwargs["callback"](
+                intermediate_result=scipy_optimize.OptimizeResult(
+                    nit=generation, fun=record["objective"]
+                )
+            )
+        # This record belongs to the incomplete generation after the last checkpoint.
+        failed = {**record, "id": "failed", "nse": None, "error": "simulation failed"}
+        (directory / "failed.json").write_text(json.dumps(failed), encoding="utf8")
         raise error
 
     return stub
@@ -1140,56 +1706,199 @@ def _record_then_raise(error):
 
 class TestInterruptedSearch:
     @pytest.mark.unit
-    def test_an_interrupted_search_still_writes_the_evaluations_it_made(self, dataset, monkeypatch):
-        monkeypatch.setattr(
-            scipy_optimize, "differential_evolution", _record_then_raise(KeyboardInterrupt())
-        )
-
-        with pytest.raises(KeyboardInterrupt):
-            dataset.calibrate()
-
-        # The evaluations are hours of model runs on a real basin; a
-        # calibration that has to be stopped is read from them like any other.
-        rows = read_evaluations(dataset.run_dir / "evaluations.csv")
-        assert [row["id"] for row in rows] == ["deadbeef"]
-        assert rows[0]["started_at"] == "2000-01-01T00:00:00+00:00"
-        assert rows[0]["nse"] == repr(0.25)
-
-    @pytest.mark.unit
-    def test_a_crashed_search_still_writes_the_evaluations_it_made(self, dataset, monkeypatch):
-        monkeypatch.setattr(
-            scipy_optimize, "differential_evolution", _record_then_raise(RuntimeError("boom"))
-        )
-
-        with pytest.raises(RuntimeError, match="boom"):
-            dataset.calibrate()
-
-        assert read_evaluations(dataset.run_dir / "evaluations.csv")
-
-    @pytest.mark.unit
-    def test_a_search_that_recorded_nothing_leaves_no_table(self, dataset, broken_search):
-        with pytest.raises(RuntimeError, match="the search broke"):
-            dataset.calibrate()
-
-        assert not (dataset.run_dir / "evaluations.csv").exists()
-
-    @pytest.mark.unit
-    def test_a_worker_killed_by_the_system_is_reported_with_the_advice(self, dataset, monkeypatch):
+    @pytest.mark.parametrize(
+        ("error", "termination", "expected", "generation"),
+        [
+            (KeyboardInterrupt(), "interrupted", KeyboardInterrupt, 0),
+            (BrokenProcessPool("a worker was terminated"), "worker_died", CalibrationError, 1),
+            (RuntimeError("boom"), "error", RuntimeError, 2),
+        ],
+    )
+    def test_an_early_end_saves_the_best_record_without_a_rerun(
+        self, dataset, monkeypatch, caplog, error, termination, expected, generation
+    ):
         monkeypatch.setattr(
             scipy_optimize,
             "differential_evolution",
-            _record_then_raise(BrokenProcessPool("A process in the process pool was terminated")),
+            _record_then_raise(error, generation=generation),
         )
 
-        with pytest.raises(CalibrationError, match="--workers") as failure:
+        def unexpected_rerun(*args, **kwargs):
+            pytest.fail("An early exit must not rerun the model")
+
+        monkeypatch.setattr(runner, "_write_best_series", unexpected_rerun)
+
+        with pytest.raises(expected) as failure:
             dataset.calibrate()
 
-        message = str(failure.value)
-        assert "died before finishing" in message
-        assert "memory" in message
-        # The cause is kept, so the traceback still says what the pool reported.
-        assert isinstance(failure.value.__cause__, BrokenProcessPool)
-        assert read_evaluations(dataset.run_dir / "evaluations.csv")
+        if isinstance(error, BrokenProcessPool):
+            assert failure.value.__cause__ is error
+            for advice in (
+                "died before finishing",
+                "memory",
+                "--workers",
+                "evaluations.csv",
+                "result.json",
+            ):
+                assert advice in str(failure.value)
+        else:
+            assert failure.value is error
+
+        directory = dataset.run_dir
+        rows = read_evaluations(directory / "evaluations.csv")
+        assert [r["id"] for r in rows] == ["initial", "deadbeef", "failed"]
+        best_row = rows[1]
+        assert best_row["started_at"] == "2000-01-01T00:00:00+00:00"
+        summary = json.loads((directory / "result.json").read_text())
+        assert summary["termination"] == termination
+        assert summary["success"] is False
+        assert summary["nfev"] == len(rows)
+        assert summary["nit"] == generation
+        assert summary["message"] and str(error) in summary["message"]
+        assert summary["best_parameters"] == {
+            name: float(best_row[name]) for name in CALIBRATION_PARAMETERS
+        }
+        assert summary["best_objective"] == float(best_row["objective"])
+        assert summary["best_nse"] == float(best_row["nse"]) == 0.25
+        artifacts = summary["artifacts"]
+        assert set(artifacts) == {
+            "evaluations_csv",
+            "observed_csv",
+            "provenance_json",
+            "stations_csv",
+            "calibrated_config",
+        }
+        assert all(Path(path).is_file() for path in artifacts.values())
+        assert not (directory / "best_arn.csv").exists()
+        assert "result.json" in caplog.text and "evaluations.csv" in caplog.text
+        config = ModelConfiguration(artifacts["calibrated_config"], validate_input=False)
+        assert config.calibration_parameters.model_dump() == summary["best_parameters"]
+        (station,) = read_station_table(Path(artifacts["stations_csv"]))
+        assert (station["station"], station["pairs"], station["nse"]) == ("1", "3", "0.25")
+
+    @pytest.mark.unit
+    def test_the_evaluations_header_is_available_before_the_search_records_anything(
+        self, dataset, monkeypatch
+    ):
+        table = dataset.run_dir / "evaluations.csv"
+
+        def search(function, search_bounds, **kwargs):
+            with table.open(encoding="utf8", newline="") as stream:
+                assert list(csv.reader(stream)) == [list(EVALUATION_COLUMNS)]
+            raise RuntimeError("the search broke")
+
+        monkeypatch.setattr(scipy_optimize, "differential_evolution", search)
+        with pytest.raises(RuntimeError, match="the search broke"):
+            dataset.calibrate()
+
+        assert read_evaluations(table) == []
+        assert not (dataset.run_dir / "result.json").exists()
+        assert (dataset.run_dir / "provenance.json").is_file()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("interrupted", [True, False], ids=["interrupted", "finished"])
+    def test_a_locked_table_at_exit_still_leaves_the_best_candidate(
+        self, dataset, monkeypatch, caplog, interrupted
+    ):
+        table = dataset.run_dir / "evaluations.csv"
+        replace = Path.replace
+
+        def lock_existing_table(path, target):
+            if target == table and table.exists():
+                if os.name == "nt":
+                    with table.open("rb"):
+                        return replace(path, target)
+                # Reproduce the Windows replacement error on other CI platforms.
+                error = PermissionError(errno.EACCES, "Access denied", path, None, target)
+                error.winerror = 5
+                raise error
+            return replace(path, target)
+
+        monkeypatch.setattr(Path, "replace", lock_existing_table)
+        if interrupted:
+            monkeypatch.setattr(
+                scipy_optimize, "differential_evolution", _record_then_raise(KeyboardInterrupt())
+            )
+            with pytest.raises(KeyboardInterrupt):
+                dataset.calibrate()
+        else:
+            with pytest.raises(CalibrationError, match="best candidate") as caught:
+                dataset.calibrate(maxiter=0)
+            assert isinstance(caught.value.__cause__, PermissionError)
+            assert "close it so Windows can replace the table" in str(caught.value)
+
+        assert any(
+            "Could not checkpoint" in record.getMessage()
+            and "close it so Windows can replace the table" in record.getMessage()
+            for record in caplog.records
+        )
+        assert read_evaluations(table) == []
+        summary = json.loads((dataset.run_dir / "result.json").read_text())
+        assert "evaluations_csv" not in summary["artifacts"]
+        assert Path(summary["artifacts"]["evaluations_dir"]) == dataset.run_dir / "evaluations"
+        if interrupted:
+            assert (
+                f"The evaluations made so far are in {dataset.run_dir / 'evaluations'}."
+                in caplog.text
+            )
+        assert summary["termination"] == ("interrupted" if interrupted else "maxiter")
+        assert summary["nfev"] == len(list((dataset.run_dir / "evaluations").glob("*.json")))
+        assert Path(summary["artifacts"]["stations_csv"]).is_file()
+        assert Path(summary["artifacts"]["calibrated_config"]).is_file()
+        assert "best_series" not in summary["artifacts"]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("artifact", ["stations.csv", "config-calibrated.json"])
+    def test_a_failed_candidate_write_does_not_publish_a_partial_artifact(
+        self, dataset, monkeypatch, artifact, caplog
+    ):
+        interruption = KeyboardInterrupt()
+        monkeypatch.setattr(
+            scipy_optimize, "differential_evolution", _record_then_raise(interruption)
+        )
+        interrupt_artifact_write(monkeypatch, artifact)
+        with pytest.raises(KeyboardInterrupt) as failure:
+            dataset.calibrate()
+
+        assert failure.value is interruption
+        assert "artifact write failed" in caplog.text
+        assert not (dataset.run_dir / artifact).exists()
+        assert not (dataset.run_dir / "result.json").exists()
+        assert not list(dataset.run_dir.glob(f".{artifact}*"))
+        assert len(read_evaluations(dataset.run_dir / "evaluations.csv")) == 3
+
+    @pytest.mark.unit
+    def test_an_interruption_with_only_failed_records_still_writes_the_table(
+        self, dataset, monkeypatch
+    ):
+        monkeypatch.setattr(
+            scipy_optimize,
+            "differential_evolution",
+            _record_then_raise(KeyboardInterrupt(), failed_only=True),
+        )
+        with pytest.raises(KeyboardInterrupt):
+            dataset.calibrate()
+        (row,) = read_evaluations(dataset.run_dir / "evaluations.csv")
+        assert row["error"] == "simulation failed"
+        assert not (dataset.run_dir / "result.json").exists()
+
+    @pytest.mark.unit
+    def test_a_failed_rerun_preserves_the_finished_summary(self, dataset, monkeypatch):
+        result = dataset.run_dir / "result.json"
+
+        def fail_rerun(*args, **kwargs):
+            assert result.is_file()
+            raise CalibrationError("best candidate failed")
+
+        monkeypatch.setattr(runner, "_write_best_series", fail_rerun)
+        with pytest.raises(CalibrationError, match="best candidate failed"):
+            dataset.calibrate()
+
+        summary = json.loads(result.read_text())
+        assert summary["termination"] == "maxiter"
+        assert "best_series" not in summary["artifacts"]
+        assert all(Path(path).is_file() for path in summary["artifacts"].values())
+        assert not (dataset.run_dir / "best_arn.csv").exists()
 
 
 class TestProgressReporting:

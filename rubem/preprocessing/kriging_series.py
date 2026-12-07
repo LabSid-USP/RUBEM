@@ -11,11 +11,8 @@ assumed).
 
 from __future__ import annotations
 
-import csv
 import logging
-import math
 from collections.abc import Sequence
-from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
@@ -32,6 +29,17 @@ from ._io import (
     remove_stale_manifest,
     write_manifest,
     write_pcraster_map,
+)
+
+# Keep the existing station-reader imports available to kriging callers.
+from .stations import (
+    MAX_MISSING_CELLS,
+    Stations,
+    StationsFormat,
+    duplicate_station_coordinates,
+    read_stations,
+    read_stations_long,
+    read_stations_matrix,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,149 +61,12 @@ class CoordinatesType(StrEnum):
     EUCLIDEAN = "euclidean"
 
 
-class StationsFormat(StrEnum):
-    MATRIX = "matrix"
-    LONG = "long"
-
-
 class VariogramModel(StrEnum):
     """Models supported for both scikit-gstat fitting and PyKrige interpolation."""
 
     SPHERICAL = "spherical"
     EXPONENTIAL = "exponential"
     GAUSSIAN = "gaussian"
-
-
-@dataclass(frozen=True)
-class Stations:
-    """Station coordinates and their values per step (``values[step_index, station]``)."""
-
-    x: np.ndarray
-    y: np.ndarray
-    values: np.ndarray
-    ids: tuple[str, ...]
-
-    @property
-    def steps(self) -> int:
-        return int(self.values.shape[0])
-
-
-def read_stations_matrix(path: PathInput, delimiter: str = ";") -> Stations:
-    """Read the legacy layout: one row per station, ``x;y;v1;v2;...``."""
-    file = as_path(path)
-    rows = _read_rows(file, delimiter)
-    parsed = []
-    for number, row in rows:
-        if len(row) < 3:
-            raise PreprocessingError(f"{file}: line {number} needs x, y and at least one value.")
-        try:
-            values_row = [float(cell) for cell in row]
-        except ValueError as e:
-            raise PreprocessingError(f"{file}: line {number} has a non-numeric cell.") from e
-        if not all(math.isfinite(v) for v in values_row):
-            raise PreprocessingError(f"{file}: line {number} has a non-finite value.")
-        parsed.append(values_row)
-    widths = {len(row) for row in parsed}
-    if len(widths) != 1:
-        raise PreprocessingError(
-            f"{file}: the rows have different numbers of columns {sorted(widths)}."
-        )
-    table = np.array(parsed, dtype=float)
-    return Stations(
-        x=table[:, 0],
-        y=table[:, 1],
-        values=table[:, 2:].T.copy(),
-        ids=tuple(str(i + 1) for i in range(table.shape[0])),
-    )
-
-
-def read_stations_long(path: PathInput, delimiter: str = ";") -> Stations:
-    """Read the long layout: ``step;id;x;y;value`` with a header line.
-
-    Every station must appear once for every step, with the same coordinates.
-    """
-    file = as_path(path)
-    rows = _read_rows(file, delimiter)
-    if not rows:
-        raise PreprocessingError(f"{file}: the station file is empty.")
-    header = [cell.strip().lower() for cell in rows[0][1]]
-    expected = ["step", "id", "x", "y", "value"]
-    if header != expected:
-        raise PreprocessingError(
-            f"{file}: expected the header {';'.join(expected)}, got {';'.join(header)}."
-        )
-    coordinates: dict[str, tuple[float, float]] = {}
-    values: dict[int, dict[str, float]] = {}
-    for number, row in rows[1:]:
-        if len(row) != 5:
-            raise PreprocessingError(f"{file}: line {number} needs 5 columns.")
-        try:
-            step = int(row[0])
-            station = row[1].strip()
-            x, y, value = float(row[2]), float(row[3]), float(row[4])
-        except ValueError as e:
-            raise PreprocessingError(f"{file}: line {number} has a non-numeric cell.") from e
-        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(value)):
-            raise PreprocessingError(f"{file}: line {number} has a non-finite value.")
-        if step < 1:
-            raise PreprocessingError(f"{file}: line {number}: steps start at 1.")
-        known = coordinates.setdefault(station, (x, y))
-        if known != (x, y):
-            raise PreprocessingError(
-                f"{file}: station {station} has different coordinates on line {number}."
-            )
-        if station in values.setdefault(step, {}):
-            raise PreprocessingError(f"{file}: station {station} appears twice for step {step}.")
-        values[step][station] = value
-    steps = sorted(values)
-    if steps != list(range(1, len(steps) + 1)):
-        raise PreprocessingError(f"{file}: steps must run from 1 without gaps, got {steps}.")
-    ids = tuple(sorted(coordinates, key=lambda s: (len(s), s)))
-    matrix = np.empty((len(steps), len(ids)), dtype=float)
-    for step in steps:
-        missing = [station for station in ids if station not in values[step]]
-        if missing:
-            raise PreprocessingError(f"{file}: step {step} lacks the station(s) {missing}.")
-        matrix[step - 1] = [values[step][station] for station in ids]
-    return Stations(
-        x=np.array([coordinates[s][0] for s in ids]),
-        y=np.array([coordinates[s][1] for s in ids]),
-        values=matrix,
-        ids=ids,
-    )
-
-
-def _read_rows(file: Path, delimiter: str) -> list[tuple[int, list[str]]]:
-    if not file.is_file():
-        raise FileNotFoundError(f"Station file not found: {file}")
-    with file.open(encoding="utf-8", newline="") as handle:
-        return [
-            (number, row)
-            for number, row in enumerate(csv.reader(handle, delimiter=delimiter), start=1)
-            if any(cell.strip() for cell in row)
-        ]
-
-
-def _duplicate_station_coordinates(stations: Stations) -> str | None:
-    """Describe every coordinate shared by more than one station, or ``None``.
-
-    Two stations at the same coordinate make the kriging matrix singular as
-    soon as a step has non-constant values (``OrdinaryKriging`` inverts it
-    with ``pseudo_inv=False`` by default), so this must be checked before any
-    step is interpolated, not just when it happens to be reached.
-    """
-    stations_by_coordinate: dict[tuple[float, float], list[str]] = {}
-    for station_id, x, y in zip(stations.ids, stations.x, stations.y):
-        stations_by_coordinate.setdefault((float(x), float(y)), []).append(station_id)
-    duplicated = {
-        coordinate: ids for coordinate, ids in stations_by_coordinate.items() if len(ids) > 1
-    }
-    if not duplicated:
-        return None
-    return "; ".join(
-        f"stations {', '.join(ids)} share coordinate {coordinate}"
-        for coordinate, ids in duplicated.items()
-    )
 
 
 def coordinates_type_for(projection: str) -> CoordinatesType:
@@ -314,7 +185,7 @@ def krige_series(
         raise PreprocessingError(
             f"Kriging needs at least {MINIMUM_STATIONS} stations, got {len(stations.ids)}."
         )
-    duplicated_coordinates = _duplicate_station_coordinates(stations)
+    duplicated_coordinates = duplicate_station_coordinates(stations)
     if duplicated_coordinates:
         raise PreprocessingError(
             f"Kriging needs distinct station coordinates: {duplicated_coordinates}."
@@ -372,14 +243,6 @@ def krige_series(
         manifest.append((f"step {index + 1}", target))
     write_manifest(destination, manifest)
     return written
-
-
-def read_stations(path: PathInput, layout: StationsFormat, delimiter: str = ";") -> Stations:
-    return (
-        read_stations_long(path, delimiter)
-        if layout is StationsFormat.LONG
-        else read_stations_matrix(path, delimiter)
-    )
 
 
 def krige_file(

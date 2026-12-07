@@ -14,6 +14,7 @@ Added
 `````
 
 - Added ``--nodata VALUE`` to ``rubem preprocess tif2map`` and ``tif2mapseries``, which replaces the declared no-data value of every input GeoTIFF for the conversion. Both commands stop before writing any map when an input's data type cannot store the value exactly (`#388 <https://github.com/LabSid-USP/RUBEM/issues/388>`__).
+- Added ``rubem preprocess check-stations``, which tests monthly rainfall stations for breaks before kriging: each station is compared with the regional vector of Hiez (1977) fitted on the other stations, and the cumulative deviations of its annual ratio to that reference give Buishand's Q and R statistics, the extreme year and a flag at a chosen significance level. A summary CSV has one row per station, and an optional series CSV has the double mass and cumulative deviation columns per station and year; ``rubem.preprocessing.station_consistency.check_stations`` runs the same check from Python (`#386 <https://github.com/LabSid-USP/RUBEM/issues/386>`__).
 - Added ``rubem preprocess align`` to reproject and resample a raster or directory onto the exact clone grid, with value-scale-aware resampling, ``--band`` selection for multi-band sources, a warning when interpolation mixes neighboring cells, and checks for incomplete coverage (`#384 <https://github.com/LabSid-USP/RUBEM/issues/384>`__).
 - Added ``rubem calibrate``: a differential evolution (SciPy) over the free
   calibration parameters, with ``w3`` derived from the other two weights,
@@ -33,6 +34,26 @@ Added
   on ``arn`` needs and the process model; a ``dataset`` pytest marker with the
   ``RUBEM_DATASET_DIR`` convention carries a smoke test on the Ipojuca basin
   (`#343 <https://github.com/LabSid-USP/RUBEM/issues/343>`__).
+- Calibrations now draw and log a 32-bit seed when none is supplied.
+  The new :file:`provenance.json` records the seed, resolved settings, inputs
+  and software environment before the search starts, including for interrupted
+  runs. Completed runs link to it from :file:`result.json`
+  (`#358 <https://github.com/LabSid-USP/RUBEM/issues/358>`__).
+- Calibrations now publish :file:`evaluations.csv` before the search and
+  refresh it atomically after each generation.
+  Interrupted or failed calibration searches save the best recorded
+  parameters, station metrics and calibrated configuration. The new
+  ``termination`` field in :file:`result.json` identifies how the search
+  ended, including convergence, the generation limit or a stalled best NSE.
+  A finished search also preserves its summary if the final model
+  run for ``best_<variable>.csv`` fails
+  (`#359 <https://github.com/LabSid-USP/RUBEM/issues/359>`__).
+- Added relative and absolute calibration tolerances and an optional stopping
+  rule for a stalled best NSE. A wholly failed initial population or generation
+  ends the search immediately. The summary records the tolerances, window and
+  minimum gain alongside SciPy's success flag. Generation logs include the
+  batch's failure count and elapsed time
+  (`#360 <https://github.com/LabSid-USP/RUBEM/issues/360>`__).
 - Added ``rubem run --allow-blocking-problems``, which runs the model even when the input
   validation finds blocking problems: the same checks run, every problem is still reported
   (the non-blocking ones as warnings, the blocking ones as errors, followed by one error line

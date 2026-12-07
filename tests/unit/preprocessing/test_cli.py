@@ -72,6 +72,53 @@ class TestPreprocessCommand:
         assert "Traceback" not in captured.err
 
     @pytest.mark.unit
+    def test_check_stations_reports_and_maps_errors(self, tmp_path, capsys, restore_logging):
+        source, report = tmp_path / "stations.csv", tmp_path / "report.csv"
+        series = tmp_path / "series.csv"
+        months = [f"{10 + (month * 7) % 5}" for month in range(120)]
+        source.write_text(
+            "".join(
+                f"{i},0," + ",".join(str(i * float(v)) for v in months) + "\n" for i in range(1, 7)
+            )
+        )
+        command = [
+            "preprocess",
+            "check-stations",
+            str(source),
+            "--start-year",
+            "2000",
+            "--delimiter",
+            ",",
+            "--significance",
+            "0.05",
+            "--exclude-from-reference",
+            "5",
+            "--series",
+            str(series),
+            "-o",
+        ]
+
+        main([*command, str(report)])
+        output = capsys.readouterr().out
+        assert str(report) in output
+        assert "Tested 6 of 6 stations at the 5% level per statistic; flagged 0." in output
+        assert report.is_file() and series.is_file()
+
+        with pytest.raises(SystemExit) as error:
+            main([*command, str(source)])
+        assert error.value.code == 1
+        assert "different files" in capsys.readouterr().err
+
+        blocker = tmp_path / "blocker.txt"
+        blocker.write_text("kept\n")
+        with pytest.raises(SystemExit) as error:
+            main([*command, str(blocker / "report.csv")])
+        assert error.value.code == 1
+        captured = capsys.readouterr().err
+        assert "inside a file" in captured
+        assert "Traceback" not in captured
+
+    @pytest.mark.unit
     def test_align_prints_the_written_path(self, tmp_path, capsys, restore_logging):
         config = write_synthetic_dataset(str(tmp_path))
         dem = config["RASTERS"]["dem"]
