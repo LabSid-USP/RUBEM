@@ -119,6 +119,47 @@ class TestPreprocessCommand:
         assert "Traceback" not in captured
 
     @pytest.mark.unit
+    def test_fill_ndvi_runs_with_cli_arguments_and_reports_input_errors(
+        self, tmp_path, capsys, restore_logging
+    ):
+        config = write_synthetic_dataset(str(tmp_path))
+        output = tmp_path / "filled"
+        args = [
+            "preprocess",
+            "fill-ndvi",
+            config["DIRECTORIES"]["ndvi"],
+            "--prefix",
+            "ndvi",
+            "--land-cover",
+            config["DIRECTORIES"]["landuse"],
+            "--land-cover-prefix",
+            "cob",
+            "--land-cover-mode",
+            "steps",
+            "--clone",
+            config["RASTERS"]["clone"],
+            "--output-dir",
+            str(output),
+            "--last-step",
+            "1",
+            "--start-year",
+            "2000",
+            "--start-month",
+            "1",
+        ]
+
+        main(args)
+        captured = capsys.readouterr()
+        assert "Step 1 filled cells: criterion 1=0, 2=0, 3=0" in captured.out
+        assert str(output / "ndvi0000.001") in captured.out
+        assert (output / "ndvi0000.001").is_file()
+
+        with pytest.raises(SystemExit) as error:
+            main(args)
+        assert error.value.code == 1
+        assert "Choose a new output directory" in capsys.readouterr().err
+
+    @pytest.mark.unit
     def test_align_prints_the_written_path(self, tmp_path, capsys, restore_logging):
         config = write_synthetic_dataset(str(tmp_path))
         dem = config["RASTERS"]["dem"]

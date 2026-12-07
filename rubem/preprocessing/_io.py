@@ -78,6 +78,10 @@ class RasterData:
     geotransform: tuple[float, float, float, float, float, float]
     projection: str
     source: str = ""
+    scale: float = 1.0
+    offset: float = 0.0
+    #: Cells a mask or alpha band leaves valid, recorded by ``read_raster(apply_mask_band=True)``.
+    mask_band: np.ndarray | None = None
 
     @property
     def rows(self) -> int:
@@ -112,6 +116,8 @@ class RasterData:
         )
         if self.nodata is not None:
             valid &= self.array != self.nodata
+        if self.mask_band is not None:
+            valid &= self.mask_band
         return valid
 
     def statistics(self) -> RasterStatistics:
@@ -133,12 +139,18 @@ def _gdal():
     return gdal
 
 
-def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False) -> RasterData:
+def read_raster(
+    path: PathInput, band: int = 1, *, physical_values: bool = False, apply_mask_band: bool = False
+) -> RasterData:
     """Read one band of a GDAL-readable raster and close it.
 
     With ``physical_values``, require a single-band raster, apply its scale and
     offset, and represent no-data cells and the cells GDAL's mask band marks
-    invalid as NaN.
+    invalid as NaN. Otherwise keep the stored values and record the band scale
+    and offset on the result. With ``apply_mask_band``, :meth:`RasterData.mask`
+    also excludes the cells that an explicit mask band or a last alpha band
+    marks invalid, as ``rubem preprocess align`` does; the no-data value still
+    has to match exactly.
 
     :raises FileNotFoundError: If the file does not exist.
     :raises PreprocessingError: If the raster cannot be opened or has no such band,
@@ -165,6 +177,7 @@ def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False
         raster_band = dataset.GetRasterBand(band)
         array = raster_band.ReadAsArray()
         nodata = raster_band.GetNoDataValue()
+        scale, offset = raster_band.GetScale(), raster_band.GetOffset()
         if physical_values:
             if np.iscomplexobj(array):
                 raise PreprocessingError(f"{file}: expected real-valued raster data.")
@@ -177,7 +190,6 @@ def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False
             # readings within its tolerance of the no-data value.
             if raster_band.GetMaskFlags() != gdal.GMF_ALL_VALID:
                 values[raster_band.GetMaskBand().ReadAsArray() == 0] = np.nan
-            scale, offset = raster_band.GetScale(), raster_band.GetOffset()
             # A zero or non-finite scale, or a non-finite offset, would turn every
             # reading into one constant or NaN, hiding even an infinite raw value.
             if (scale is not None and (scale == 0 or not np.isfinite(scale))) or (
@@ -192,7 +204,11 @@ def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False
                 values *= scale
             if offset is not None:
                 values += offset
-            array, nodata = values, None
+            # The values are now decoded; no scale or offset remains to record.
+            array, nodata, scale, offset = values, None, None, None
+        mask_band = None
+        if apply_mask_band and not physical_values:
+            mask_band = _mask_and_alpha(file, dataset, band, array.shape)
 
         return RasterData(
             array=array,
@@ -200,11 +216,41 @@ def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False
             geotransform=tuple(dataset.GetGeoTransform()),
             projection=dataset.GetProjection() or "",
             source=str(file),
+            scale=scale if scale is not None else 1.0,
+            offset=offset if offset is not None else 0.0,
+            mask_band=mask_band,
         )
     except RuntimeError as e:
         raise PreprocessingError(f"{file}: could not read raster band {band}: {e}") from e
     finally:
         dataset = None
+
+
+def _mask_and_alpha(file: Path, dataset, band: int, shape: tuple) -> np.ndarray | None:
+    """Cells an explicit mask band or a last alpha band leaves valid, or ``None`` if neither.
+
+    The rule is the one :mod:`.alignment` follows. GDAL's mask band of a band
+    with a no-data value only repeats that value, with a floating-point
+    tolerance, so it is not used; as in gdalwarp, a last alpha band masks the
+    other bands even when GDAL's mask band does not report it.
+    """
+    gdal = _gdal()
+    raster_band = dataset.GetRasterBand(band)
+    valid = None
+    if raster_band.GetMaskFlags() not in (gdal.GMF_ALL_VALID, gdal.GMF_NODATA):
+        valid = raster_band.GetMaskBand().ReadAsArray() != 0
+        # GDAL opens a stale external mask of another size without complaint.
+        if valid.shape != shape:
+            raise PreprocessingError(
+                f"{file}: its mask band has {valid.shape[1]} x {valid.shape[0]} cells, "
+                f"not {shape[1]} x {shape[0]}."
+            )
+    last = dataset.GetRasterBand(dataset.RasterCount)
+    if band != dataset.RasterCount and last.GetColorInterpretation() == gdal.GCI_AlphaBand:
+        # Zero, negative and NaN alpha are transparent.
+        opaque = last.ReadAsArray() > 0
+        valid = opaque if valid is None else valid & opaque
+    return valid
 
 
 def check_same_geometry(reference: RasterData, other: RasterData, label: str) -> None:
@@ -339,6 +385,9 @@ def write_geotiff(
     projection: str = "",
     nodata: float | None = None,
     gdal_type: str | None = None,
+    *,
+    scale: float = 1.0,
+    offset: float = 0.0,
 ) -> Path:
     """Write a single-band LZW GeoTIFF atomically and return its path.
 
@@ -376,6 +425,10 @@ def write_geotiff(
                 band.SetNoDataValue(
                     int(nodata) if type_code in (gdal.GDT_Int64, gdal.GDT_UInt64) else float(nodata)
                 )
+            if scale != 1:
+                band.SetScale(scale)
+            if offset != 0:
+                band.SetOffset(offset)
             band.WriteArray(array)
             dataset.SetGeoTransform(tuple(float(v) for v in geotransform))
             if projection:
