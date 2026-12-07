@@ -53,12 +53,16 @@ class Soil:
         actual_soil_moist_cont: Field,
         soil_mois_cont_sat_point: Field,
     ) -> Field:
-        """Return Recharge in the pixel [mm].
+        """Return the recharge of the step in the pixel [mm] (equation S32 of the supplement).
+
+        ``REC = (1 - f) * K_R * (TU_R / TU_sat)**2``, read like the lateral flow:
+        ``REC`` has the unit of ``K_R``, a depth per time step.
 
         :param preferred_flow_direction: preferred flow direction parameter [-]
         :type preferred_flow_direction: float
 
-        :param hydraulic_cond_coef: Hydraulic Conductivity of soil class [mm/month]
+        :param hydraulic_cond_coef: Hydraulic conductivity of the soil class, K_R
+            [mm per time step: mm/month in monthly mode, mm/day in daily mode]
         :type hydraulic_cond_coef: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
         :param actual_soil_moist_cont : Actual soil moisture content non-saturated zone [mm]
@@ -67,7 +71,7 @@ class Soil:
         :param soil_mois_cont_sat_point: Soil moisture content at saturation point [-]
         :type soil_mois_cont_sat_point: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :returns: Monthly Recharge [mm]
+        :returns: Recharge of the step [mm]
         :rtype: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
         """
         return (

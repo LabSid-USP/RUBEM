@@ -745,6 +745,38 @@ class TestDailyLateralFlow:
         assert np.allclose(scaled * 30, full, rtol=1e-5)
 
 
+class TestDailyRecharge:
+    @pytest.mark.unit
+    def test_the_formula_is_the_same_in_both_modes(self, tmp_path):
+        """At the first step the daily REC is the monthly one (same K_R, same moisture)."""
+        daily_dir = tmp_path / "daily"
+        monthly_dir = tmp_path / "monthly"
+
+        _run_daily(daily_dir)
+        run_model(str(monthly_dir))
+
+        name = series_name("rec", 1)
+        same = compare_rasters(daily_dir / "out" / name, monthly_dir / "out" / name)
+        assert same.equal, f"{name}:\n{same.report()}"
+
+    @pytest.mark.unit
+    def test_k_sat_is_read_as_a_depth_per_step(self, tmp_path):
+        """In daily mode REC is proportional to the K_R of the table, with no calendar factor."""
+        import numpy as np
+
+        full_dir = tmp_path / "kr"
+        scaled_dir = tmp_path / "kr_30"
+        _run_daily(full_dir)
+        document = write_synthetic_daily_document(str(scaled_dir))
+        with open(document["lookup_tables"]["k_sat"], "w", encoding="utf8") as handle:
+            handle.write(f"1 {38.29 / 30}\n")
+        DynamicFrameworkWrapper.load(ModelConfiguration(document, validate_input=False)).run()
+
+        full = _read_output(full_dir, "rec", 1)
+        scaled = _read_output(scaled_dir, "rec", 1)
+        assert np.allclose(scaled * 30, full, rtol=1e-5)
+
+
 class TestSeriesResolvers:
     @pytest.mark.unit
     def test_the_run_reads_the_rasters_the_resolvers_answer(self, tmp_path):
