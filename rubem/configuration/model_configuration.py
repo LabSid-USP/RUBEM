@@ -37,6 +37,7 @@ from ..configuration.raster_series_resolver import (
     validate_resolved_series,
 )
 from ..configuration.simulation_period import SimulationPeriod
+from ..validation.channel_routing import check_channel_routing
 from ..validation.grid_cell_size import check_grid_cell_size
 from ..validation.lookup_tables import check_lookup_tables, check_runoff_coefficient_domain
 
@@ -142,6 +143,10 @@ class ModelConfiguration:
                     self.calibration_parameters.w_3,
                 )
             )
+            if self.channel_routing is not None:
+                self.problems.extend(
+                    check_channel_routing(self.channel_routing, self.raster_files.clone)
+                )
         self.__check_inconsistencies(allow_blocking_problems)
 
     def __parse(self, data: dict, duplicates: list[str]) -> None:

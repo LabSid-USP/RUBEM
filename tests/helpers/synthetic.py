@@ -345,3 +345,50 @@ def write_lai_max_table(config, values=None):
         for lulc_class, value in values.items():
             f.write(f"{lulc_class} {value}\n")
     return path
+
+
+#: Synthetic channel: the top row of the 3x3 grid, which drains to the pit at (0, 0);
+#: the lower rows drain north and are hillslope.
+CHANNEL_ROW = 0
+
+
+def write_synthetic_channel(
+    base_dir, width=None, classes=None, slope=None, table="1 0.035\n", sub_steps=24
+):
+    """Write the channel routing rasters on the synthetic grid and return the section.
+
+    By default the channel is the top row (width 5 m, class 1, slope
+    0.01 m/m) and the table gives n = 0.035 to class 1. Every raster can be
+    replaced by a 3x3 array, with ``MISSING`` in the cells without a value.
+
+    :return: The ``channel_routing`` section of format 1.0, as a dictionary.
+    """
+    import pcraster as pcr
+
+    pcr.setclone(ROWS, COLS, CELL_SIZE, WEST, NORTH)
+    folder = os.path.join(str(base_dir), "maps", "channel")
+    os.makedirs(folder, exist_ok=True)
+
+    def default(value):
+        array = np.full((ROWS, COLS), MISSING)
+        array[CHANNEL_ROW, :] = value
+        return array
+
+    def write(name, values, scale):
+        path = os.path.join(folder, name)
+        array = np.asarray(values, dtype=np.float64).reshape(ROWS, COLS)
+        pcr.report(pcr.numpy2pcr(scale, array, MISSING), path)
+        return path
+
+    table_path = os.path.join(folder, "manning.tbl")
+    with open(table_path, "w", encoding="utf8") as handle:
+        handle.write(table)
+    return {
+        "width": write("width.map", default(5.0) if width is None else width, pcr.Scalar),
+        "manning_classes": write(
+            "classes.map", default(1) if classes is None else classes, pcr.Nominal
+        ),
+        "manning_table": table_path,
+        "slope": write("slope.map", default(0.01) if slope is None else slope, pcr.Scalar),
+        "sub_steps": sub_steps,
+    }
