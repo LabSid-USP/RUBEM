@@ -417,3 +417,98 @@ Inputs and outputs
 Inputs need an affine transform. Unpack bands with a scale or offset before alignment. Each source must cover the clone grid. The command rejects incomplete coverage and excludes source no-data and masked samples from resampling.
 
 A directory contributes its ``.tif``, ``.tiff``, and ``.map`` files in natural order. Each output is a GeoTIFF named after its source stem, followed by ``_bandN`` when ``--band`` is given. Use a separate output directory. Each file is replaced atomically after geometry verification, and a directory run writes ``manifest.csv`` once every input succeeds. A rerun replaces only the outputs of its own inputs; remove the files of earlier runs first, because ``tif2mapseries`` converts every GeoTIFF in the directory.
+
+.. _preprocess-rainy-days:
+
+Monthly rainy days from daily precipitation
+```````````````````````````````````````````
+
+Use ``rubem preprocess rainy-days`` to build the twelve monthly values for the
+:ref:`Monthly Rainy Days table <fileformats:Monthly Rainy Days table>`.
+For station data, supply a UTF-8 CSV of daily totals in mm. The first column
+is the date (``YYYY-MM-DD``). The header selects the layout:
+
+.. code-block:: text
+
+   date;station;value
+   2020-01-01;North;1.0
+   2020-01-01;South;0.8
+
+The same observations in wide layout are:
+
+.. code-block:: text
+
+   date;North;South
+   2020-01-01;1.0;0.8
+
+Header keywords are case-insensitive. The combination of ``station`` and ``value``
+is reserved for the three-column long layout. The input delimiter defaults to a
+semicolon. Use ``--delimiter ,`` for comma-separated input. Each station can have only
+one observation per date. Supply finite, nonnegative values in mm. Leave missing
+values blank, and record a measured
+dry day as zero. For example, given a daily record covering 1991 to 2020:
+
+.. code-block:: console
+
+   rubem preprocess rainy-days stations.csv -o rainy_days.txt --period 1991-2020 --max-missing 0.10
+
+The same workflow is available from Python. Both entry points return or print
+the model table path followed by the inspection CSV path:
+
+.. code-block:: python
+
+   from rubem.preprocessing.rainy_days import build_rainy_days
+
+   table, stations = build_rainy_days(
+       "stations.csv", "rainy_days.txt", period=(1991, 2020), max_missing=0.10
+   )
+
+A day counts when its total reaches the positive ``--threshold`` in mm/day. The default,
+0.1 mm/day, counts every day with measurable rainfall and reproduces the monthly
+rainy-day count (``NumDiasDeChuva``) of ANA HidroWeb station records. A value up to
+one part in a million below the threshold also counts, so that a
+reading at the threshold stored as float32 or packed with a scale and offset
+stays rainy.
+Within the inclusive period, the command counts rainy days separately for
+each station, year and month. By default it uses only complete months.
+With ``--max-missing 0.10``, it accepts a month with at most 10% missing
+calendar days, accounting for leap years, and counts only observed rainy days.
+A month with no observations is always excluded.
+
+For each calendar month, the command first averages the eligible counts for
+each station, then averages those station means with equal weight. A station
+with no eligible years for that month is omitted from its mean. The model
+table preserves fractional values. If any month lacks coverage or has a
+zero overall mean, the command reports the month and stops before writing.
+The comma-separated companion ``rainy_days_stations.csv`` lists each station's mean for each
+month, with a blank for unavailable means. Use ``--inspection PATH`` to
+choose its location.
+
+For daily gridded precipitation, supply a directory of GeoTIFFs named by
+date (for example, ``2020-02-29.tif``) and the catchment mask:
+
+.. code-block:: console
+
+   rubem preprocess rainy-days daily_grids/ --clone clone.map -o rainy_days.txt
+
+Supply single-band rasters of daily totals in mm, aligned to the clone grid.
+The reader honors the band's scale, offset, no-data value and validity mask. Clone cells
+with value 1 are inside the catchment; cells with other values are left out, with a
+warning when the clone holds values other than 0 and 1. NaN, no-data and masked
+clone cells are outside the catchment without a warning. Each cell inside the
+catchment is counted as a station: the command applies the threshold to the cell's daily value, so the
+table holds the mean number of rainy days at a point, as the model expects
+when it divides each cell's monthly precipitation by it. Averaging the
+catchment first would count a day on which half of the catchment rains as a
+rainy day everywhere, and could miss scattered storms entirely. An absent
+raster is a missing day for every cell, and a NaN, no-data or masked value is a
+missing day for its cell. An infinite value inside the catchment, or a negative
+one more than a millionth of the threshold below zero, stops the command and
+names the raster; a smaller negative value, as a packed zero can decode to, is
+a dry day. ``--max-missing`` applies to each cell and month.
+For each calendar month, the cells with eligible years enter the mean with
+equal weight. The companion ``rainy_days_cells.csv`` summarizes each month
+with the number of active cells, the number of those with eligible years,
+and the mean, minimum and maximum of their rainy days. Neither output may replace a file GDAL reads with the clone,
+such as its external mask or the sources of a VRT clone, or be written into the daily directory as a GeoTIFF or under
+a name that starts with a date, as the rasters and their sidecar files do.

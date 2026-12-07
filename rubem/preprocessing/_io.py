@@ -133,11 +133,17 @@ def _gdal():
     return gdal
 
 
-def read_raster(path: PathInput, band: int = 1) -> RasterData:
+def read_raster(path: PathInput, band: int = 1, *, physical_values: bool = False) -> RasterData:
     """Read one band of a GDAL-readable raster and close it.
 
+    With ``physical_values``, require a single-band raster, apply its scale and
+    offset, and represent no-data cells and the cells GDAL's mask band marks
+    invalid as NaN.
+
     :raises FileNotFoundError: If the file does not exist.
-    :raises PreprocessingError: If the raster cannot be opened or has no such band.
+    :raises PreprocessingError: If the raster cannot be opened or has no such band,
+        or, with ``physical_values``, if its scale is zero or not finite or its
+        offset is not finite.
     """
     file = as_path(path)
     if not file.is_file():
@@ -148,18 +154,55 @@ def read_raster(path: PathInput, band: int = 1) -> RasterData:
     except RuntimeError as e:
         raise PreprocessingError(f"{file} cannot be opened as a raster: {e}") from e
     try:
+        if physical_values and dataset.RasterCount != 1:
+            raise PreprocessingError(
+                f"{file}: expected a single-band raster, got {dataset.RasterCount} bands."
+            )
         if band < 1 or band > dataset.RasterCount:
             raise PreprocessingError(
                 f"{file} has {dataset.RasterCount} band(s); band {band} does not exist."
             )
         raster_band = dataset.GetRasterBand(band)
+        array = raster_band.ReadAsArray()
+        nodata = raster_band.GetNoDataValue()
+        if physical_values:
+            if np.iscomplexobj(array):
+                raise PreprocessingError(f"{file}: expected real-valued raster data.")
+            # Match raw no-data before applying the conversion to physical units.
+            values = array.astype(np.float64)
+            if nodata is not None:
+                values[array == nodata] = np.nan
+            # The mask band holds the cells of a mask or alpha band or, without one,
+            # the no-data cells as GDAL finds them, which include floating-point
+            # readings within its tolerance of the no-data value.
+            if raster_band.GetMaskFlags() != gdal.GMF_ALL_VALID:
+                values[raster_band.GetMaskBand().ReadAsArray() == 0] = np.nan
+            scale, offset = raster_band.GetScale(), raster_band.GetOffset()
+            # A zero or non-finite scale, or a non-finite offset, would turn every
+            # reading into one constant or NaN, hiding even an infinite raw value.
+            if (scale is not None and (scale == 0 or not np.isfinite(scale))) or (
+                offset is not None and not np.isfinite(offset)
+            ):
+                raise PreprocessingError(
+                    f"{file}: band scale {scale} and offset {offset} cannot decode "
+                    "physical values; the scale must be finite and nonzero and the "
+                    "offset finite."
+                )
+            if scale is not None:
+                values *= scale
+            if offset is not None:
+                values += offset
+            array, nodata = values, None
+
         return RasterData(
-            array=raster_band.ReadAsArray(),
-            nodata=raster_band.GetNoDataValue(),
+            array=array,
+            nodata=nodata,
             geotransform=tuple(dataset.GetGeoTransform()),
             projection=dataset.GetProjection() or "",
             source=str(file),
         )
+    except RuntimeError as e:
+        raise PreprocessingError(f"{file}: could not read raster band {band}: {e}") from e
     finally:
         dataset = None
 
