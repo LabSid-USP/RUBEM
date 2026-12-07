@@ -352,3 +352,62 @@ class TestLeafAreaIndexMaxTable:
         assert file.to_dict()["CONSTANTS"]["lai_max_from_table"] is True
         anchored = file.resolve_paths(tmp_path)
         assert Path(anchored.tables.lai_max) == tmp_path / "txt" / "lulc" / "lai_max.txt"
+
+
+class TestLegacyTimeStep:
+    """The legacy format is always monthly: a daily time step key is refused."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("key", ["time_step", "timestep", "TIME_STEP"])
+    @pytest.mark.parametrize("value", ["daily", "Daily", "weekly", 1])
+    def test_a_time_step_other_than_monthly_is_refused(self, tmp_path, key, value):
+        config = write_synthetic_dataset(str(tmp_path))
+        config["SIM_TIME"][key] = value
+
+        with pytest.raises(ValidationError, match="legacy format is always monthly"):
+            ModelConfigurationFile.model_validate(config)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("value", ["monthly", " Monthly "])
+    def test_a_declared_monthly_time_step_is_still_accepted(self, tmp_path, caplog, value):
+        config = write_synthetic_dataset(str(tmp_path))
+        config["SIM_TIME"]["time_step"] = value
+
+        with caplog.at_level(logging.WARNING):
+            loaded = ModelConfigurationFile.model_validate(config)
+
+        assert loaded.sim_time.start == date(2000, 1, 1)
+        assert "Unknown key(s) in SimTime ignored: ['time_step']" in caplog.text
+
+    @pytest.mark.unit
+    def test_rubem_run_refuses_a_daily_legacy_file(self, tmp_path, capsys, restore_logging):
+        from rubem.cli import main
+
+        config = write_synthetic_dataset(str(tmp_path))
+        config["SIM_TIME"]["time_step"] = "daily"
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps(config), encoding="utf8")
+
+        with pytest.raises(SystemExit) as error:
+            main(["run", "-c", str(path)])
+
+        assert error.value.code == 1
+        assert not (tmp_path / "out" / "srn00000.001").exists()
+
+    @pytest.mark.unit
+    def test_config_migrate_refuses_and_writes_no_destination(
+        self, tmp_path, capsys, restore_logging
+    ):
+        from rubem.cli import main
+
+        config = write_synthetic_dataset(str(tmp_path))
+        config["SIM_TIME"]["time_step"] = "daily"
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps(config), encoding="utf8")
+
+        with pytest.raises(SystemExit) as error:
+            main(["config", "migrate", "-c", str(path)])
+
+        assert error.value.code == 1
+        assert "legacy format is always monthly" in capsys.readouterr().err
+        assert not (tmp_path / "config-v1.json").exists()

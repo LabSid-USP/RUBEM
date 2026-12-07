@@ -156,11 +156,36 @@ def _parse_date(value):
 
 
 class SimTime(_Section):
+    """Period of the legacy format, which is always monthly.
+
+    The legacy format has no time step key. A ``time_step`` (or ``timestep``)
+    key whose value is not ``"monthly"`` is refused: ignoring it, like the
+    other unknown keys, would run and migrate as monthly a configuration that
+    asks for another time step. ``"monthly"`` is still accepted, with the
+    unknown key warning, since it changes nothing.
+    """
+
     start: LegacyDate
     end: LegacyDate
     alignment: LegacyDate | None = None
 
     _parse = field_validator("start", "end", "alignment", mode="before")(_parse_date)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_time_step(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        for key, value in data.items():
+            if key.lower() not in ("time_step", "timestep"):
+                continue
+            if not (isinstance(value, str) and value.strip().lower() == "monthly"):
+                raise ValueError(
+                    f"SIM_TIME.{key} = {value!r}: the legacy format is always monthly and has "
+                    "no time step key; use configuration format 1.0 "
+                    "(simulation_period.time_step) for a daily run."
+                )
+        return data
 
     @field_serializer("start", "end", "alignment")
     def _serialize_date(self, value):
