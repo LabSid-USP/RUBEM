@@ -554,6 +554,65 @@ class TestDailyInterception:
             assert same.equal, f"{name}:\n{same.report()}"
 
 
+class TestDailySurfaceRunoff:
+    @pytest.mark.unit
+    def test_daily_p_md_is_the_rainfall_of_the_day(self, tmp_path):
+        """The daily surface runoff is the monthly one with n_r = 1 at the first step.
+
+        At the first step the states (soil moisture) start from the same initial
+        conditions in both modes, so the monthly run with a rainydays table of 1
+        must reproduce the daily surface runoff. From the second step on, the
+        balance already differs through other components and the step by step
+        comparison no longer holds.
+        """
+        daily_dir = tmp_path / "daily"
+        one_dir = tmp_path / "monthly_nr1"
+        table_dir = tmp_path / "monthly_table"
+
+        _run_daily(daily_dir)
+        one_config = write_synthetic_dataset(str(one_dir))
+        _set_rainy_days(one_config, 1)
+        run_model(str(one_dir), config=one_config)
+        run_model(str(table_dir))
+
+        name = series_name("srn", 1)
+        same = compare_rasters(daily_dir / "out" / name, one_dir / "out" / name)
+        assert same.equal, f"{name}:\n{same.report()}"
+        assert not compare_rasters(daily_dir / "out" / name, table_dir / "out" / name).equal
+
+    @pytest.mark.unit
+    def test_daily_does_not_read_the_rainy_days_table(self, tmp_path):
+        document = write_synthetic_daily_document(str(tmp_path))
+        os.remove(document["lookup_tables"]["rainy_days"])
+
+        DynamicFrameworkWrapper.load(ModelConfiguration(document, validate_input=False)).run()
+
+        assert (tmp_path / "out" / series_name("srn", 2)).is_file()
+
+    @pytest.mark.unit
+    def test_a_dry_day_has_no_runoff_and_no_missing_value(self, tmp_path):
+        """P = 0 gives P_MD = 0, C_SR = 0 and SR = 0, without the 0/0 that n_r = 0 would cause."""
+        import numpy as np
+        import pcraster as pcr
+
+        from tests.helpers.synthetic import CELL_SIZE, NORTH, WEST
+
+        document = write_synthetic_daily_document(str(tmp_path))
+        rain = document["raster_series"]["precipitation"]
+        pcr.setclone(ROWS, COLS, CELL_SIZE, WEST, NORTH)
+        pcr.report(
+            pcr.numpy2pcr(pcr.Scalar, np.zeros((ROWS, COLS), dtype=np.float32), MISSING),
+            os.path.join(rain["dir_path"], series_name("prec", 2)),
+        )
+
+        DynamicFrameworkWrapper.load(ModelConfiguration(document, validate_input=False)).run()
+
+        srn = pcr.pcr2numpy(pcr.readmap(str(tmp_path / "out" / series_name("srn", 2))), np.nan)
+        itp = pcr.pcr2numpy(pcr.readmap(str(tmp_path / "out" / series_name("itp", 2))), np.nan)
+        assert np.all(srn == 0.0)
+        assert np.all(itp == 0.0)
+
+
 class TestSeriesResolvers:
     @pytest.mark.unit
     def test_the_run_reads_the_rasters_the_resolvers_answer(self, tmp_path):

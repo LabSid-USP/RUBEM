@@ -154,15 +154,27 @@ class SurfaceRunoff:
         average_daily_rainfall: Field,
         regional_consec_dryness: float,
     ) -> Field:
-        """Return actual runoff coefficient (Csr).
+        """Return the actual runoff coefficient C_SR (equation S5 of the supplement).
+
+        ``C_SR = C_wp * P_MD / (C_wp * P_MD - RCD * C_wp + RCD)``
+
+        ``P_MD`` is the mean daily rainfall on rainy days, in mm/day, in both modes:
+        ``P/n_r`` in monthly mode (the rainfall of the month divided by its rainy
+        days) and the rainfall of the day in daily mode (``n_r = 1``). Since ``P_MD``
+        is already a daily depth in monthly mode, ``RCD`` (mm, on the scale of
+        ``P_MD``) keeps its meaning with the time step. On a dry day ``P_MD = 0``
+        gives ``C_SR = 0``: the denominator is ``RCD * (1 - C_wp)``, not zero while
+        ``C_wp != 1``. The configuration check (``check_runoff_coefficient_domain``)
+        blocks ``C_wp >= 1`` coming from the tables and the weights and warns when
+        the slope can bring ``C_wp`` to 1.
 
         :param weighted_pot_runoff_coef: Weighted potential runoff coefficient (Cwp)
         :type weighted_pot_runoff_coef: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param average_daily_rainfall: Average daily rainfall in rainy days (mm/day per month)
+        :param average_daily_rainfall: Mean daily rainfall on rainy days, P_MD [mm/day]
         :type average_daily_rainfall: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param regional_consec_dryness: Regional consecutive dryness level (mm)
+        :param regional_consec_dryness: Regional consecutive dryness level, RCD [mm]
         :type regional_consec_dryness: float
 
         :returns: Actual runoff coefficient (Csr) [-]
@@ -185,7 +197,13 @@ class SurfaceRunoff:
         actual_soil_moist_cont: Field,
         soil_moist_cont_sat_point: Field,
     ) -> Field:
-        """Return surface runoff [mm].
+        """Return the surface runoff of the step [mm] (equations S4 and S13 of the supplement).
+
+        ``SR = C_SR * C_h * (P - I)`` on a permeable unsaturated cell; ``P - I`` on a
+        saturated soil; ``P - ET_ow`` (when positive) on a water cell. The equation
+        partitions the depth of the step and has no time constant: it holds for the
+        monthly and the daily modes, with every depth in the unit of the step
+        (mm/month or mm/day).
 
         :param actual_runoff_coef: Actual runoff coefficient (Csr) [-]
         :type actual_runoff_coef: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
@@ -193,10 +211,10 @@ class SurfaceRunoff:
         :param soil_moist_cond_coef: Coefficient representing soil moisture conditions (Ch)
         :type soil_moist_cond_coef: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param precipitation: Monthly precipitation [mm]
+        :param precipitation: Precipitation of the step [mm]
         :type precipitation: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param interception: Monthly Interception [mm]
+        :param interception: Interception of the step [mm]
         :type interception: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
         :param open_water_area_fraction: Open Water Area Fraction [-]
@@ -211,7 +229,7 @@ class SurfaceRunoff:
         :param soil_moist_cont_sat_point: Soil moisture content at saturation point [-]
         :type soil_moist_cont_sat_point: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :returns: Monthly surface runoff [mm]
+        :returns: Surface runoff of the step [mm]
         :rtype: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
         """
         # condition for pixel of water

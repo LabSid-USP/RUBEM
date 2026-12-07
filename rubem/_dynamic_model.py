@@ -279,14 +279,19 @@ class RainfallRunoffBalanceEnhancedModel(pcrfw.DynamicModel):
             "kp", current_timestep, conversion_func=pcr.scalar
         )
 
-        self.logger.debug(
-            "Reading rainydays file from '%s'...", self.config.lookuptable_files.rainy_days
-        )
-        current_rainy_days = self.__lookup_wrapper(
-            file_path=self.config.lookuptable_files.rainy_days,
-            lookup_value=current_date.month,
-            lookup_func=pcrfw.lookupscalar,
-        )
+        if self.config.simulation_period.is_daily:
+            # In daily mode every step is a single rain event (n_r = 1): the
+            # monthly rainy days table is not read.
+            current_rainy_days = None
+        else:
+            self.logger.debug(
+                "Reading rainydays file from '%s'...", self.config.lookuptable_files.rainy_days
+            )
+            current_rainy_days = self.__lookup_wrapper(
+                file_path=self.config.lookuptable_files.rainy_days,
+                lookup_value=current_date.month,
+                lookup_func=pcrfw.lookupscalar,
+            )
 
         self.logger.debug("Reading landuse attributes: manning...")
         current_n_manning = self.__lookup_wrapper(
@@ -427,7 +432,13 @@ class RainfallRunoffBalanceEnhancedModel(pcrfw.DynamicModel):
 
         self.logger.debug("Surface Runoff")
 
-        average_daily_rain_on_rainy_days = current_precipitation / current_rainy_days
+        # Mean daily rainfall on rainy days, P_MD = P / n_r. In daily mode n_r = 1
+        # and P_MD is the rainfall of the day (0 on a dry day, which gives
+        # C_SR = 0 without a division by zero).
+        if self.config.simulation_period.is_daily:
+            average_daily_rain_on_rainy_days = current_precipitation
+        else:
+            average_daily_rain_on_rainy_days = current_precipitation / current_rainy_days
         soil_moisture_coef = SurfaceRunoff.get_coef_soil_moist_conditions(
             self.current_soil_moist_content,
             self.soil_bulk_density,
