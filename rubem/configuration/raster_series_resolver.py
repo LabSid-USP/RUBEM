@@ -19,6 +19,7 @@ from dateutil.relativedelta import relativedelta
 from .._paths import PathInput, as_path
 from ..file._naming import get_raster_series_filepath
 from ._problems import Problem
+from .simulation_period import TimeStep
 
 SERIES_NAMES = ("precipitation", "etp", "kp", "ndvi", "landuse")
 STRICT_SERIES = frozenset({"precipitation", "etp", "kp"})
@@ -37,15 +38,24 @@ class MissingStep:
         return f"{self.series} series has no raster for step {self.step}: {self.reason}"
 
 
-def step_to_date(step: int, alignment: date) -> date:
-    """The first day of the month simulated at ``step`` (step 1 is the alignment month)."""
+def step_to_date(step: int, alignment: date, time_step: TimeStep = TimeStep.MONTHLY) -> date:
+    """The date that represents ``step`` (step 1 contains the alignment date).
+
+    Monthly: the first day of the month simulated at the step (the day of the
+    alignment is ignored). Daily: the simulated day itself, counted from the
+    alignment day.
+    """
     if step < 1:
         raise ValueError(f"steps start at 1, got {step}.")
+    if time_step is TimeStep.DAILY:
+        return date.fromordinal(alignment.toordinal() + step - 1)
     return date(alignment.year, alignment.month, 1) + relativedelta(months=step - 1)
 
 
-def date_to_step(day: date, alignment: date) -> int:
-    """The step whose month contains ``day``."""
+def date_to_step(day: date, alignment: date, time_step: TimeStep = TimeStep.MONTHLY) -> int:
+    """The step that contains ``day``: that of its month (monthly) or of the day (daily)."""
+    if time_step is TimeStep.DAILY:
+        return day.toordinal() - alignment.toordinal() + 1
     return (day.year - alignment.year) * 12 + (day.month - alignment.month) + 1
 
 
@@ -105,25 +115,34 @@ class DirectorySeriesResolver:
 
 
 class DatedSeriesResolver:
-    """Rasters valid over date ranges (both bounds inclusive, whole months)."""
+    """Rasters valid over date ranges (both bounds inclusive).
+
+    The ranges cover whole months in monthly mode and single days in daily mode.
+    """
 
     def __init__(
         self,
         series: str,
         entries: list[tuple[str, date, date]],
         alignment: date,
+        time_step: TimeStep = TimeStep.MONTHLY,
     ) -> None:
         self.series = series
         self.alignment = alignment
+        self.time_step = time_step
         # Bounds are resolved by month (path_for_step below), so they are
         # normalised to the first of the month before the inversion and
         # overlap checks: two entries sharing a month must collide even when
         # their raw dates do not, and the entries are sorted by start so that
         # disjoint entries given out of order are not mistaken for overlapping.
+        # In daily mode the bounds are resolved by day and kept as given: two
+        # entries in the same month, on different days, do not overlap.
+        daily = time_step is TimeStep.DAILY
         normalised = []
         for path, start, end in entries:
-            start = date(start.year, start.month, 1)
-            end = date(end.year, end.month, 1)
+            if not daily:
+                start = date(start.year, start.month, 1)
+                end = date(end.year, end.month, 1)
             if start > end:
                 raise ValueError(
                     f"{series} series entry {path} has from ({start}) after to ({end})."
@@ -142,15 +161,22 @@ class DatedSeriesResolver:
         return f"DatedSeriesResolver({self.series!r}, {len(self.entries)} entries)"
 
     def path_for_step(self, step: int) -> str | MissingStep:
-        day = step_to_date(step, self.alignment)
+        day = step_to_date(step, self.alignment, self.time_step)
         for path, start, end in self.entries:
             if start <= day <= end:
                 return path
-        return MissingStep(self.series, step, f"no entry covers {day:%Y-%m}")
+        shown = f"{day:%Y-%m-%d}" if self.time_step is TimeStep.DAILY else f"{day:%Y-%m}"
+        return MissingStep(self.series, step, f"no entry covers {shown}")
 
 
 class MonthlySeriesResolver:
-    """Twelve rasters repeated every year, optionally replaced from a year on."""
+    """Twelve rasters repeated every year, optionally replaced from a year on.
+
+    In daily mode each day reads the raster of its month: a seasonal series
+    (NDVI, Kp) applied day by day. The unit of the raster is the responsibility
+    of whoever prepares the data: a monthly depth, such as a monthly ETP, does
+    not become a daily depth by being read on a day.
+    """
 
     def __init__(
         self,
@@ -159,6 +185,7 @@ class MonthlySeriesResolver:
         alignment: date,
         yearly_from: int | None = None,
         yearly_file_path: PathInput | None = None,
+        time_step: TimeStep = TimeStep.MONTHLY,
     ) -> None:
         if sorted(monthly) != list(range(1, 13)):
             raise ValueError(f"{series} series needs the twelve months, got {sorted(monthly)}.")
@@ -166,6 +193,7 @@ class MonthlySeriesResolver:
             raise ValueError(f"{series} series needs yearly_from and yearly_file_path together.")
         self.series = series
         self.alignment = alignment
+        self.time_step = time_step
         self.monthly = {month: str(as_path(path)) for month, path in monthly.items()}
         self.yearly_from = yearly_from
         self.yearly_file_path = str(as_path(yearly_file_path)) if yearly_file_path else None
@@ -176,7 +204,7 @@ class MonthlySeriesResolver:
         )
 
     def path_for_step(self, step: int) -> str | MissingStep:
-        day = step_to_date(step, self.alignment)
+        day = step_to_date(step, self.alignment, self.time_step)
         if self.yearly_from is not None and day.year >= self.yearly_from:
             return self.yearly_file_path
         return self.monthly[day.month]
@@ -251,6 +279,9 @@ def resolvers_from_v1(file) -> dict:
 
     period = file.simulation_period
     alignment = period.alignment or period.start
+    # A directory series is indexed by the step number alone and does not need
+    # the time step; dated and monthly series need it to turn a step into a date.
+    time_step = period.step
     resolvers = {}
     for name in SERIES_NAMES:
         spec = getattr(file.raster_series, name)
@@ -263,6 +294,7 @@ def resolvers_from_v1(file) -> dict:
                 alignment,
                 spec.yearly_from,
                 spec.yearly_file_path,
+                time_step=time_step,
             )
         else:
             resolvers[name] = DatedSeriesResolver(
@@ -272,6 +304,7 @@ def resolvers_from_v1(file) -> dict:
                     for entry in spec
                 ],
                 alignment,
+                time_step=time_step,
             )
     return resolvers
 

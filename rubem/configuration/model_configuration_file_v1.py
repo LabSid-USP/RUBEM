@@ -122,7 +122,10 @@ DateOrRef = IsoDate | DateRef
 
 
 class DatedRaster(_Strict):
-    """One raster valid from ``from`` to ``to`` (both inclusive, whole months)."""
+    """One raster valid from ``from`` to ``to`` (both inclusive).
+
+    The bounds cover whole months in monthly mode and single days in daily mode.
+    """
 
     file_path: str
     from_: DateOrRef = Field(alias="from")

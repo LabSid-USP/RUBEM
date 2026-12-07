@@ -20,6 +20,7 @@ from rubem.configuration.raster_series_resolver import (
     step_to_date,
     validate_resolved_series,
 )
+from rubem.configuration.simulation_period import TimeStep
 from tests.helpers.synthetic import geotiff_series_name, series_name, write_synthetic_dataset
 
 ALIGNMENT = date(2000, 1, 1)
@@ -49,6 +50,30 @@ class TestStepDates:
     def test_steps_start_at_one(self):
         with pytest.raises(ValueError, match="steps start at 1"):
             step_to_date(0, ALIGNMENT)
+        with pytest.raises(ValueError, match="steps start at 1"):
+            step_to_date(0, ALIGNMENT, TimeStep.DAILY)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "step, expected",
+        [
+            (1, date(2000, 1, 1)),
+            (31, date(2000, 1, 31)),
+            (32, date(2000, 2, 1)),
+            # 2000 is a leap year: step 60 is 29 February.
+            (60, date(2000, 2, 29)),
+            (366, date(2000, 12, 31)),
+            (367, date(2001, 1, 1)),
+        ],
+    )
+    def test_daily_steps_are_days_both_ways(self, step, expected):
+        assert step_to_date(step, ALIGNMENT, TimeStep.DAILY) == expected
+        assert date_to_step(expected, ALIGNMENT, TimeStep.DAILY) == step
+
+    @pytest.mark.unit
+    def test_daily_the_alignment_day_counts(self):
+        assert step_to_date(1, date(2000, 1, 15), TimeStep.DAILY) == date(2000, 1, 15)
+        assert date_to_step(date(2000, 2, 1), date(2000, 1, 15), TimeStep.DAILY) == 18
 
 
 class TestDirectorySeriesResolver:
@@ -145,6 +170,48 @@ class TestDatedSeriesResolver:
                 ALIGNMENT,
             )
 
+    @pytest.mark.unit
+    def test_daily_entries_hold_by_day(self):
+        resolver = DatedSeriesResolver(
+            "landuse",
+            [
+                ("/a", date(2000, 1, 1), date(2000, 1, 15)),
+                ("/b", date(2000, 1, 16), date(2000, 1, 31)),
+            ],
+            ALIGNMENT,
+            TimeStep.DAILY,
+        )
+
+        assert Path(resolver.path_for_step(1)) == Path("/a")
+        assert Path(resolver.path_for_step(15)) == Path("/a")
+        assert Path(resolver.path_for_step(16)) == Path("/b")
+        assert Path(resolver.path_for_step(31)) == Path("/b")
+        missing = resolver.path_for_step(32)
+        assert isinstance(missing, MissingStep) and "2000-02-01" in missing.reason
+
+    @pytest.mark.unit
+    def test_daily_overlap_is_measured_in_days(self):
+        # Same month, different days: no overlap in daily mode.
+        DatedSeriesResolver(
+            "landuse",
+            [
+                ("/a", date(2000, 1, 1), date(2000, 1, 1)),
+                ("/b", date(2000, 1, 31), date(2000, 1, 31)),
+            ],
+            ALIGNMENT,
+            TimeStep.DAILY,
+        )
+        with pytest.raises(ValueError, match="overlap"):
+            DatedSeriesResolver(
+                "landuse",
+                [
+                    ("/a", date(2000, 1, 1), date(2000, 1, 10)),
+                    ("/b", date(2000, 1, 10), date(2000, 1, 20)),
+                ],
+                ALIGNMENT,
+                TimeStep.DAILY,
+            )
+
 
 class TestMonthlySeriesResolver:
     @pytest.mark.unit
@@ -170,6 +237,23 @@ class TestMonthlySeriesResolver:
         assert Path(resolver.path_for_step(12)) == Path("/maps/ndvi12.map")
         assert Path(resolver.path_for_step(13)) == Path("/maps/ndvipr.map")
         assert Path(resolver.path_for_step(30)) == Path("/maps/ndvipr.map")
+
+    @pytest.mark.unit
+    def test_daily_each_day_reads_the_raster_of_its_month(self):
+        resolver = MonthlySeriesResolver(
+            "ndvi",
+            {m: f"/maps/ndvi{m:02d}.map" for m in range(1, 13)},
+            ALIGNMENT,
+            yearly_from=2001,
+            yearly_file_path="/maps/ndvipr.map",
+            time_step=TimeStep.DAILY,
+        )
+
+        assert Path(resolver.path_for_step(1)) == Path("/maps/ndvi01.map")
+        assert Path(resolver.path_for_step(31)) == Path("/maps/ndvi01.map")
+        assert Path(resolver.path_for_step(32)) == Path("/maps/ndvi02.map")
+        assert Path(resolver.path_for_step(366)) == Path("/maps/ndvi12.map")
+        assert Path(resolver.path_for_step(367)) == Path("/maps/ndvipr.map")
 
     @pytest.mark.unit
     def test_rejects_incomplete_months_and_half_yearly_settings(self):
@@ -285,6 +369,53 @@ class TestFactories:
         assert resolvers["ndvi"].path_for_step(2).endswith(series_name("ndvi", 2))
         assert resolvers["landuse"].path_for_step(2).endswith(series_name("cob", 1))
         assert check_coverage(resolvers, 1, 2) == []
+
+    @pytest.mark.unit
+    def test_daily_v1_passes_the_time_step_to_dated_and_monthly_series(self, tmp_path):
+        config = write_synthetic_dataset(str(tmp_path))
+        legacy = ModelConfigurationFile.model_validate(config)
+        document = ModelConfigurationFileV1.from_legacy(legacy).to_dict()
+        document["simulation_period"] = {
+            "start": "2000-01-30",
+            "finish": "2000-02-02",
+            "time_step": "daily",
+        }
+        ndvi_dir = config["DIRECTORIES"]["ndvi"]
+        # January reads the step 1 raster, February the step 2 raster.
+        document["raster_series"]["ndvi"] = {
+            "monthly": [
+                {
+                    "month": m,
+                    "file_path": os.path.join(ndvi_dir, series_name("ndvi", 1 if m == 1 else 2)),
+                }
+                for m in range(1, 13)
+            ]
+        }
+        landuse_dir = config["DIRECTORIES"]["landuse"]
+        # Two entries in the same month: only meaningful in daily mode.
+        document["raster_series"]["landuse"] = [
+            {
+                "file_path": os.path.join(landuse_dir, series_name("cob", 1)),
+                "from": {"$ref": "#/simulation_period/start"},
+                "to": "2000-01-31",
+            },
+            {
+                "file_path": os.path.join(landuse_dir, series_name("cob", 2)),
+                "from": "2000-02-01",
+                "to": {"$ref": "#/simulation_period/finish"},
+            },
+        ]
+        file = ModelConfigurationFileV1.model_validate(document)
+
+        resolvers = resolvers_from_v1(file)
+
+        assert resolvers["ndvi"].time_step is TimeStep.DAILY
+        assert resolvers["landuse"].time_step is TimeStep.DAILY
+        # Step 1 is the start day (30/01); step 3 is 01/02.
+        assert resolvers["ndvi"].path_for_step(2).endswith(series_name("ndvi", 1))
+        assert resolvers["ndvi"].path_for_step(3).endswith(series_name("ndvi", 2))
+        assert resolvers["landuse"].path_for_step(2).endswith(series_name("cob", 1))
+        assert resolvers["landuse"].path_for_step(3).endswith(series_name("cob", 2))
 
 
 class TestCheckSeriesMemberCrs:
