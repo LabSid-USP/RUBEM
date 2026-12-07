@@ -1,5 +1,6 @@
 import logging
 from datetime import date, datetime
+from enum import StrEnum
 from typing import Self
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, computed_field, model_validator
@@ -9,17 +10,33 @@ DATE_FORMAT = "%d/%m/%Y"
 logger = logging.getLogger(__name__)
 
 
+class TimeStep(StrEnum):
+    """Length of the simulation time step.
+
+    ``monthly`` is the historical RUBEM step and the default: one step per calendar
+    month, and the day of the period dates is ignored. ``daily`` is one step per
+    calendar day, and the day of the dates counts.
+    """
+
+    MONTHLY = "monthly"
+    DAILY = "daily"
+
+
 class SimulationPeriod(BaseModel):
-    """Period of time covered by a simulation, in monthly steps.
+    """Period of time covered by a simulation, in monthly or daily steps.
 
     :param start: The start date of the simulation period (also accepted as ``start_date``).
     :type start: Union[date, datetime]
 
-    :param end: The end date of the simulation period (also accepted as ``end_date``).
+    :param end: The end date of the simulation period (also accepted as ``end_date``): the
+        last simulated month in monthly mode, the last simulated day in daily mode.
     :type end: Union[date, datetime]
 
     :param alignment: The date the step numbering is aligned to. If not provided, the start date is used.
     :type alignment: Optional[Union[date, datetime]]
+
+    :param time_step: The length of the step, monthly (default) or daily.
+    :type time_step: TimeStep
 
     :raises ValueError: If the start date is not before the end date, or the alignment date is after the start date.
     """
@@ -31,6 +48,7 @@ class SimulationPeriod(BaseModel):
     start_date: date | datetime = Field(validation_alias=AliasChoices("start", "start_date"))
     end_date: date | datetime = Field(validation_alias=AliasChoices("end", "end_date"))
     alignment: date | datetime | None = None
+    time_step: TimeStep = TimeStep.MONTHLY
 
     @model_validator(mode="after")
     def _check_order(self) -> Self:
@@ -62,25 +80,34 @@ class SimulationPeriod(BaseModel):
     def _alignment_date(self) -> date | datetime:
         return self.alignment if self.alignment is not None else self.start_date
 
+    @property
+    def is_daily(self) -> bool:
+        """Whether the time step is daily."""
+        return self.time_step is TimeStep.DAILY
+
+    def _step_of(self, day: date | datetime) -> int:
+        """Number of the step that contains ``day``; step 1 contains the alignment date.
+
+        Monthly mode counts calendar months and ignores the day. Daily mode counts
+        calendar days; ``toordinal`` works for both ``date`` and ``datetime`` and
+        drops the time of day.
+        """
+        alignment = self._alignment_date
+        if self.is_daily:
+            return day.toordinal() - alignment.toordinal() + 1
+        return (day.year - alignment.year) * 12 + (day.month - alignment.month) + 1
+
     @computed_field  # type: ignore[prop-decorator]
     @property
     def first_step(self) -> int:
-        """Number of the first simulated step, counted from the alignment month."""
-        alignment = self._alignment_date
-        return (
-            (self.start_date.year - alignment.year) * 12
-            + (self.start_date.month - alignment.month)
-            + 1
-        )
+        """Number of the first simulated step, counted from the alignment date."""
+        return self._step_of(self.start_date)
 
     @computed_field  # type: ignore[prop-decorator]
     @property
     def last_step(self) -> int:
-        """Number of the last simulated step, counted from the alignment month."""
-        alignment = self._alignment_date
-        return (
-            (self.end_date.year - alignment.year) * 12 + (self.end_date.month - alignment.month) + 1
-        )
+        """Number of the last simulated step, counted from the alignment date."""
+        return self._step_of(self.end_date)
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -89,4 +116,6 @@ class SimulationPeriod(BaseModel):
         return self.last_step - self.first_step + 1
 
     def __str__(self) -> str:
-        return f"{self.start_date} to {self.end_date}"
+        # The monthly text stays as it was; only the daily mode gets a suffix.
+        suffix = " (daily)" if self.is_daily else ""
+        return f"{self.start_date} to {self.end_date}{suffix}"

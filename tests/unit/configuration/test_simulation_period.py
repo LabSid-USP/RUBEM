@@ -2,7 +2,7 @@ from datetime import date
 
 import pytest
 
-from rubem.configuration.simulation_period import SimulationPeriod
+from rubem.configuration.simulation_period import SimulationPeriod, TimeStep
 
 
 class TestSimulationPeriod:
@@ -78,3 +78,51 @@ class TestSimulationPeriod:
     def test_simulation_period_alignment_bad_args(self, start, end, alignment):
         with pytest.raises(Exception):
             SimulationPeriod(start=start, end=end, alignment=alignment)
+
+
+class TestDailyTimeStep:
+    @pytest.mark.unit
+    def test_the_default_step_is_monthly_and_ignores_the_day(self):
+        # 2000-01-01 and 2000-01-31 fall in the same monthly step.
+        sp = SimulationPeriod(start=date(2000, 1, 31), end=date(2000, 3, 1))
+        assert sp.time_step is TimeStep.MONTHLY
+        assert not sp.is_daily
+        assert (sp.first_step, sp.last_step, sp.total_steps) == (1, 3, 3)
+        assert str(sp) == "2000-01-31 to 2000-03-01"
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "start, end, alignment, first_step, last_step, total_steps",
+        [
+            # The whole of January: 31 steps.
+            (date(2000, 1, 1), date(2000, 1, 31), None, 1, 31, 31),
+            # February of a leap year has 29 days.
+            (date(2000, 2, 1), date(2000, 2, 29), None, 1, 29, 29),
+            # A whole leap year: 366 steps.
+            (date(2000, 1, 1), date(2000, 12, 31), None, 1, 366, 366),
+            # The day counts: starting on the 31st is not starting on the 1st.
+            (date(2000, 1, 31), date(2000, 2, 2), date(2000, 1, 1), 31, 33, 3),
+            # Alignment one year earlier (1999 is not a leap year).
+            (date(2000, 1, 1), date(2000, 1, 10), date(1999, 1, 1), 366, 375, 10),
+        ],
+    )
+    def test_the_daily_step_counts_calendar_days(
+        self, start, end, alignment, first_step, last_step, total_steps
+    ):
+        sp = SimulationPeriod(start=start, end=end, alignment=alignment, time_step="daily")
+        assert sp.is_daily
+        assert (sp.first_step, sp.last_step, sp.total_steps) == (
+            first_step,
+            last_step,
+            total_steps,
+        )
+
+    @pytest.mark.unit
+    def test_the_text_marks_the_daily_step(self):
+        sp = SimulationPeriod(start=date(2000, 1, 1), end=date(2000, 1, 2), time_step="daily")
+        assert str(sp) == "2000-01-01 to 2000-01-02 (daily)"
+
+    @pytest.mark.unit
+    def test_an_unknown_time_step_is_refused(self):
+        with pytest.raises(Exception):
+            SimulationPeriod(start=date(2000, 1, 1), end=date(2000, 1, 2), time_step="weekly")

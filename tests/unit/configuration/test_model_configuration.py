@@ -315,3 +315,39 @@ class TestTheLoadedDocumentIsOwned:
         assert loaded.config is not document
         assert loaded.config["CALIBRATION"]["alpha"] == 4.5
         assert loaded.config["DIRECTORIES"]["output"] == str(tmp_path / "out")
+
+
+class TestTimeStepInTheConfiguration:
+    @staticmethod
+    def _document(tmp_path, **period):
+        from rubem.configuration.model_configuration_file import ModelConfigurationFile
+        from rubem.configuration.model_configuration_file_v1 import ModelConfigurationFileV1
+
+        legacy = ModelConfigurationFile.model_validate(write_synthetic_dataset(str(tmp_path)))
+        document = ModelConfigurationFileV1.from_legacy(legacy).to_dict()
+        document["simulation_period"].update(period)
+        return document
+
+    @pytest.mark.unit
+    def test_format_1_0_without_the_key_stays_monthly(self, tmp_path):
+        loaded = ModelConfiguration(self._document(tmp_path), validate_input=False)
+
+        assert loaded.simulation_period.time_step == "monthly"
+        assert (loaded.simulation_period.first_step, loaded.simulation_period.last_step) == (1, 2)
+
+    @pytest.mark.unit
+    def test_daily_format_1_0_counts_steps_by_day(self, tmp_path):
+        document = self._document(
+            tmp_path, start="2000-01-01", finish="2000-01-02", time_step="daily"
+        )
+
+        loaded = ModelConfiguration(document, validate_input=False)
+
+        assert loaded.simulation_period.is_daily
+        assert (loaded.simulation_period.first_step, loaded.simulation_period.last_step) == (1, 2)
+
+    @pytest.mark.unit
+    def test_the_legacy_format_is_always_monthly(self, tmp_path):
+        loaded = ModelConfiguration(write_synthetic_dataset(str(tmp_path)), validate_input=False)
+
+        assert loaded.simulation_period.time_step == "monthly"

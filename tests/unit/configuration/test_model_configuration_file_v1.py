@@ -414,6 +414,54 @@ class TestConversions:
             ModelConfigurationFileV1.from_json(file)
 
 
+class TestTimeStep:
+    @pytest.mark.unit
+    def test_without_the_key_the_step_is_monthly_and_the_key_is_left_out(self, document):
+        model = ModelConfigurationFileV1.model_validate(document)
+
+        assert model.simulation_period.time_step is None
+        assert model.simulation_period.step == "monthly"
+        assert "time_step" not in model.to_dict()["simulation_period"]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("value", ["monthly", "daily"])
+    def test_a_declared_key_round_trips(self, document, value):
+        document["simulation_period"]["time_step"] = value
+
+        model = ModelConfigurationFileV1.model_validate(document)
+
+        assert model.simulation_period.step == value
+        assert model.to_dict()["simulation_period"]["time_step"] == value
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("value", ["weekly", "Daily", 1, None])
+    def test_an_unknown_value_is_refused(self, document, value):
+        document["simulation_period"]["time_step"] = value
+        if value is None:
+            # null means absent: monthly step.
+            assert ModelConfigurationFileV1.model_validate(document).simulation_period.step == (
+                "monthly"
+            )
+            return
+
+        with pytest.raises(ValidationError):
+            ModelConfigurationFileV1.model_validate(document)
+
+    @pytest.mark.unit
+    def test_the_legacy_format_refuses_the_daily_step(self, document):
+        document["simulation_period"]["time_step"] = "daily"
+
+        with pytest.raises(ValueError, match="monthly time step"):
+            ModelConfigurationFileV1.model_validate(document).to_legacy()
+
+    @pytest.mark.unit
+    def test_a_declared_monthly_step_still_converts_to_legacy(self, legacy):
+        document = ModelConfigurationFileV1.from_legacy(legacy).to_dict()
+        document["simulation_period"]["time_step"] = "monthly"
+
+        assert ModelConfigurationFileV1.model_validate(document).to_legacy() == legacy
+
+
 class TestLeafAreaIndexMaxTable:
     @pytest.mark.unit
     def test_an_absent_table_is_left_out_of_the_document(self, document):

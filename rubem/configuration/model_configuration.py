@@ -277,7 +277,10 @@ class ModelConfiguration:
         file = self.file_v1
         period = file.simulation_period
         self.simulation_period = SimulationPeriod(
-            start=period.start, end=period.finish, alignment=period.alignment
+            start=period.start,
+            end=period.finish,
+            alignment=period.alignment,
+            time_step=period.step,
         )
         self.grid = RasterGrid(file.raster_info.grid_size)
         calibration = file.model_calibration_parameters

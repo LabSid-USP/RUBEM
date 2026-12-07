@@ -33,6 +33,7 @@ from pydantic import (
 from .._paths import PathInput, as_path
 from ._json import DuplicateKeyWarning
 from .model_configuration_file import ModelConfigurationFile, finite_float32
+from .simulation_period import TimeStep
 
 VERSION = "1.0"
 
@@ -83,11 +84,22 @@ class Metadata(_Strict):
 
 
 class SimulationPeriod(_Strict):
-    """ISO dates; ``finish`` is the last simulated month."""
+    """ISO dates; ``finish`` is the last simulated month (monthly) or day (daily).
+
+    ``time_step`` chooses the length of the step. When absent the step is monthly,
+    so a file without the key keeps its behaviour, and the absence survives the
+    round trip through :meth:`to_dict`.
+    """
 
     start: IsoDate
     finish: IsoDate
     alignment: IsoDate | None = None
+    time_step: TimeStep | None = None
+
+    @property
+    def step(self) -> TimeStep:
+        """The effective time step: the declared one, or monthly when absent."""
+        return self.time_step or TimeStep.MONTHLY
 
     @model_validator(mode="after")
     def _check_order(self) -> Self:
@@ -513,8 +525,15 @@ class ModelConfigurationFileV1(_Strict):
         :raises ValueError: If a series is not given as a directory with a
             prefix, or the outputs use a combination the legacy file cannot
             express (time series without their raster series, formats other
-            than CSV for the tables).
+            than CSV for the tables), or the time step is daily.
         """
+        # The legacy format has no time step key and is always monthly: converting
+        # a daily configuration would change the model silently.
+        if self.simulation_period.step is TimeStep.DAILY:
+            raise ValueError(
+                "the legacy format only expresses the monthly time step; "
+                "simulation_period.time_step is 'daily'."
+            )
         series = {}
         for name in SERIES_NAMES:
             spec = getattr(self.raster_series, name)
