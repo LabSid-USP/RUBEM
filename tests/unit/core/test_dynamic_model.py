@@ -960,6 +960,103 @@ class TestDailyDischarge:
             previous = arn
 
 
+def _run_daily_routed(base_dir, timesteps=3, x=None, **channel):
+    """Run the synthetic daily dataset with channel routing; return (document, model)."""
+    from tests.helpers.synthetic import write_synthetic_channel
+
+    document = write_synthetic_daily_document(str(base_dir), timesteps=timesteps)
+    document["channel_routing"] = write_synthetic_channel(base_dir, **channel)
+    if x is not None:
+        document["model_calibration_parameters"]["x"] = x
+    wrapper = DynamicFrameworkWrapper.load(ModelConfiguration(document, validate_input=False))
+    wrapper.run()
+    return document, wrapper.dynamic_model_concept
+
+
+class TestChannelRouting:
+    """Kinematic wave in the channel (top synthetic row), accuflux + x on the hillslope."""
+
+    @pytest.mark.unit
+    def test_the_generated_volume_leaves_at_the_outlet_or_stays_in_the_channel(self, tmp_path):
+        """With x = 0, sum 0.001 A RNF = sum ARN_outlet 86 400 + final channel storage.
+
+        The mean discharge of the step at the outlet times the length of the day
+        is the volume that left; what did not leave is in the channel,
+        A dx = alpha Q^beta dx per cell.
+        """
+        import numpy as np
+        import pcraster as pcr
+
+        from rubem._dynamic_model import KINEMATIC_BETA
+        from tests.helpers.synthetic import CELL_SIZE
+
+        days = 4
+        _, model = _run_daily_routed(tmp_path, timesteps=days, x=0.0)
+
+        generated = sum(
+            np.nansum(_read_output(tmp_path, "rnf", step)) * CELL_SIZE**2 * 0.001
+            for step in range(1, days + 1)
+        )
+        left = sum(_read_output(tmp_path, "arn", step)[0, 0] * 86400 for step in range(1, days + 1))
+        storage = pcr.pcr2numpy(
+            model.channel_alpha * model.channel_discharge**KINEMATIC_BETA * model.channel_length,
+            np.nan,
+        )
+        stored = np.nansum(storage)
+
+        assert stored > 0
+        assert left + stored == pytest.approx(generated, rel=1e-4)
+
+    @pytest.mark.unit
+    def test_the_channel_holds_part_of_the_volume_of_the_day(self, tmp_path):
+        """On the first day the outlet discharge is lower with the channel than without (x = 0)."""
+        routed_dir = tmp_path / "channel"
+        instant_dir = tmp_path / "accuflux"
+
+        _run_daily_routed(routed_dir, timesteps=2, x=0.0, width=None)
+        document = write_synthetic_daily_document(str(instant_dir), timesteps=2)
+        document["model_calibration_parameters"]["x"] = 0.0
+        DynamicFrameworkWrapper.load(ModelConfiguration(document, validate_input=False)).run()
+
+        routed = _read_output(routed_dir, "arn", 1)[0, 0]
+        instant = _read_output(instant_dir, "arn", 1)[0, 0]
+        assert 0 < routed < instant
+
+    @pytest.mark.unit
+    def test_on_the_hillslope_the_x_filter_acts_on_the_accuflux_to_the_channel(self, tmp_path):
+        """Outside the channel, ARN_t = x ARN_{t-1} + (1 - x) accuflux(hillslope LDD, q_t).
+
+        On the synthetic grid the lower rows drain north: the middle row
+        receives the bottom one, and both stop at the channel (top row).
+        """
+        import numpy as np
+
+        from tests.helpers.synthetic import CELL_SIZE
+
+        document, _ = _run_daily_routed(tmp_path, timesteps=3)
+        x = document["model_calibration_parameters"]["x"]
+
+        previous = np.zeros((2, COLS))
+        for step in (1, 2, 3):
+            q = _read_output(tmp_path, "rnf", step)[1:, :] * CELL_SIZE**2 * 0.001 / 86400
+            accumulated = np.vstack([q[0] + q[1], q[1]])
+            expected = x * previous + (1 - x) * accumulated
+            arn = _read_output(tmp_path, "arn", step)[1:, :]
+            assert np.allclose(arn, expected, rtol=1e-5)
+            previous = arn
+
+    @pytest.mark.unit
+    def test_a_channel_that_leaves_the_network_before_the_outlet_is_refused(self, tmp_path):
+        """Channel only at (0, 1) and (0, 2): (0, 1) drains to the outlet (0, 0), outside it."""
+        import numpy as np
+
+        width = np.full((ROWS, COLS), MISSING)
+        width[0, 1:] = 5.0
+
+        with pytest.raises(ValueError, match="drain into a cell outside the channel"):
+            _run_daily_routed(tmp_path, timesteps=2, width=width)
+
+
 class TestSeriesResolvers:
     @pytest.mark.unit
     def test_the_run_reads_the_rasters_the_resolvers_answer(self, tmp_path):

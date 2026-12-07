@@ -19,6 +19,11 @@ from .hydrological_processes import Evapotranspiration, Interception, Soil, Surf
 
 MISSING_VALUE_DEFAULT = -9999
 
+#: Exponent of the section in the kinematic wave, A = alpha Q^beta (Manning, wide channel).
+KINEMATIC_BETA = 0.6
+#: Diagonal directions of the LDD (south-west, south-east, north-west, north-east).
+_DIAGONAL_LDD = (1, 3, 7, 9)
+
 
 class RainfallRunoffBalanceEnhancedModel(pcrfw.DynamicModel):
     """Rainfall-Runoff Balance Enhanced Model.
@@ -83,6 +88,14 @@ class RainfallRunoffBalanceEnhancedModel(pcrfw.DynamicModel):
         self.current_cell_total_discharge = None
         self.accumulated_cell_total_discharge = None
         self.current_runoff = None
+        # Channel routing (only with channel_routing, in daily mode).
+        self.channel = None
+        self.channel_ldd = None
+        self.hillslope_ldd = None
+        self.channel_alpha = None
+        self.channel_length = None
+        self.channel_discharge = None
+        self.previous_hillslope_flow = None
 
     @property
     def soil_moistute_content_wilting_point(self):
@@ -128,6 +141,9 @@ class RainfallRunoffBalanceEnhancedModel(pcrfw.DynamicModel):
 
         self.logger.info("Creating slope map based on DEM...")
         self.slope = pcrfw.slope(self.dem)
+
+        if self.config.channel_routing is not None:
+            self.__initial_channel_routing()
 
         if self.__time_series_requested():
             self.logger.info("Setting up TSS output files...")
@@ -233,6 +249,108 @@ class RainfallRunoffBalanceEnhancedModel(pcrfw.DynamicModel):
         self.previous_cell_total_flow = pcrfw.scalar(0)
 
         self.__release_initial_state()
+
+    def __initial_channel_routing(self):
+        """Prepare the channel network and the section of the kinematic wave.
+
+        The channel is the cells with width > 0. The LDD is split in two:
+
+        - hillslope: the LDD with the channel cells as pits, so that the
+          hillslope accuflux stops at the first channel cell;
+        - channel: the LDD restricted to the channel cells, along which the
+          kinematic wave propagates the discharge.
+
+        The section is A = alpha Q^beta with beta = 0.6 and
+        alpha = (n P^(2/3) / sqrt(S))^beta, P = width (wide channel). The length
+        of every channel cell is the cell size, or the cell size times sqrt(2)
+        when the LDD points diagonally.
+
+        :raises ValueError: If a channel cell drains into a cell outside the
+            channel without being the outlet: the channel discharge would leave
+            the network.
+        """
+        routing = self.config.channel_routing
+        self.logger.info("Reading channel routing maps...")
+        width = self.__read_raster(routing.width, FieldScale.SCALAR)
+        # False (not missing) outside the channel, so that the comparisons with
+        # the downstream cell give true or false on the whole grid.
+        self.channel = pcrfw.cover(width > 0, pcrfw.boolean(0))
+
+        leaves_channel = pcrfw.pcrand(
+            pcrfw.pcrand(self.channel, pcrfw.pcrnot(pcrfw.downstream(self.ldd, self.channel))),
+            pcrfw.pit(self.ldd) == 0,
+        )
+        leaving = int(pcr.cellvalue(pcrfw.maptotal(pcrfw.scalar(leaves_channel)), 1)[0])
+        if leaving:
+            raise ValueError(
+                f"{leaving} channel cell(s) of {routing.width} drain into a cell outside the "
+                "channel before the outlet; the channel network must reach the outlet along "
+                "the LDD."
+            )
+
+        self.hillslope_ldd = pcrfw.lddrepair(pcrfw.ifthenelse(self.channel, pcrfw.ldd(5), self.ldd))
+        self.channel_ldd = pcrfw.lddrepair(pcrfw.ifthen(self.channel, self.ldd))
+
+        classes = self.__read_raster(routing.manning_classes, FieldScale.NOMINAL)
+        manning = self.__lookup_wrapper(
+            file_path=routing.manning_table,
+            lookup_value=classes,
+            lookup_func=pcrfw.lookupscalar,
+        )
+        channel_slope = self.__read_raster(routing.slope, FieldScale.SCALAR)
+        self.channel_alpha = pcrfw.ifthen(
+            self.channel,
+            (manning * width ** (2.0 / 3.0) / pcrfw.sqrt(channel_slope)) ** KINEMATIC_BETA,
+        )
+
+        direction = pcrfw.scalar(self.ldd)
+        diagonal = pcrfw.pcror(
+            pcrfw.pcror(direction == _DIAGONAL_LDD[0], direction == _DIAGONAL_LDD[1]),
+            pcrfw.pcror(direction == _DIAGONAL_LDD[2], direction == _DIAGONAL_LDD[3]),
+        )
+        self.channel_length = pcrfw.ifthen(
+            self.channel,
+            pcrfw.ifthenelse(
+                diagonal,
+                pcrfw.scalar(self.config.grid.size * 2**0.5),
+                pcrfw.scalar(self.config.grid.size),
+            ),
+        )
+        self.channel_discharge = pcrfw.ifthen(self.channel, pcrfw.scalar(0))
+        self.previous_hillslope_flow = pcrfw.scalar(0)
+
+    def __route_channel(self, cell_discharge, seconds_in_step):
+        """Propagate the discharge of the step: hillslope by accuflux and x, channel by
+        kinematic wave.
+
+        :param cell_discharge: Mean discharge of the step generated in every cell [m3/s].
+        :param seconds_in_step: Length of the step [s].
+        :return: The mean discharge of the step [m3/s]: the channel discharge in the
+            channel cells, the accumulated hillslope discharge elsewhere.
+        """
+        x = self.config.calibration_parameters.x
+        hillslope_flow = x * self.previous_hillslope_flow + (1 - x) * pcrfw.accuflux(
+            self.hillslope_ldd, cell_discharge
+        )
+        self.previous_hillslope_flow = hillslope_flow
+        lateral_inflow = pcrfw.ifthen(self.channel, hillslope_flow / self.channel_length)
+
+        sub_steps = self.config.channel_routing.sub_steps
+        sub_step_seconds = seconds_in_step / sub_steps
+        total = pcrfw.ifthen(self.channel, pcrfw.scalar(0))
+        for _ in range(sub_steps):
+            self.channel_discharge = pcrfw.kinematic(
+                self.channel_ldd,
+                self.channel_discharge,
+                lateral_inflow,
+                self.channel_alpha,
+                KINEMATIC_BETA,
+                1,
+                sub_step_seconds,
+                self.channel_length,
+            )
+            total = total + self.channel_discharge
+        return pcrfw.ifthenelse(self.channel, total / sub_steps, hillslope_flow)
 
     def __release_initial_state(self):
         """Drop the rasters the dynamic section never reads again.
@@ -549,18 +667,26 @@ class RainfallRunoffBalanceEnhancedModel(pcrfw.DynamicModel):
             self.current_cell_total_discharge * self.config.grid.area * 0.001 / conversion_den
         )  # [m3/s]
 
-        self.accumulated_cell_total_discharge = pcrfw.accuflux(
-            self.ldd, current_cell_total_discharge_vol
-        )
+        if self.config.channel_routing is not None:
+            # Channel routing (daily mode only): the x filter stays on the
+            # hillslope, and the channel propagates the discharge by kinematic wave.
+            self.current_runoff = self.__route_channel(
+                current_cell_total_discharge_vol, conversion_den
+            )
+        else:
+            self.accumulated_cell_total_discharge = pcrfw.accuflux(
+                self.ldd, current_cell_total_discharge_vol
+            )
 
-        # First-order filter of S35, per step: x is the fraction of the previous
-        # step's discharge that remains. The time constant is -1/ln(x) steps
-        # (months in monthly mode, days in daily mode); x is not converted.
-        self.current_runoff = (
-            self.config.calibration_parameters.x * self.previous_cell_total_flow
-            + (1 - self.config.calibration_parameters.x) * self.accumulated_cell_total_discharge
-        )
-        self.previous_cell_total_flow = self.current_runoff
+            # First-order filter of S35, per step: x is the fraction of the
+            # previous step's discharge that remains. The time constant is
+            # -1/ln(x) steps (months in monthly mode, days in daily mode); x is
+            # not converted.
+            self.current_runoff = (
+                self.config.calibration_parameters.x * self.previous_cell_total_flow
+                + (1 - self.config.calibration_parameters.x) * self.accumulated_cell_total_discharge
+            )
+            self.previous_cell_total_flow = self.current_runoff
 
         self.logger.debug("Exporting variables to files")
         self.__current_step_report()
