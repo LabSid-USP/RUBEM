@@ -512,3 +512,80 @@ with the number of active cells, the number of those with eligible years,
 and the mean, minimum and maximum of their rainy days. Neither output may replace a file GDAL reads with the clone,
 such as its external mask or the sources of a VRT clone, or be written into the daily directory as a GeoTIFF or under
 a name that starts with a date, as the rasters and their sidecar files do.
+
+Earth Engine downloads
+----------------------
+
+The commands port the `RUBEM Data Toolkit applications <https://github.com/LabSid-USP/rubem-data-toolkit/tree/8b6a5d92aa4fb2fab92412b5c58e3caf1d73a761>`__ described by `Vichete et al. (2025) <https://anais.abrhidro.org.br/job.php?Job=17695>`__. Two recipes differ from the toolkit: rainy days count days at or above a threshold rather than above zero, and wind averages hourly speeds rather than the speed of monthly mean components.
+
+Use ``rubem preprocess gee`` inside the RUBEM conda environment. Install the optional client, register a Google Cloud project for Earth Engine, enable its API, and grant the calling account access to the project and the requested assets. For interactive use, authenticate once in the terminal. For unattended runs, configure Google Application Default Credentials, for example with a service account. RUBEM passes the project to the Earth Engine client and leaves credential management to Google. See the `Earth Engine authentication guide <https://developers.google.com/earth-engine/guides/auth>`__.
+
+.. code-block:: console
+
+    $ pip install 'rubem[gee]'
+    $ earthengine authenticate
+    $ rubem preprocess gee --project my-ee-project --clone grid.tif -o prec --start 2020-01-01 --end 2021-01-01 --format map precipitation --source chirps
+
+This downloads twelve monthly precipitation totals in mm, starting with :file:`prec0000.001`. The start month is inclusive and the end month is exclusive. Both dates are the first day of a calendar month. Set ``--first-step`` and ``--prefix`` to change the series numbering or names. Omit dates for static images. The default output format is GeoTIFF. PCRaster requires square, north-up cells.
+
+Python callers can download the same series through :func:`rubem.preprocessing.gee.download`. It returns the paths of the completed rasters in time-step order.
+
+.. code-block:: python
+
+    from pathlib import Path
+    from rubem.preprocessing.gee import download
+
+    members = download(
+        "precipitation", project="my-ee-project", clone=Path("grid.tif"),
+        output_dir=Path("prec"), start="2020-01-01", end="2021-01-01",
+        output_format="map", source="chirps",
+    )
+
+Set common options **before** the variable name, and source-specific options after it. The clone supplies the extent, size and affine transform. For a PCRaster clone without a CRS, pass a raster with the same grid and a defined CRS via ``--georeference``. Only cells with value 1 in the clone, after its scale and offset, receive values; cells with other values or missing in the clone (NaN, its no-data value or validity mask) are written as missing. As in :ref:`rainy-days <preprocess-rainy-days>`, clone values other than 0 and 1, infinite values included, draw a warning, and missing clone cells do not. The run stops when no cell has value 1, or when the clone's band scale is zero or not finite or its offset is not finite. Optionally give ``--area basin.gpkg`` to clip to a polygon layer within the clone grid. Each request uses the clone's pixel grid. Large grids are tiled to stay within Earth Engine's `direct download limits <https://developers.google.com/earth-engine/apidocs/ee-image-getdownloadurl>`__. A fine clone does not increase the source data resolution.
+
+.. list-table:: Variables and source options
+    :header-rows: 1
+    :widths: 17 29 54
+
+    * - Command
+      - Source
+      - Output
+    * - ``ndvi``
+      - ``modis`` (default), ``sentinel-2``
+      - Monthly ``--statistic mean|min|max``, with ``median`` (default) and ``latest`` (the most recent valid value at each cell) also available for Sentinel-2. MODIS defaults to the mean. MOD13Q1.061 NDVI uses scale 0.0001, SummaryQA equal to 0 and DetailedQA bits 0–1 below 2. SummaryQA 0 keeps only good-quality composites and drops marginal, snow and cloudy pixels, so a cloudy month can leave much of a basin without a value. Before a model run, check how many cells each member leaves without a value and fill the gaps. ``rubem preprocess info`` reports the valid cells out of all cells of the raster. Only catchment cells (value 1 in the clone, and inside ``--area`` when given) can be valid, so compare that count with the number of those cells. Sentinel-2 harmonized surface reflectance uses bands B8 and B4 and scenes below 30% cloud cover, with no additional pixel cloud mask. See the `MODIS <https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD13Q1>`__ and `Sentinel-2 <https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_S2_SR_HARMONIZED>`__ catalogs.
+    * - ``precipitation``, ``rainy-days``
+      - ``chirps`` (default), ``br-dwgd``
+      - Sum of daily rainfall in mm, or count of days with precipitation at or above ``--threshold`` (``rainy-days`` only, default 0.1 mm/day). A value up to one part in a million below the threshold also counts, so that a reading at the threshold stored as float32 or packed with a scale and offset stays rainy. Each cell needs daily coverage for the full month. CHIRPS uses the `daily final precipitation product <https://developers.google.com/earth-engine/datasets/catalog/UCSB-CHG_CHIRPS_DAILY>`__. BR-DWGD covers Brazil. Its packed precipitation is decoded before counting wet days. See the `BR-DWGD publisher's example <https://github.com/AlexandreCandidoXavier/BR-DWGD/blob/dff68cd4f80eee655164d741238422cc7e1a5a8f/notebooks/exemplo_google_earth.ipynb>`__.
+    * - ``pet``
+      - TerraClimate
+      - Monthly reference evapotranspiration in mm from the ``pet`` band, scaled by 0.1. See the `TerraClimate catalog <https://developers.google.com/earth-engine/datasets/catalog/IDAHO_EPSCOR_TERRACLIMATE>`__.
+    * - ``relative-humidity``
+      - ``fldas`` (default), ``br-dwgd``
+      - Monthly relative humidity in percent. FLDAS derives it from near-surface air temperature, specific humidity and surface pressure; the toolkit formula can yield values above 100% and preserves them. See the `FLDAS catalog <https://developers.google.com/earth-engine/datasets/catalog/NASA_FLDAS_NOAH01_C_GL_M_V001>`__. BR-DWGD gives the mean of the daily ``RH`` band for cells with every day of the month. Each day is decoded with the ``BAND_RH_MULT`` and ``BAND_RH_ADD`` properties of its image, and the packed fill value is masked.
+    * - ``wind``
+      - ``era5-land`` (default), ``br-dwgd``
+      - Monthly mean wind speed at 2 m in m/s. For ERA5-Land, RUBEM takes the speed of each hourly pair of 10 m wind components, averages the speeds for cells with every hour of the month, then adjusts from 10 m to 2 m. Averaging speeds rather than components keeps opposite winds from cancelling. See the `ERA5-Land hourly catalog <https://developers.google.com/earth-engine/datasets/catalog/ECMWF_ERA5_LAND_HOURLY>`__. BR-DWGD gives the mean of the daily 2 m wind speed band ``u2`` for cells with every day of the month, with no height adjustment. Each day is decoded with the ``BAND_u2_MULT`` and ``BAND_u2_ADD`` properties of its image, and the packed fill value is masked.
+    * - ``dem``
+      - ``srtm`` (default), ``glo30``
+      - Static elevation in m from SRTM or the Copernicus GLO-30 mosaic. The `Copernicus catalog <https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_DEM_GLO30_2024_1>`__ gives its attribution terms.
+    * - ``soil``
+      - ``--asset IMAGE_ID``
+      - One static single-band image in the units supplied by its owner. Provide an image readable by your account.
+
+The rainy-day run also writes :file:`rainy_days.txt` with two space-separated columns (calendar month and average wet-day count). Within each calendar month RUBEM first averages across years per cell, then averages with equal weight the catchment cells (value 1 in the clone) that have a count (inside ``--area`` when given). Use an equal-area grid for an area-weighted basin mean. To use the table as a model lookup, the period must cover all twelve months and each mean must be positive.
+
+To compute the Class A pan coefficient, download wind and humidity as GeoTIFFs for the same period, then run the existing ``kp`` command. The ERA5-Land wind adjustment multiplies by approximately 0.748 using the short-grass reference profile in `FAO-56, equation 47 <https://www.fao.org/4/x0490e/x0490e07.htm>`__. Confirm that assumption for the study area. In Brazil, ``--source br-dwgd`` gives both inputs from the same daily gridded product, with the wind already at 2 m.
+
+.. code-block:: console
+
+    $ rubem preprocess gee --project my-ee-project --clone grid.tif -o wind --start 2020-01-01 --end 2021-01-01 wind
+    $ rubem preprocess gee --project my-ee-project --clone grid.tif -o rh --start 2020-01-01 --end 2021-01-01 relative-humidity
+    $ rubem preprocess kp --wind wind --humidity rh --fetch 20 --prefix kp -o kp
+
+The `toolkit soil script <https://github.com/LabSid-USP/rubem-data-toolkit/blob/8b6a5d92aa4fb2fab92412b5c58e3caf1d73a761/solo/solo_eeapp.js>`__ identifies twelve project-owned images under ``projects/rubem-workspace-462117/assets/soil/``, including ``Clay``, ``Bulk_Density`` and ``Wilting_Point``. Public read access has not been verified. Check permissions, units and coverage with the provider before using an image. For example, an account with access can run:
+
+.. code-block:: console
+
+    $ rubem preprocess gee --project my-ee-project --clone grid.tif -o clay --prefix clay soil --asset projects/rubem-workspace-462117/assets/soil/Clay
+
+Each run creates its output directory after every member has downloaded successfully. Choose a new directory for each variable or date range. :file:`provenance.json` records the recipe, source bands, scaling and masks, period, grid, member dates and UTC download time. :file:`manifest.csv` maps the source periods to output paths. A missing collection or month with no valid cells fails the run. To exercise a small live SRTM download with configured credentials, set ``RUBEM_GEE_PROJECT`` to your registered project and run ``pytest -m gee_live``.

@@ -10,6 +10,8 @@ from typing import Annotated
 
 import typer
 
+from .gee_cli import app as gee_app
+
 app = typer.Typer(
     help=(
         "Prepare model inputs: inspect, align and convert rasters, build series, "
@@ -18,6 +20,8 @@ app = typer.Typer(
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
 )
+
+app.add_typer(gee_app, name="gee")
 
 
 @app.command()
