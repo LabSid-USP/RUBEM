@@ -100,6 +100,12 @@ class EvaluationContext:
         default, averages every station the two series share; the others are
         measured either way.
     :type stations: tuple[str, ...] | None
+
+    :param attempt: Identifies the calibration attempt that dispatched the
+        evaluation, and is copied into its record. A resumed calibration uses
+        it to recognize a record that a worker of an earlier attempt, still
+        running after its parent died, publishes later. ``None`` by default.
+    :type attempt: str | None
     """
 
     document: dict
@@ -112,6 +118,7 @@ class EvaluationContext:
     validate_input: bool = False
     space: DecisionSpace = field(default_factory=decision_space)
     stations: tuple[str, ...] | None = None
+    attempt: str | None = None
 
 
 def evaluate(vector: Sequence[float] | np.ndarray, context: EvaluationContext) -> float:
@@ -362,6 +369,7 @@ def _write_record(
     }
     record = {
         "id": uuid.uuid4().hex,
+        "attempt": context.attempt,
         "pid": os.getpid(),
         "started_at": started_at,
         "parameters": parameters,

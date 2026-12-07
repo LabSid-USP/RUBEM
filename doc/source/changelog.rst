@@ -54,6 +54,7 @@ Added
   minimum gain alongside SciPy's success flag. Generation logs include the
   batch's failure count and elapsed time
   (`#360 <https://github.com/LabSid-USP/RUBEM/issues/360>`__).
+- Added ``rubem calibrate --resume`` and ``CalibrationSettings(resume=True)`` to restart a search from its last completed generation. The evaluation table and result include every attempt (`#361 <https://github.com/LabSid-USP/RUBEM/issues/361>`__).
 - Added ``rubem run --allow-blocking-problems``, which runs the model even when the input
   validation finds blocking problems: the same checks run, every problem is still reported
   (the non-blocking ones as warnings, the blocking ones as errors, followed by one error line

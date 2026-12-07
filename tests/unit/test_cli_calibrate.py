@@ -112,6 +112,7 @@ class TestCliCalibrateArgumentsReachTheRunner:
         assert settings.fixed is None
         assert settings.stations is None
         assert settings.allow_blocking_problems is False
+        assert settings.resume is False
 
     @pytest.mark.unit
     def test_every_option_reaches_the_settings(
@@ -163,6 +164,54 @@ class TestCliCalibrateArgumentsReachTheRunner:
         assert settings.seed == 7
         assert settings.workers == 2
         assert Path(settings.temp_dir) == temp_dir
+
+    @pytest.mark.unit
+    def test_resume_keeps_the_saved_budget_unless_a_new_total_is_given(
+        self, config_path, observed_path, tmp_path, fake_calibration, restore_logging
+    ):
+        """``--resume`` is the only signal the runner gets; an omitted budget stays unset."""
+        main(
+            [
+                "calibrate",
+                "-c",
+                str(config_path),
+                "--observed",
+                str(observed_path),
+                "-o",
+                str(tmp_path / "calibration"),
+                "--resume",
+            ]
+        )
+
+        settings = fake_calibration.calls[0][3]
+        assert settings.resume is True
+        assert settings.maxiter is None
+        assert settings.seed is None
+
+        main(
+            [
+                "calibrate",
+                "-c",
+                str(config_path),
+                "--observed",
+                str(observed_path),
+                "-o",
+                str(tmp_path / "continued"),
+                "--resume",
+                "--maxiter",
+                "4",
+                "--workers",
+                "2",
+                "--seed",
+                "3",
+            ]
+        )
+
+        continued = fake_calibration.calls[1][3]
+        assert continued.resume is True
+        assert continued.maxiter == 4
+        assert continued.workers == 2
+        assert continued.seed == 3
 
     @pytest.mark.unit
     def test_the_runner_keeps_its_own_default_worker_count(
@@ -519,6 +568,7 @@ class TestCliCalibrateHelp:
             "--strategy",
             "--polish",
             "--no-polish",
+            "--resume",
         ):
             assert option in output, f"missing option: {option}\n{output}"
 

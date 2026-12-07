@@ -1,8 +1,10 @@
 """The calibration runner: a small deterministic differential evolution and its artifacts."""
 
 import csv
+import dataclasses
 import errno
 import functools
+import hashlib
 import inspect
 import json
 import logging
@@ -15,6 +17,7 @@ import subprocess
 import sys
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +26,7 @@ import pytest
 from rubem import _deps
 from rubem.api import Model
 from rubem.calibration import runner
+from rubem.calibration._provenance import lock_provenance
 from rubem.calibration._worker import _write_record
 from rubem.calibration.objective import INADMISSIBLE_OBJECTIVE, Series, objective
 from rubem.calibration.parameters import (
@@ -70,6 +74,17 @@ INIT = np.array(
         [2.0, 0.30, 0.40, 0.40, 3.0, 0.30, 0.30, 0.30],
         [6.0, 0.70, 0.25, 0.25, 7.0, 0.70, 0.70, 0.70],
         [3.0, 0.40, 0.50, 0.30, 4.0, 0.40, 0.40, 0.40],
+    ]
+)
+
+# ``x`` is fixed, so the decision vector drops its last column. The extra member
+# violates ``w_1 + w_2 <= 1`` and stays infeasible: SciPy keeps its energy at
+# infinity and the checkpoint stores that as null.
+_FREE_WITHOUT_X = tuple(name for name in FREE_PARAMETERS if name != "x")
+RESUMABLE_INIT = np.vstack(
+    [
+        INIT[:, [FREE_PARAMETERS.index(name) for name in _FREE_WITHOUT_X]],
+        [1.0, 0.20, 0.85, 0.85, 2.0, 0.20, 0.20],
     ]
 )
 
@@ -250,36 +265,57 @@ class TestCalibration:
         assert "CALIBRATION" in document, "a legacy configuration stays legacy"
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("probe_objective", [1.0, 0.5], ids=["tie", "rejected-polish-probe"])
+    @pytest.mark.parametrize(
+        ("other_objective", "maxcv", "interrupt"),
+        [(1.0, 0, False), (0.25, 0, False), (0.25, 0.1, False), (0.25, 0, True)],
+        ids=["tie", "discarded-polish-probe", "infeasible-return", "interrupted-polish"],
+    )
     def test_station_metrics_follow_the_optimizer_winner(
-        self, dataset, monkeypatch, probe_objective
+        self, dataset, monkeypatch, other_objective, maxcv, interrupt
     ):
-        def search(function, search_bounds, **kwargs):
+        def polished_search(function, search_bounds, **kwargs):
             context = function.keywords["context"]
-            members = kwargs["init"][:2]
-            for index, member in enumerate(members):
-                record = {
-                    "parameters": context.space.to_parameters(member),
-                    "objective": probe_objective if index == 0 else 1.0,
-                    "nse": 0.99,
-                    "station_metrics": {"1": {"pairs": 3, "rmse": index + 1.0}},
-                }
-                (Path(context.evaluations_dir) / f"{index}.json").write_text(json.dumps(record))
-            return scipy_optimize.OptimizeResult(
+            members = kwargs["init"]
+            result = scipy_optimize.OptimizeResult(
                 x=members[1],
+                maxcv=maxcv,
                 fun=1.0,
                 nfev=2,
-                nit=0,
+                nit=1,
                 success=True,
                 message="done",
                 population=members,
+                population_energies=np.ones(len(members)),
             )
+            directory = Path(context.evaluations_dir)
+            for index in (1, 0):
+                identifier = f"{len(list(directory.glob('*.json')))}"
+                record = {
+                    "id": identifier,
+                    "parameters": context.space.to_parameters(members[index]),
+                    "objective": other_objective if index == 0 else 1.0,
+                    "nse": 0.99,
+                    "station_metrics": {"1": {"pairs": 3, "rmse": index + 1.0}},
+                }
+                (directory / f"{identifier}.json").write_text(json.dumps(record))
+                if index == 1:
+                    kwargs["callback"](intermediate_result=result)
+            if interrupt and kwargs["maxiter"] == 1 and "x0" in kwargs:
+                raise KeyboardInterrupt
+            return result
 
-        monkeypatch.setattr(scipy_optimize, "differential_evolution", search)
-        result = dataset.calibrate()
-
-        assert result.best_parameters["alpha"] == INIT[1, 0]
-        assert float(read_station_table(result.stations_csv)[0]["rmse"]) == 2.0
+        monkeypatch.setattr(scipy_optimize, "differential_evolution", polished_search)
+        for attempt in (1, 2):
+            if attempt == 1 and interrupt:
+                with pytest.raises(KeyboardInterrupt):
+                    dataset.calibrate(polish=True, maxiter=1)
+                summary = json.loads((dataset.run_dir / "result.json").read_bytes())
+                assert summary["best_objective"] == 1.0
+                continue
+            result = dataset.calibrate(polish=True, resume=attempt == 2, maxiter=attempt)
+            assert result.best_objective == 1.0
+            assert result.best_parameters["alpha"] == INIT[1, 0]
+            assert float(read_station_table(result.stations_csv)[0]["rmse"]) == 2.0
 
     @pytest.mark.unit
     def test_the_best_row_of_the_table_is_what_was_written_back(self, calibrated):
@@ -317,6 +353,7 @@ class TestCalibration:
         assert result.best_series.is_file()
         assert (result.run_dir / "observed.csv").is_file()
         assert result.best_series.name == "best_arn.csv"
+        assert (result.run_dir / "population.json").is_file()
         assert result.message
         assert result.generations == 1
 
@@ -330,6 +367,7 @@ class TestCalibration:
         assert Path(artifacts["stations_csv"]) == result.stations_csv
         assert Path(artifacts["best_series"]) == result.best_series
         assert Path(artifacts["calibrated_config"]) == result.calibrated_config
+        assert Path(artifacts["population_json"]) == result.run_dir / "population.json"
 
     @pytest.mark.unit
     def test_the_observations_are_summarized_before_the_search(self, calibrated):
@@ -534,7 +572,14 @@ class TestProgress:
             for generation, index in enumerate([0, 2], start=1):
                 write_member(index)
                 callback.batch_size = 1
-                assert not callback(scipy_optimize.OptimizeResult(nit=generation, fun=1.0))
+                assert not callback(
+                    scipy_optimize.OptimizeResult(
+                        nit=generation,
+                        fun=1.0,
+                        population=INIT,
+                        population_energies=np.ones(len(INIT)),
+                    )
+                )
                 rows = read_evaluations(table)
                 indices = sorted(range(generation + 1), key=lambda i: INIT[i, 0])
                 assert [row["id"] for row in rows] == [f"candidate-{i}" for i in indices]
@@ -966,6 +1011,39 @@ class TestProvenance:
         assert "source" not in _provenance(dataset.run_dir)
 
 
+class TestResumeIntegrity:
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("damage", "message"),
+        [
+            ("provenance", "provenance mismatch"),
+            ("truncated", "unreadable"),
+            ("replaced", "missing"),
+            ("valid_json", "altered"),
+        ],
+    )
+    def test_damaged_history_is_refused_before_new_evaluations(
+        self, calibrated, tmp_path, no_pool, damage, message
+    ):
+        data, result = calibrated
+        directory = tmp_path / "copy"
+        shutil.copytree(result.run_dir, directory)
+        summary = directory / "result.json"
+        original = summary.read_bytes()
+        if damage == "provenance":
+            (directory / "provenance.json").write_text('{"argv": []}')
+        else:
+            record = next((directory / "evaluations").glob("*.json"))
+            if damage == "replaced":
+                record.rename(record.with_name("later-evaluation.json"))
+            else:
+                record.write_text("{" if damage == "truncated" else "{}")
+        with pytest.raises(CalibrationError, match=message):
+            calibrate(data.config_file, data.observed, directory, data.settings(resume=True))
+        assert summary.read_bytes() == original
+        assert no_pool == []
+
+
 class TestFailures:
     @pytest.mark.unit
     def test_an_invalid_strategy_leaves_the_run_directory_available_for_retry(self, dataset):
@@ -1015,12 +1093,58 @@ class TestFailures:
         assert not dataset.run_dir.exists()
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("filename", ["provenance.json", "observed.csv", "result.json"])
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            "provenance.json",
+            "observed.csv",
+            "result.json",
+            "population.json",
+            ".provenance.json.lock",
+        ],
+    )
     def test_the_temp_directory_cannot_claim_an_output_file(self, dataset, filename):
         with pytest.raises(CalibrationError, match=filename):
             dataset.calibrate(temp_dir=str(dataset.run_dir / filename / "scratch"))
 
         assert not dataset.run_dir.exists()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "scratch",
+        [("population.json", "..", "scratch"), ("evaluations", "scratch.json")],
+        ids=["through-population", "named-like-a-record"],
+    )
+    def test_a_temp_directory_in_the_run_directory_keeps_the_checkpoint(
+        self, dataset, monkeypatch, scratch
+    ):
+        _install_cheap_evaluations(monkeypatch)
+
+        dataset.calibrate(
+            **_checkpoint_overrides(maxiter=1, temp_dir=str(dataset.run_dir.joinpath(*scratch)))
+        )
+
+        assert (dataset.run_dir / "population.json").is_file()
+
+    @pytest.mark.unit
+    def test_a_search_finished_while_waiting_for_the_lock_keeps_its_directory(
+        self, dataset, monkeypatch
+    ):
+        lock = runner.lock_provenance
+
+        @contextmanager
+        def lock_after_another_search(path):
+            # Another calibration claims the directory and releases the lock first.
+            path.write_text("{}", encoding="utf-8")
+            with lock(path):
+                yield
+
+        monkeypatch.setattr(runner, "lock_provenance", lock_after_another_search)
+        with pytest.raises(CalibrationError, match="the file already exists"):
+            dataset.calibrate()
+
+        assert not dataset.temp_dir.exists()
+        assert not (dataset.run_dir / "evaluations").exists()
 
     @pytest.mark.unit
     @pytest.mark.parametrize("input_attribute", ["config_file", "observed"])
@@ -1098,7 +1222,8 @@ class TestFailures:
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
-        "input_name", ["result.json", "stations.csv", "observed.csv", "evaluations"]
+        "input_name",
+        ["result.json", "stations.csv", "observed.csv", "evaluations", ".provenance.json.lock"],
     )
     def test_a_run_artifact_cannot_overwrite_an_input(self, dataset, input_name):
         dataset.run_dir.mkdir()
@@ -1330,6 +1455,7 @@ class TestSettings:
         assert settings.polish is False
         assert settings.workers is None
         assert settings.allow_blocking_problems is False
+        assert settings.resume is False
 
     @pytest.mark.unit
     @pytest.mark.parametrize("allowed", [False, True])
@@ -1691,9 +1817,21 @@ def _record_then_raise(error, *, generation=0, failed_only=False):
             (directory / "initial.json").write_text(json.dumps(other), encoding="utf8")
             (directory / "deadbeef.json").write_text(json.dumps(record), encoding="utf8")
         if generation:
+            # SciPy's callback contract: the population already scaled to parameter
+            # values, with ``x0`` written over the first member, and one energy per
+            # member. An infinite energy is an infeasible member.
+            population = np.array(kwargs["init"], dtype=np.float64, copy=True)
+            if "x0" in kwargs:
+                population[0] = np.asarray(kwargs["x0"], dtype=np.float64)
+            energies = np.full(len(population), 1.0e7, dtype=np.float64)
+            energies[0] = float(record["objective"])
+            energies[-1] = np.inf
             kwargs["callback"](
                 intermediate_result=scipy_optimize.OptimizeResult(
-                    nit=generation, fun=record["objective"]
+                    nit=generation,
+                    fun=float(energies[0]),
+                    population=population,
+                    population_energies=energies,
                 )
             )
         # This record belongs to the incomplete generation after the last checkpoint.
@@ -1705,6 +1843,19 @@ def _record_then_raise(error, *, generation=0, failed_only=False):
 
 
 class TestInterruptedSearch:
+    @pytest.mark.unit
+    def test_zero_generation_search_recovers_initial_evaluations_before_polishing(
+        self, dataset, monkeypatch
+    ):
+        monkeypatch.setattr(
+            scipy_optimize, "differential_evolution", _record_then_raise(KeyboardInterrupt())
+        )
+        with pytest.raises(KeyboardInterrupt):
+            dataset.calibrate(maxiter=0, polish=True)
+        summary = json.loads((dataset.run_dir / "result.json").read_bytes())
+        assert summary["nit"] == 0
+        assert summary["best_objective"] == 5625000.0
+
     @pytest.mark.unit
     @pytest.mark.parametrize(
         ("error", "termination", "expected", "generation"),
@@ -1761,14 +1912,26 @@ class TestInterruptedSearch:
         assert summary["best_objective"] == float(best_row["objective"])
         assert summary["best_nse"] == float(best_row["nse"]) == 0.25
         artifacts = summary["artifacts"]
-        assert set(artifacts) == {
+        expected_artifacts = {
             "evaluations_csv",
             "observed_csv",
             "provenance_json",
             "stations_csv",
             "calibrated_config",
         }
+        # A generation that completed wrote population.json before the search raised,
+        # so the summary names it. An interrupt before the first callback has no checkpoint.
+        if generation:
+            expected_artifacts.add("population_json")
+        assert set(artifacts) == expected_artifacts
         assert all(Path(path).is_file() for path in artifacts.values())
+        if generation:
+            checkpoint = json.loads((directory / "population.json").read_text(encoding="utf-8"))
+            assert checkpoint["generation"] == generation
+            assert None in checkpoint["energies"]
+            assert Path(artifacts["population_json"]) == directory / "population.json"
+        else:
+            assert not (directory / "population.json").exists()
         assert not (directory / "best_arn.csv").exists()
         assert "result.json" in caplog.text and "evaluations.csv" in caplog.text
         config = ModelConfiguration(artifacts["calibrated_config"], validate_input=False)
@@ -1978,3 +2141,637 @@ class TestStationsOfTheObjective:
                 dataset.calibrate(stations=("1", "7"))
 
         assert "does not have (7)" in caplog.text
+
+
+def _checkpoint_overrides(**overrides):
+    """The small search the resume tests interrupt and continue."""
+    settings = {
+        "maxiter": 3,
+        "tol": 0,
+        "atol": 0,
+        "workers": 1,
+        "init": RESUMABLE_INIT,
+        "fixed": {"x": 0.5},
+        "seed": 1,
+    }
+    settings.update(overrides)
+    return settings
+
+
+def _evaluation_ids(run_dir):
+    directory = Path(run_dir) / "evaluations"
+    if not directory.is_dir():
+        return set()
+    return {path.stem for path in directory.glob("*.json") if not path.name.startswith(".")}
+
+
+def _install_cheap_evaluations(monkeypatch):
+    """Replace the model with a deterministic objective so a search stays in-process."""
+
+    def evaluate(vector, *, context):
+        vector = np.asarray(vector, dtype=float)
+        nse = -float(np.sum(np.abs(vector)))
+        value = objective(nse)
+        _write_record(
+            context,
+            "2000-01-01T00:00:00+00:00",
+            context.space.to_parameters(vector),
+            nse,
+            {},
+            value,
+            0.0,
+            None,
+        )
+        return value
+
+    monkeypatch.setattr(runner, "evaluate", evaluate)
+    monkeypatch.setattr(runner, "_pool", lambda _workers: ThreadPoolExecutor(max_workers=1))
+
+
+def _install_interrupting_search(monkeypatch, *, stop_at=1):
+    """Run real SciPy, and stop the first search once generation ``stop_at`` is on disk."""
+    real = scipy_optimize.differential_evolution
+    calls = []
+    results = []
+    state = {"n": 0}
+
+    def wrapped(function, bounds, **kwargs):
+        state["n"] += 1
+        search_number = state["n"]
+        callback = kwargs["callback"]
+
+        def stop(intermediate_result):
+            outcome = callback(intermediate_result)
+            if search_number == 1 and int(intermediate_result.nit) >= stop_at:
+                raise KeyboardInterrupt()
+            return outcome
+
+        kwargs["callback"] = stop
+        calls.append(kwargs)
+        outcome = real(function, bounds, **kwargs)
+        results.append(outcome)
+        return outcome
+
+    monkeypatch.setattr(scipy_optimize, "differential_evolution", wrapped)
+    return calls, results
+
+
+def _forbid_search(*_args, **_kwargs):
+    raise AssertionError("the resume was not refused before a new search")
+
+
+@pytest.fixture
+def interrupted_run(dataset, monkeypatch):
+    """One generation of a real SciPy search, saved as ``population.json``."""
+    _install_cheap_evaluations(monkeypatch)
+    calls, results = _install_interrupting_search(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        dataset.calibrate(**_checkpoint_overrides())
+    return dataset, calls, results
+
+
+class TestPopulationCheckpoint:
+    @pytest.mark.unit
+    def test_each_generation_atomically_replaces_the_checkpoint_with_scipys_members(
+        self, dataset, monkeypatch
+    ):
+        _install_cheap_evaluations(monkeypatch)
+        published = []
+        seen = []
+        real_replace = os.replace
+
+        def spy_replace(src, dst, *args, **kwargs):
+            source, destination = Path(src), Path(dst)
+            if destination.name == "population.json":
+                # The replace publishes a finished document; the previous one, if any, is whole.
+                document = json.loads(source.read_text(encoding="utf-8"))
+                assert source.resolve() != destination.resolve()
+                assert source.parent.name.startswith(".population.json-")
+                if destination.is_file():
+                    json.loads(destination.read_text(encoding="utf-8"))
+                published.append(document)
+            return real_replace(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, "replace", spy_replace)
+        real = scipy_optimize.differential_evolution
+
+        def wrapped(function, bounds, **kwargs):
+            callback = kwargs["callback"]
+
+            def record(intermediate_result):
+                outcome = callback(intermediate_result)
+                seen.append((intermediate_result, len(_evaluation_ids(dataset.run_dir))))
+                return outcome
+
+            kwargs["callback"] = record
+            return real(function, bounds, **kwargs)
+
+        monkeypatch.setattr(scipy_optimize, "differential_evolution", wrapped)
+
+        result = dataset.calibrate(**_checkpoint_overrides(maxiter=2))
+
+        assert [document["generation"] for document in published] == [1, 2]
+        assert len(seen) == 2
+        summary = json.loads(result.result_json.read_text(encoding="utf-8"))
+        final = json.loads((dataset.run_dir / "population.json").read_text(encoding="utf-8"))
+        assert final == published[-1]
+        assert final["settings"] == summary["settings"]
+        assert "resumed_from" not in summary
+        assert summary["nit"] == result.generations == 2
+        assert Path(summary["artifacts"]["population_json"]) == dataset.run_dir / "population.json"
+        assert not any(
+            path.name.startswith(".population.json-") for path in dataset.run_dir.iterdir()
+        )
+        with (dataset.run_dir / "provenance.json").open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+
+        configuration = str(dataset.config_file.resolve())
+        observed = str(dataset.observed.resolve())
+        required = {
+            "generation",
+            "free_parameters",
+            "members",
+            "energies",
+            "settings",
+            "record_digests",
+            "discarded_probes",
+        }
+        for document, (intermediate, record_count) in zip(published, seen, strict=True):
+            # Later checkpoint fields may be added; these are the ones a resume reads.
+            assert required <= set(document)
+            assert document["generation"] == int(intermediate.nit)
+            assert isinstance(document["record_digests"], dict)
+            assert document["discarded_probes"] == []
+            assert len(document["record_digests"]) == document["record_count"] == record_count
+            assert document["free_parameters"] == list(_FREE_WITHOUT_X)
+            assert set(document["settings"]["bounds"]) == set(document["free_parameters"])
+            assert document["settings"]["fixed"] == {"x": 0.5}
+            assert document["settings"]["bounds"] == summary["settings"]["bounds"]
+            assert document["nse_history"] == []
+            assert document["provenance_sha256"] == digest
+            assert document["inputs"]["configuration"]["path"] == configuration
+            assert document["inputs"]["observed"]["path"] == observed
+            members = np.asarray(document["members"], dtype=float)
+            energies = np.asarray(intermediate.population_energies, dtype=float)
+            assert members.shape == np.shape(intermediate.population)
+            assert len(document["energies"]) == len(energies)
+            np.testing.assert_allclose(members, intermediate.population)
+            for stored, held in zip(document["energies"], energies, strict=True):
+                if np.isfinite(held):
+                    assert stored == pytest.approx(held)
+                else:
+                    assert stored is None
+        assert any(energy is None for energy in published[0]["energies"])
+
+    @pytest.mark.integration
+    def test_an_interrupted_search_resumes_with_both_parts_in_one_table(self, interrupted_run):
+        dataset, calls, results = interrupted_run
+        directory = dataset.run_dir
+        provenance = (directory / "provenance.json").read_bytes()
+        before = _evaluation_ids(directory)
+        checkpoint = json.loads((directory / "population.json").read_text(encoding="utf-8"))
+        assert checkpoint["generation"] == 1
+        assert before
+
+        result = dataset.calibrate(
+            **_checkpoint_overrides(maxiter=None, seed=None, workers=4, resume=True)
+        )
+
+        assert "x0" in calls[0]
+        assert calls[0]["maxiter"] == 3
+        assert "x0" not in calls[1]
+        assert calls[1]["maxiter"] == 2
+        # Resuming the same generation repeats its draws; another one draws anew.
+        assert calls[1]["rng"] == [1, 1]
+        np.testing.assert_allclose(
+            np.asarray(calls[1]["init"], dtype=float),
+            np.asarray(checkpoint["members"], dtype=float),
+        )
+        assert (directory / "provenance.json").read_bytes() == provenance
+        rows = read_evaluations(result.evaluations_csv)
+        after = {row["id"] for row in rows}
+        assert after == _evaluation_ids(directory)
+        assert before < after
+        finite = sum(energy is not None for energy in checkpoint["energies"])
+        assert len(after - before) > finite
+        summary = json.loads(result.result_json.read_text(encoding="utf-8"))
+        assert summary["resumed_from"] == 1
+        assert summary["nit"] == result.generations == 1 + int(results[0].nit) == 3
+        assert summary["nfev"] == result.evaluations == len(rows)
+        assert summary["settings"]["maxiter"] == 3
+        assert summary["settings"]["workers"] == 4
+        renewed = json.loads((directory / "population.json").read_text(encoding="utf-8"))
+        assert renewed["generation"] == summary["nit"]
+        assert Path(summary["artifacts"]["population_json"]) == directory / "population.json"
+        assert "population_json" in summary["artifacts"]
+
+    @pytest.mark.integration
+    def test_identical_inputs_and_run_history_can_move(self, interrupted_run, tmp_path):
+        dataset, _, _ = interrupted_run
+        moved = tmp_path / "moved"
+        moved.mkdir()
+        run_dir = dataset.run_dir.rename(moved / "calibration")
+        config = dataset.config_file.rename(moved / "config.json")
+        observed = dataset.observed.rename(moved / "flow.csv")
+        provenance = (run_dir / "provenance.json").read_bytes()
+        result = calibrate(
+            config,
+            observed,
+            run_dir,
+            dataset.settings(**_checkpoint_overrides(resume=True, temp_dir=str(moved / "temp"))),
+        )
+        assert result.generations == 3
+        assert (run_dir / "provenance.json").read_bytes() == provenance
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("input_name", ["config_file", "observed"])
+    def test_changed_input_bytes_refuse_resume(self, interrupted_run, input_name, no_pool):
+        dataset, _, _ = interrupted_run
+        path = getattr(dataset, input_name)
+        with path.open("ab") as stream:
+            stream.write(b"\n")
+        with pytest.raises(CalibrationError, match="configuration or observed series differs"):
+            dataset.calibrate(**_checkpoint_overrides(resume=True))
+        assert no_pool == []
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("input_name", ["config_file", "observed"])
+    def test_an_input_rewritten_after_it_is_parsed_is_refused(
+        self, dataset, input_name, monkeypatch, no_pool
+    ):
+        # Another process rewrites the file once the runner has parsed both inputs:
+        # the checkpoint would otherwise store the digest of bytes the search never used.
+        path = getattr(dataset, input_name)
+        read_series = runner.read_series
+
+        def read_then_rewrite(observed_path):
+            series = read_series(observed_path)
+            with path.open("ab") as stream:
+                stream.write(b"\n")
+            return series
+
+        monkeypatch.setattr(runner, "read_series", read_then_rewrite)
+        with pytest.raises(CalibrationError, match="changed while the calibration was reading"):
+            dataset.calibrate(**_checkpoint_overrides())
+        assert not dataset.run_dir.exists()
+        assert no_pool == []
+
+    @pytest.mark.integration
+    def test_the_remaining_budget_uses_the_integer_target(self, interrupted_run):
+        dataset, calls, _results = interrupted_run
+
+        class Target:
+            def __index__(self):
+                return 3
+
+        result = dataset.calibrate(**_checkpoint_overrides(maxiter=Target(), resume=True))
+
+        assert result.generations == 3
+        assert type(calls[1]["maxiter"]) is int
+        assert calls[1]["maxiter"] == 2
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("target", "error", "message"),
+        [
+            (None, CalibrationError, "increase.*maxiter"),
+            (1, CalibrationError, "increase.*maxiter"),
+            (1.5, TypeError, "integer"),
+        ],
+    )
+    def test_an_exhausted_or_fractional_budget_preserves_artifacts(
+        self, dataset, monkeypatch, target, error, message
+    ):
+        _install_cheap_evaluations(monkeypatch)
+        dataset.calibrate(**_checkpoint_overrides(maxiter=1))
+        monkeypatch.setattr(runner, "_pool", _forbid_search)
+
+        def artifacts():
+            return {p: p.read_bytes() for p in dataset.run_dir.rglob("*") if p.is_file()}
+
+        before = artifacts()
+        with pytest.raises(error, match=message):
+            dataset.calibrate(**_checkpoint_overrides(resume=True, maxiter=target))
+        assert artifacts() == before
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "failed_write", [1, 2, 3], ids=["first", "last-generation", "post-polish"]
+    )
+    def test_population_write_failure_preserves_the_finished_result(
+        self, dataset, monkeypatch, caplog, failed_write
+    ):
+        _install_cheap_evaluations(monkeypatch)
+        original = runner._write_json
+        writes = []
+
+        def write(path, document):
+            if path.name == "population.json":
+                writes.append(document["generation"])
+                if len(writes) == failed_write:
+                    raise PermissionError("population is open")
+            return original(path, document)
+
+        monkeypatch.setattr(runner, "_write_json", write)
+        result = dataset.calibrate(**_checkpoint_overrides(maxiter=2, polish=True))
+        assert writes == [1, 2, 2]
+        assert "Could not checkpoint the population" in caplog.text
+        assert result.best_series.is_file()
+        assert result.calibrated_config.is_file()
+        assert result.stations_csv.is_file()
+        summary = json.loads(result.result_json.read_bytes())
+        assert summary["best_objective"] == result.best_objective
+        checkpoint = json.loads((dataset.run_dir / "population.json").read_bytes())
+        assert checkpoint["generation"] == 2
+
+    @pytest.mark.unit
+    def test_a_resume_refused_by_the_lock_creates_no_directory(self, interrupted_run):
+        dataset, _, _ = interrupted_run
+        scratch = dataset.run_dir / "evaluations" / "scratch.json"
+        with lock_provenance(dataset.run_dir / "provenance.json"):
+            with pytest.raises(CalibrationError, match="Cannot lock"):
+                dataset.calibrate(**_checkpoint_overrides(resume=True, temp_dir=str(scratch)))
+
+        assert not scratch.exists()
+
+    @pytest.mark.unit
+    def test_a_refused_resume_creates_no_directory_before_a_valid_retry(self, interrupted_run):
+        dataset, _, _ = interrupted_run
+        scratch = dataset.run_dir / "evaluations" / "scratch.json"
+        with pytest.raises(CalibrationError, match="increase maxiter above saved generation 1"):
+            dataset.calibrate(
+                **_checkpoint_overrides(resume=True, maxiter=1, temp_dir=str(scratch))
+            )
+
+        assert not scratch.exists()
+        result = dataset.calibrate(**_checkpoint_overrides(resume=True, maxiter=2))
+        assert json.loads(result.result_json.read_bytes())["resumed_from"] == 1
+
+    @pytest.mark.unit
+    def test_a_directory_named_like_a_record_does_not_block_a_resume(self, interrupted_run):
+        dataset, _, _ = interrupted_run
+        (dataset.run_dir / "evaluations" / "model-output.json").mkdir()
+
+        result = dataset.calibrate(**_checkpoint_overrides(resume=True))
+
+        assert json.loads(result.result_json.read_bytes())["resumed_from"] == 1
+
+    @pytest.mark.unit
+    def test_a_late_record_of_the_killed_attempt_is_not_recovered_as_best(
+        self, interrupted_run, monkeypatch
+    ):
+        dataset, _, _ = interrupted_run
+        cheap = runner.evaluate
+        published = []
+
+        def evaluate(vector, *, context):
+            if not published:
+                # A worker of the killed attempt finishes after the resume started.
+                killed = dataclasses.replace(context, attempt="killed")
+                parameters = context.space.to_parameters(np.asarray(vector, dtype=float))
+                _write_record(
+                    killed,
+                    "2000-01-01T00:00:00+00:00",
+                    parameters,
+                    0.99,
+                    {},
+                    objective(0.99),
+                    0.0,
+                    None,
+                )
+                published.append(True)
+            return cheap(vector, context=context)
+
+        monkeypatch.setattr(runner, "evaluate", evaluate)
+        _install_interrupting_search(monkeypatch)
+        with pytest.raises(KeyboardInterrupt):
+            dataset.calibrate(**_checkpoint_overrides(resume=True))
+
+        directory = dataset.run_dir
+        late = {
+            path.stem
+            for path in (directory / "evaluations").glob("*.json")
+            if json.loads(path.read_bytes())["attempt"] == "killed"
+        }
+        assert len(late) == 1
+        summary = json.loads((directory / "result.json").read_bytes())
+        assert summary["best_nse"] < 0
+        checkpoint = json.loads((directory / "population.json").read_bytes())
+        assert checkpoint["generation"] == 2
+        assert late <= set(checkpoint["discarded_probes"])
+        with (directory / "evaluations.csv").open(newline="", encoding="utf-8") as table:
+            assert late <= {row["id"] for row in csv.DictReader(table)}
+
+    @pytest.mark.unit
+    def test_resume_retries_a_locked_evaluation_table(self, interrupted_run, monkeypatch):
+        dataset, _, _ = interrupted_run
+        original_replace = Path.replace
+        attempts = []
+
+        def replace(source, target):
+            if target == dataset.run_dir / "evaluations.csv":
+                attempts.append(target)
+                if len(attempts) == 1:
+                    raise PermissionError("table is open")
+            if target == dataset.run_dir / "observed.csv":
+                raise PermissionError("unchanged observations are open")
+            return original_replace(source, target)
+
+        monkeypatch.setattr(Path, "replace", replace)
+        result = dataset.calibrate(**_checkpoint_overrides(resume=True))
+        assert len(attempts) > 1
+        assert len(read_evaluations(result.evaluations_csv)) == result.evaluations
+
+    @pytest.mark.unit
+    def test_unreadable_record_preserves_last_resumable_population(self, tmp_path):
+        directory = tmp_path / "evaluations"
+        directory.mkdir()
+        progress = _Progress(directory, tmp_path / "evaluations.csv", checkpoint_header={})
+
+        def generation(nit):
+            progress(
+                scipy_optimize.OptimizeResult(
+                    nit=nit, fun=1, population=INIT, population_energies=np.ones(len(INIT))
+                )
+            )
+
+        generation(1)
+        population = tmp_path / "population.json"
+        first = population.read_bytes()
+        record = directory / "late.json"
+        record.write_text("{")
+        generation(2)
+        assert population.read_bytes() == first
+        record.write_text('{"id":"late"}')
+        generation(3)
+        checkpoint = json.loads(population.read_bytes())
+        assert checkpoint["generation"] == 3
+        assert checkpoint["record_count"] == 1
+        assert checkpoint["record_digests"] == {
+            "late": hashlib.sha256(record.read_bytes()).hexdigest()
+        }
+
+    @pytest.mark.unit
+    def test_a_wholly_failed_generation_is_checkpointed_outside_the_stall_window(
+        self, tmp_path, progress_log
+    ):
+        directory = tmp_path / "evaluations"
+        directory.mkdir()
+        progress = _Progress(
+            directory,
+            tmp_path / "evaluations.csv",
+            stall_generations=2,
+            checkpoint_header={},
+            batch_size=1,
+        )
+        progress.initial_population([objective(0.5)])
+
+        def generation(nit, name, error):
+            (directory / f"{name}.json").write_text(json.dumps({"id": name, "error": error}))
+            return progress(
+                scipy_optimize.OptimizeResult(
+                    nit=nit,
+                    fun=objective(0.5004),
+                    population=INIT,
+                    population_energies=np.ones(len(INIT)),
+                )
+            )
+
+        assert not generation(1, "usable", None)
+        # The best NSE cannot move when every evaluation fails, and a generation
+        # without a successful model run is no evidence of a stall.
+        with pytest.raises(CalibrationError, match="Every evaluation of generation 2 failed"):
+            generation(2, "failed", "model failed")
+        assert "Stopping after" not in progress_log.text
+        checkpoint = json.loads((tmp_path / "population.json").read_bytes())
+        assert checkpoint["generation"] == 2
+        assert checkpoint["nse_history"] == pytest.approx([0.5, 0.5004])
+
+    @pytest.mark.unit
+    def test_a_late_record_of_an_earlier_attempt_cannot_mask_a_failed_population(self, tmp_path):
+        directory = tmp_path / "evaluations"
+        directory.mkdir()
+        progress = _Progress(directory, tmp_path / "evaluations.csv", attempt="resumed")
+        # A worker of the killed attempt publishes its success during the re-evaluation.
+        for name, attempt, error in (("late", "killed", None), ("own", "resumed", "failed")):
+            record = {"id": name, "attempt": attempt, "error": error}
+            (directory / f"{name}.json").write_text(json.dumps(record))
+
+        with pytest.raises(CalibrationError, match="Every evaluation of the calibration failed"):
+            progress.initial_population([INADMISSIBLE_OBJECTIVE])
+
+        assert progress.late == {"late"}
+
+    @pytest.mark.unit
+    def test_a_late_record_of_an_earlier_attempt_is_checkpointed_as_ineligible(self, tmp_path):
+        directory = tmp_path / "evaluations"
+        directory.mkdir()
+        progress = _Progress(
+            directory,
+            tmp_path / "evaluations.csv",
+            attempt="resumed",
+            checkpoint_header={"discarded_probes": ["probe"]},
+            batch_size=1,
+        )
+        progress.initial_population([objective(0.5)])
+        for name, attempt in (("late", "killed"), ("own", "resumed")):
+            record = {"id": name, "attempt": attempt, "error": None}
+            (directory / f"{name}.json").write_text(json.dumps(record))
+
+        progress(
+            scipy_optimize.OptimizeResult(
+                nit=1,
+                fun=objective(0.5),
+                population=INIT,
+                population_energies=np.ones(len(INIT)),
+            )
+        )
+
+        checkpoint = json.loads((tmp_path / "population.json").read_bytes())
+        assert checkpoint["discarded_probes"] == ["late", "probe"]
+
+    @pytest.mark.unit
+    def test_malformed_later_record_is_refused_before_dispatch(self, interrupted_run, no_pool):
+        dataset, _, _ = interrupted_run
+        directory = dataset.run_dir / "evaluations"
+        record = json.loads(next(directory.glob("*.json")).read_bytes())
+        record["id"] = "partial"
+        record["parameters"]["alpha"] = "bad"
+        (directory / "partial.json").write_text(json.dumps(record))
+        with pytest.raises(CalibrationError, match="incomplete evaluation record"):
+            dataset.calibrate(**_checkpoint_overrides(resume=True))
+        assert no_pool == []
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "missing",
+            "seed",
+            "bounds",
+            "setting",
+            "energies",
+            "records",
+            "maxiter",
+            "occupied",
+            "checkpoint",
+        ],
+    )
+    def test_a_resume_is_refused_when_the_checkpoint_is_missing_or_does_not_match(
+        self, interrupted_run, tmp_path, monkeypatch, case
+    ):
+        dataset, _calls, _results = interrupted_run
+        directory = tmp_path / case
+        shutil.copytree(dataset.run_dir, directory)
+        provenance = (directory / "provenance.json").read_bytes()
+        records = _evaluation_ids(directory)
+        monkeypatch.setattr(scipy_optimize, "differential_evolution", _forbid_search)
+        population = directory / "population.json"
+        message = "Cannot resume"
+        overrides = {"resume": True}
+        if case == "missing":
+            population.unlink()
+            message = "Cannot resume without the population checkpoint"
+        elif case == "seed":
+            overrides["seed"] = 2
+            message = "seed differs"
+        elif case == "bounds":
+            overrides["bounds"] = {"rcd": (2.0, 5.0)}
+            message = "bounds differs"
+        elif case == "setting":
+            # A search option this version does not know cannot be reproduced.
+            document = json.loads(population.read_text(encoding="utf-8"))
+            document["settings"]["future_option"] = True
+            population.write_text(json.dumps(document), encoding="utf-8")
+            message = "future_option differs"
+        elif case == "energies":
+            document = json.loads(population.read_text(encoding="utf-8"))
+            document["energies"].pop()
+            population.write_text(json.dumps(document), encoding="utf-8")
+            message = "invalid population energies"
+        elif case == "records":
+            for path in (directory / "evaluations").glob("*.json"):
+                path.unlink()
+            message = "evaluation records are missing"
+        elif case == "maxiter":
+            overrides["maxiter"] = 0
+            message = "increase maxiter above saved generation"
+        elif case == "occupied":
+            overrides = {}
+            message = "already holds"
+        else:
+            shutil.rmtree(directory / "evaluations")
+            overrides = {}
+            message = "population.json already exists"
+
+        with pytest.raises(CalibrationError, match=message):
+            calibrate(
+                dataset.config_file,
+                dataset.observed,
+                directory,
+                dataset.settings(**_checkpoint_overrides(**overrides)),
+            )
+
+        assert (directory / "provenance.json").read_bytes() == provenance
+        if case not in ("records", "checkpoint"):
+            assert _evaluation_ids(directory) == records
