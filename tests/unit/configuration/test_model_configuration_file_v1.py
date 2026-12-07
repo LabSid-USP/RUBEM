@@ -553,6 +553,82 @@ class TestShortestDailyPeriod:
         assert "daily" not in str(error.value)
 
 
+class TestChannelRouting:
+    ROUTING = {
+        "width": "channel/width.map",
+        "manning_classes": "channel/manning_classes.map",
+        "manning_table": "channel/manning.tbl",
+        "slope": "channel/slope.map",
+    }
+
+    @staticmethod
+    def _daily(document):
+        document["simulation_period"]["time_step"] = "daily"
+        return document
+
+    @pytest.mark.unit
+    def test_without_the_section_there_is_no_routing_and_no_key(self, document):
+        model = ModelConfigurationFileV1.model_validate(self._daily(document))
+
+        assert model.channel_routing is None
+        assert "channel_routing" not in model.to_dict()
+
+    @pytest.mark.unit
+    def test_daily_accepts_the_section_with_24_sub_steps_by_default(self, document):
+        document = self._daily(document)
+        document["channel_routing"] = dict(self.ROUTING)
+
+        model = ModelConfigurationFileV1.model_validate(document)
+
+        assert model.channel_routing.width == "channel/width.map"
+        assert model.channel_routing.sub_steps == 24
+        assert model.to_dict()["channel_routing"] == {**self.ROUTING, "sub_steps": 24}
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("time_step", [None, "monthly"])
+    def test_monthly_refuses_the_section(self, document, time_step):
+        if time_step:
+            document["simulation_period"]["time_step"] = time_step
+        document["channel_routing"] = dict(self.ROUTING)
+
+        with pytest.raises(ValidationError, match="channel_routing is only accepted"):
+            ModelConfigurationFileV1.model_validate(document)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "change",
+        [{"sub_steps": 0}, {"depth": "channel/depth.map"}],
+        ids=["zero_sub_steps", "unknown_key"],
+    )
+    def test_invalid_values_are_refused(self, document, change):
+        document = self._daily(document)
+        document["channel_routing"] = {**self.ROUTING, **change}
+
+        with pytest.raises(ValidationError):
+            ModelConfigurationFileV1.model_validate(document)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("key", ["width", "manning_classes", "manning_table", "slope"])
+    def test_a_missing_raster_is_refused(self, document, key):
+        document = self._daily(document)
+        document["channel_routing"] = {k: v for k, v in self.ROUTING.items() if k != key}
+
+        with pytest.raises(ValidationError):
+            ModelConfigurationFileV1.model_validate(document)
+
+    @pytest.mark.unit
+    def test_relative_paths_are_anchored_on_the_base_directory(self, document, tmp_path):
+        document = self._daily(document)
+        document["channel_routing"] = {**self.ROUTING, "sub_steps": 6}
+
+        routing = ModelConfigurationFileV1.model_validate(document).resolve_paths(tmp_path)
+        routing = routing.channel_routing
+
+        for key, relative in self.ROUTING.items():
+            assert Path(getattr(routing, key)) == tmp_path / relative
+        assert routing.sub_steps == 6
+
+
 class TestLeafAreaIndexMaxTable:
     @pytest.mark.unit
     def test_an_absent_table_is_left_out_of_the_document(self, document):

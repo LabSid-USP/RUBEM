@@ -259,6 +259,23 @@ class Constants(_Strict):
     i_imp: float
 
 
+class ChannelRouting(_Strict):
+    """Channel routing by kinematic wave; accepted in daily mode only.
+
+    The channel is the cells where ``width`` [m] is greater than zero; the
+    others are hillslope. ``manning_classes`` gives the roughness class of
+    every channel cell, ``manning_table`` the Manning n of every class and
+    ``slope`` the channel slope [m/m]. ``sub_steps`` is the number of
+    kinematic wave sub-steps per day. Without the section there is no routing.
+    """
+
+    width: str
+    manning_classes: str
+    manning_table: str
+    slope: str
+    sub_steps: Annotated[int, Field(ge=1)] = 24
+
+
 class RasterFormat(StrEnum):
     GEOTIFF = "GeoTIFF"
     PCRASTER_MAP = "PCRasterMap"
@@ -361,6 +378,17 @@ class ModelConfigurationFileV1(_Strict):
     model_initial_soil_conditions: InitialSoilConditions
     model_constants: Constants
     model_simulation_output: SimulationOutput
+    channel_routing: ChannelRouting | None = None
+
+    @model_validator(mode="after")
+    def _check_channel_routing_time_step(self) -> Self:
+        """The routing only has an effect in daily mode: on a monthly step, the
+        travel along the channel (hours) is a negligible fraction of the step (720 h)."""
+        if self.channel_routing is not None and self.simulation_period.step != TimeStep.DAILY:
+            raise ValueError(
+                "channel_routing is only accepted with simulation_period.time_step 'daily'."
+            )
+        return self
 
     @field_validator("lookup_tables", mode="after")
     @classmethod
@@ -446,6 +474,10 @@ class ModelConfigurationFileV1(_Strict):
         data = self.model_dump(by_alias=True, mode="json")
         data["rasters"] = {k: anchor(v) for k, v in data["rasters"].items()}
         data["lookup_tables"] = {k: anchor(v) for k, v in data["lookup_tables"].items()}
+        if data.get("channel_routing") is not None:
+            routing = data["channel_routing"]
+            for key in ("width", "manning_classes", "manning_table", "slope"):
+                routing[key] = anchor(routing[key])
         data["model_simulation_output"]["dir_path"] = anchor(
             data["model_simulation_output"]["dir_path"]
         )

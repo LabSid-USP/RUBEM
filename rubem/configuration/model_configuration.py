@@ -10,6 +10,7 @@ from .._paths import PathInput, as_path
 from ..configuration._json import read_json
 from ..configuration._problems import ConfigurationError, Problem
 from ..configuration.calibration_parameters import CalibrationParameters
+from ..configuration.channel_routing import ChannelRouting
 from ..configuration.initial_soil_conditions import InitialSoilConditions
 from ..configuration.input_raster_files import InputRasterFiles
 from ..configuration.input_raster_series import InputRasterSeries
@@ -168,6 +169,8 @@ class ModelConfiguration:
             end=file.sim_time.end,
             alignment=file.sim_time.alignment,
         )
+        # The legacy format is always monthly, and the routing only exists in daily mode.
+        self.channel_routing = None
         self.grid = RasterGrid(file.grid.grid)
         self.calibration_parameters = CalibrationParameters(
             alpha=file.calibration.alpha,
@@ -287,6 +290,18 @@ class ModelConfiguration:
             end=period.finish,
             alignment=period.alignment,
             time_step=period.step,
+        )
+        routing = file.channel_routing
+        self.channel_routing = (
+            ChannelRouting(
+                width=routing.width,
+                manning_classes=routing.manning_classes,
+                manning_table=routing.manning_table,
+                slope=routing.slope,
+                sub_steps=routing.sub_steps,
+            )
+            if routing is not None
+            else None
         )
         self.grid = RasterGrid(file.raster_info.grid_size)
         calibration = file.model_calibration_parameters
@@ -636,6 +651,7 @@ class ModelConfiguration:
             f"Calibration parameters:\n{textwrap.indent(str(self.calibration_parameters), tab)}\n"
             f"Initial soil conditions:\n{textwrap.indent(str(self.initial_soil_conditions), tab)}\n"
             f"Constants:\n{textwrap.indent(str(self.constants), tab)}\n"
+            f"Channel routing: {self.channel_routing}\n"
             f"Output directory: {self.output_directory}\n"
             f"Output Raster Series:\n{textwrap.indent(str(self.output_variables), tab)}"
         )

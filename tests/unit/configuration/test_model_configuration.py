@@ -351,6 +351,34 @@ class TestTimeStepInTheConfiguration:
         loaded = ModelConfiguration(write_synthetic_dataset(str(tmp_path)), validate_input=False)
 
         assert loaded.simulation_period.time_step == "monthly"
+        assert loaded.channel_routing is None
+
+    @pytest.mark.unit
+    def test_the_format_1_0_routing_reaches_the_configuration(self, tmp_path):
+        document = self._document(
+            tmp_path, start="2000-01-01", finish="2000-01-02", time_step="daily"
+        )
+        document["channel_routing"] = {
+            "width": "width.map",
+            "manning_classes": "classes.map",
+            "manning_table": "manning.tbl",
+            "slope": "slope.map",
+            "sub_steps": 12,
+        }
+
+        loaded = ModelConfiguration(document, validate_input=False, base_dir=tmp_path)
+
+        assert Path(loaded.channel_routing.width) == tmp_path / "width.map"
+        assert Path(loaded.channel_routing.manning_table) == tmp_path / "manning.tbl"
+        assert loaded.channel_routing.sub_steps == 12
+
+    @pytest.mark.unit
+    def test_format_1_0_without_the_section_has_no_routing(self, tmp_path):
+        document = self._document(
+            tmp_path, start="2000-01-01", finish="2000-01-02", time_step="daily"
+        )
+
+        assert ModelConfiguration(document, validate_input=False).channel_routing is None
 
 
 class TestRainyDaysTableInTheConfiguration:
