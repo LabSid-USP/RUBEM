@@ -11,6 +11,13 @@ class Evapotranspiration:
     water stress coefficient (Ks), actual evapotranspiration of vegetated area (ETva),
     pan coefficient (Kp), actual evapotranspiration of open water area (ETowa),
     and actual evapotranspiration of bare soil area (ETbsa).
+
+    Time step: the equations (S21 to S30 of the supplement) have no time
+    constant. The coefficients (kc, ks, kp) are dimensionless and ks depends
+    only on the soil storage (mm); the depths (ETp, P and the actual ET) are in
+    the unit of the step, mm/month in monthly mode and mm/day in daily mode. In
+    daily mode the ETp series must be daily; a monthly ETp divided by the days
+    of the month does not replace it.
     """
 
     @staticmethod
@@ -97,13 +104,21 @@ class Evapotranspiration:
     ) -> Field:
         """Return actual evapotranspiration of open water area.
 
-        :param potential_et: Monthly Potential Evapotranspiration [mm]
+        ``ET_ow = ETp/kp`` (S28). On a cell fully covered by water (``a_o = 1``)
+        the evaporation is capped at the precipitation of the step,
+        ``min(ETp/kp, P)``, because the water cell has no storage and its runoff
+        ``P - ET_ow`` cannot become negative. In daily mode the cap is the rainfall
+        of the day: on a dry day the water cell does not evaporate, and the daily
+        sum falls below the equivalent monthly evaporation. The rule is kept on
+        purpose; giving the water cell a storage would be another formulation.
+
+        :param potential_et: Potential evapotranspiration of the step [mm]
         :type potential_et: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
         :param pan_coef: pan coefficient (Kp) []
         :type pan_coef: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param precipitation: Monthly Precipitation [mm]
+        :param precipitation: Precipitation of the step [mm]
         :type precipitation: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
         :param open_water_area_fraction: Open water Area Fraction
@@ -135,7 +150,7 @@ class Evapotranspiration:
     ) -> Field:
         """Return Water Stress Coefficient (Ks) for evapotranspiration of bare soil area.
 
-        :param potential_et: Monthly Potential Evapotranspiration [mm]
+        :param potential_et: Potential evapotranspiration of the step [mm]
         :type potential_et: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
         :param crop_coef_min: Minimum crop Coefficient [-]

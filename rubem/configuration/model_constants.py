@@ -17,7 +17,10 @@ class ModelConstants(BaseModel):
     :param leaf_area_interception_max_from_table: Whether the maximum leaf area index is read
         per land use class from the ``lai_max`` lookup table instead of
         ``leaf_area_interception_max``. Defaults to ``False``.
-    :param impervious_area_interception: Impervious area interception [mm].
+    :param impervious_area_interception: Impervious area interception, I_I [mm per rainy
+        time step]. It is applied once in every step with precipitation: per rainy month
+        in monthly mode, per rainy day in daily mode. The value is not converted; in
+        daily mode it must stand for the storage of one rainy day.
 
     :raises ValueError: If a value is outside the configured range, the FPAR bounds are not
         ``0 < min < max < 1``, or the maximum leaf area index is not positive.

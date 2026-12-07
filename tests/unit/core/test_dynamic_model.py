@@ -613,6 +613,102 @@ class TestDailySurfaceRunoff:
         assert np.all(itp == 0.0)
 
 
+def _write_uniform_series_member(document, series, prefix, step, value):
+    """Overwrite the ``step`` raster of a series of the document with a uniform value."""
+    import numpy as np
+    import pcraster as pcr
+
+    from tests.helpers.synthetic import CELL_SIZE, NORTH, WEST
+
+    pcr.setclone(ROWS, COLS, CELL_SIZE, WEST, NORTH)
+    pcr.report(
+        pcr.numpy2pcr(pcr.Scalar, np.full((ROWS, COLS), value, dtype=np.float32), MISSING),
+        os.path.join(document["raster_series"][series]["dir_path"], series_name(prefix, step)),
+    )
+
+
+def _read_output(directory, variable, step):
+    import numpy as np
+    import pcraster as pcr
+
+    return pcr.pcr2numpy(pcr.readmap(str(directory / "out" / series_name(variable, step))), np.nan)
+
+
+class TestDailyEvapotranspiration:
+    @pytest.mark.unit
+    def test_the_et_formula_is_the_same_in_both_modes(self, tmp_path):
+        """At the first step the daily ET equals the monthly ET: the formula has no time step.
+
+        The actual ET depends only on ETp, kc (NDVI), ks (initial soil moisture),
+        kp, P and the area fractions, all equal at the first step of both modes.
+        The rainy days table does not enter the ET.
+        """
+        daily_dir = tmp_path / "daily"
+        monthly_dir = tmp_path / "monthly"
+
+        _run_daily(daily_dir)
+        run_model(str(monthly_dir))
+
+        name = series_name("eta", 1)
+        same = compare_rasters(daily_dir / "out" / name, monthly_dir / "out" / name)
+        assert same.equal, f"{name}:\n{same.report()}"
+
+    @staticmethod
+    def _open_water_document(base_dir):
+        """Daily document in which class 3 (step 1) is a cell fully covered by water."""
+        document = write_synthetic_daily_document(str(base_dir))
+        tables = document["lookup_tables"]
+        for key, value in (("a_i", 0.0), ("a_o", 1.0), ("a_s", 0.0), ("a_v", 0.0)):
+            with open(tables[key], "w", encoding="utf8") as handle:
+                handle.write(f"3 {value}\n4 {value}\n")
+        return document
+
+    @pytest.mark.unit
+    def test_a_water_cell_does_not_evaporate_on_a_dry_day(self, tmp_path):
+        """RUBEM rule kept in daily mode: ET_ow = min(ETp/kp, P) with a_o = 1."""
+        import numpy as np
+
+        document = self._open_water_document(tmp_path)
+        _write_uniform_series_member(document, "precipitation", "prec", 1, 0.0)
+
+        DynamicFrameworkWrapper.load(ModelConfiguration(document, validate_input=False)).run()
+
+        assert np.all(_read_output(tmp_path, "eta", 1) == 0.0)
+        assert np.all(_read_output(tmp_path, "srn", 1) == 0.0)
+
+    @pytest.mark.unit
+    def test_a_water_cell_evaporation_is_capped_at_the_daily_rainfall(self, tmp_path):
+        import numpy as np
+
+        document = self._open_water_document(tmp_path)
+        # ETp/kp of step 1 is 85/0.8 = 106.25 mm; the rainfall of the day, 50 mm.
+        _write_uniform_series_member(document, "precipitation", "prec", 1, 50.0)
+
+        DynamicFrameworkWrapper.load(ModelConfiguration(document, validate_input=False)).run()
+
+        assert np.allclose(_read_output(tmp_path, "eta", 1), 50.0)
+        assert np.allclose(_read_output(tmp_path, "srn", 1), 0.0)
+
+    @pytest.mark.unit
+    def test_the_impervious_area_evaporates_only_on_rainy_days(self, tmp_path):
+        """ET_I = i_imp where P != 0 (S30): on a dry day the impervious part does not evaporate."""
+        import numpy as np
+
+        document = write_synthetic_daily_document(str(tmp_path))
+        tables = document["lookup_tables"]
+        # Class 3 (step 1) fully impervious.
+        for key, value in (("a_i", 1.0), ("a_o", 0.0), ("a_s", 0.0), ("a_v", 0.0)):
+            with open(tables[key], "w", encoding="utf8") as handle:
+                handle.write(f"3 {value}\n4 {value}\n")
+        _write_uniform_series_member(document, "precipitation", "prec", 2, 0.0)
+
+        DynamicFrameworkWrapper.load(ModelConfiguration(document, validate_input=False)).run()
+
+        i_imp = document["model_constants"]["i_imp"]
+        assert np.allclose(_read_output(tmp_path, "eta", 1), i_imp)
+        assert np.all(_read_output(tmp_path, "eta", 2) == 0.0)
+
+
 class TestSeriesResolvers:
     @pytest.mark.unit
     def test_the_run_reads_the_rasters_the_resolvers_answer(self, tmp_path):

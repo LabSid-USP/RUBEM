@@ -407,6 +407,9 @@ class RainfallRunoffBalanceEnhancedModel(pcrfw.DynamicModel):
 
         # Impervious area
         # ET impervious area = Interception of impervious area
+        # i_imp is a depth per rainy step (S30): in daily mode, the storage of one
+        # rainy day, which evaporates on that day; on a dry day the impervious
+        # surface holds nothing to evaporate.
         real_et_impervious_area = self.config.constants.impervious_area_interception * pcr.scalar(
             current_precipitation != 0
         )
