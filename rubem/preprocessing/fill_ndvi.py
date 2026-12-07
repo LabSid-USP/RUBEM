@@ -4,6 +4,7 @@ import csv
 import logging
 import re
 from bisect import bisect_right
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
@@ -17,6 +18,8 @@ from ..file._naming import (
     OUTPUT_RASTER_NAME_LENGTH,
     RASTER_SERIES_BASENAME_LENGTH,
     geotiff_series_pattern,
+    output_raster_filename,
+    raster_series_filename,
     raster_series_pattern,
 )
 from ..file._readers import is_geotiff
@@ -25,6 +28,7 @@ from ._io import (
     RasterData,
     _gdal,
     check_same_geometry,
+    natural_sorted,
     read_raster,
     write_geotiff,
     write_manifest,
@@ -32,6 +36,9 @@ from ._io import (
 from ._ndvi_statistics import fill_plan, month_statistics
 
 progress = logging.getLogger("rubem.progress")
+
+# Files named in an error about a missing series member.
+_LISTED_FILES = 10
 
 
 @dataclass(frozen=True)
@@ -78,6 +85,46 @@ def _members(directory: Path, prefix: str, *, annual: bool = False) -> dict[int,
     if len(formats) > 1:
         raise PreprocessingError(f"The {prefix} series in {directory} mixes PCRaster and GeoTIFF.")
     return members
+
+
+def _missing_member(
+    what: str, directory: Path, prefix: str, key: int, members: dict[int, Path], *, annual: bool
+) -> PreprocessingError:
+    """Name the file that would hold a missing member and the files that start with the prefix.
+
+    Only the names :func:`_members` recognizes are given, in the format of the
+    members already found; other names are not accepted.
+    """
+    known = next(iter(members.values()), None)
+    geotiff = None if known is None else is_geotiff(known)
+    expected = []
+    if geotiff is not True and len(prefix) < RASTER_SERIES_BASENAME_LENGTH:
+        with suppress(ValueError):
+            expected.append(raster_series_filename(prefix, key))
+    if geotiff is not False:
+        if not annual or len(prefix) < OUTPUT_RASTER_NAME_LENGTH:
+            with suppress(ValueError):
+                expected.append(output_raster_filename(prefix, key, "tif"))
+        if annual:
+            expected.append(f"{prefix}{key:04d}.tif")
+    message = f"Missing {what}"
+    if expected:
+        names = expected[-1]
+        if len(expected) > 1:
+            names = f"{', '.join(expected[:-1])} or {names}"
+        message += f": expected {names} in {directory}"
+    folded = prefix.casefold()
+    found = [
+        path.name
+        for path in natural_sorted(directory.iterdir())
+        if path.is_file() and path.name.casefold().startswith(folded)
+    ]
+    if not found:
+        return PreprocessingError(f"{message}. No file there starts with '{prefix}'.")
+    listed = ", ".join(found[:_LISTED_FILES])
+    if len(found) > _LISTED_FILES:
+        listed += f" and {len(found) - _LISTED_FILES} more"
+    return PreprocessingError(f"{message}. Files there that start with '{prefix}': {listed}.")
 
 
 def _read_months(months: list[_Month], clone: RasterData):
@@ -202,22 +249,40 @@ def fill_ndvi(
     if destination.exists() or destination.is_symlink():
         raise PreprocessingError(f"Choose a new output directory: {destination} already exists.")
 
-    members = _members(as_path(input_dir), prefix)
-    covers = _members(as_path(land_cover), land_cover_prefix, annual=land_cover_mode == "annual")
+    ndvi_dir, cover_dir = as_path(input_dir), as_path(land_cover)
+    annual = land_cover_mode == "annual"
+    members = _members(ndvi_dir, prefix)
+    covers = _members(cover_dir, land_cover_prefix, annual=annual)
     cover_steps = sorted(covers)
     months = []
     for step in range(first_step, last_step + 1):
         if step not in members:
-            raise PreprocessingError(f"Missing NDVI raster for step {step}.")
+            raise _missing_member(
+                f"NDVI raster for step {step}", ndvi_dir, prefix, step, members, annual=False
+            )
         year = step_to_date(step - first_step + 1, start).year
-        if land_cover_mode == "annual":
+        if annual:
             if year not in covers:
-                raise PreprocessingError(f"Missing land cover for year {year} (step {step}).")
+                raise _missing_member(
+                    f"land cover for year {year} (step {step})",
+                    cover_dir,
+                    land_cover_prefix,
+                    year,
+                    covers,
+                    annual=True,
+                )
             cover = covers[year]
         else:
             index = bisect_right(cover_steps, step)
             if index == 0:
-                raise PreprocessingError(f"Missing land cover at or before step {step}.")
+                raise _missing_member(
+                    f"land cover at or before step {step}",
+                    cover_dir,
+                    land_cover_prefix,
+                    step,
+                    covers,
+                    annual=False,
+                )
             cover = covers[cover_steps[index - 1]]
         months.append(_Month(step, year, members[step], cover))
 

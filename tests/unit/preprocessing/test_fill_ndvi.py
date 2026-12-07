@@ -94,6 +94,89 @@ def test_failure_on_a_later_member_publishes_nothing(tmp_path, failure):
     assert not (tmp_path / "filled").exists()
 
 
+def fill_steps(ndvi_dir, cover_dir, first, last, mode, cover_prefix="cob"):
+    return fill_ndvi(
+        ndvi_dir,
+        "ndvi",
+        cover_dir,
+        cover_prefix,
+        ndvi_dir / "clone.tif",
+        ndvi_dir / "filled",
+        first_step=first,
+        last_step=last,
+        start_year=2020,
+        start_month=1,
+        land_cover_mode=mode,
+    )
+
+
+def series_dirs(tmp_path, *steps):
+    ndvi_dir, cover_dir = tmp_path / "ndvi", tmp_path / "cover"
+    ndvi_dir.mkdir()
+    cover_dir.mkdir()
+    for step in steps:
+        (ndvi_dir / output_raster_filename("ndvi", step, "tif")).touch()
+    return ndvi_dir, cover_dir
+
+
+def test_names_the_expected_land_cover_file_and_lists_the_prefixed_files(tmp_path):
+    ndvi_dir, cover_dir = series_dirs(tmp_path, 13)
+    # Seven characters before the dot: not the 8.3 series name cob00000.013.
+    for name in ("cob0000.025", "cob0000.013", "other.map"):
+        (cover_dir / name).touch()
+
+    with pytest.raises(PreprocessingError) as error:
+        fill_steps(ndvi_dir, cover_dir, 13, 13, "steps")
+
+    assert str(error.value) == (
+        f"Missing land cover at or before step 13: expected cob00000.013 or cob0000013.tif "
+        f"in {cover_dir}. Files there that start with 'cob': cob0000.013, cob0000.025."
+    )
+    assert not (ndvi_dir / "filled").exists()
+
+
+def test_names_every_annual_name_when_no_file_starts_with_the_prefix(tmp_path):
+    ndvi_dir, cover_dir = series_dirs(tmp_path, 1)
+    (cover_dir / "landuse.map").touch()
+
+    with pytest.raises(PreprocessingError) as error:
+        fill_steps(ndvi_dir, cover_dir, 1, 1, "annual", cover_prefix="lu")
+
+    assert str(error.value) == (
+        f"Missing land cover for year 2020 (step 1): expected lu000002.020, lu00002020.tif "
+        f"or lu2020.tif in {cover_dir}. No file there starts with 'lu'."
+    )
+
+
+def test_names_only_the_format_of_the_members_found(tmp_path):
+    ndvi_dir, cover_dir = series_dirs(tmp_path, 1)
+    (cover_dir / raster_series_filename("cob", 6)).touch()
+    (cover_dir / "COB_notes.txt").touch()
+
+    with pytest.raises(PreprocessingError) as error:
+        fill_steps(ndvi_dir, cover_dir, 1, 1, "steps")
+
+    assert str(error.value) == (
+        f"Missing land cover at or before step 1: expected cob00000.001 in {cover_dir}. "
+        "Files there that start with 'cob': cob00000.006, COB_notes.txt."
+    )
+
+
+def test_missing_ndvi_member_lists_at_most_ten_prefixed_files(tmp_path):
+    ndvi_dir, cover_dir = series_dirs(tmp_path)
+    for month in range(12, 0, -1):
+        (ndvi_dir / f"ndvi_{month}.tif").touch()
+
+    with pytest.raises(PreprocessingError) as error:
+        fill_steps(ndvi_dir, cover_dir, 1, 1, "steps")
+
+    listed = ", ".join(f"ndvi_{month}.tif" for month in range(1, 11))
+    assert str(error.value) == (
+        f"Missing NDVI raster for step 1: expected ndvi0000.001 or ndvi000001.tif in {ndvi_dir}. "
+        f"Files there that start with 'ndvi': {listed} and 2 more."
+    )
+
+
 def test_native_pcraster_round_trip_includes_projection_and_valid_sentinel(tmp_path):
     import pcraster as pcr
     from osgeo import gdal
