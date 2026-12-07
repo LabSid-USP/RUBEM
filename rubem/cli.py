@@ -337,7 +337,15 @@ def calibrate(
     ] = "arn",
     spinup_steps: Annotated[
         int,
-        typer.Option("--spinup-steps", min=0, help="Leading time steps excluded from the NSE."),
+        typer.Option(
+            "--spinup-steps",
+            min=0,
+            help=(
+                "Steps numbered up to this value are excluded from the NSE. Steps are "
+                "numbered from the alignment date, so with an alignment before the start "
+                "the first simulated step is not step 1."
+            ),
+        ),
     ] = 0,
     maxiter: Annotated[
         int, typer.Option("--maxiter", min=1, help="Maximum number of generations.")

@@ -1234,8 +1234,11 @@ Use ``-h`` or ``--help`` to get a brief description of each command and its argu
                                      [required]
      --variable <str>                Output variable compared with the observed
                                      series.  [default: arn]
-     --spinup-steps <int range>      Leading time steps excluded from the NSE.
-                                     [default: 0; x>=0]
+     --spinup-steps <int range>      Steps numbered up to this value are excluded
+                                     from the NSE. Steps are numbered from the
+                                     alignment date, so with an alignment before
+                                     the start the first simulated step is not
+                                     step 1.  [default: 0; x>=0]
      --maxiter <int range>           Maximum number of generations.  [default:
                                      100; x>=1]
      --tol <float range>             Relative tolerance of population energies.

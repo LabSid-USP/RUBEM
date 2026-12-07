@@ -53,7 +53,7 @@ exactly as before. Throughout the documentation, quantities written today as
 
 | Where | Today | Suggested change |
 | --- | --- | --- |
-| "A time step is a month" (lines 871-876) | the model computes a monthly balance | "A time step is a month or a day", following `simulation_period.time_step`; `--spinup-steps` counts steps, so a daily spin-up is given in days |
+| "A time step is a month" (lines 871-876) | the model computes a monthly balance | "A time step is a month or a day", following `simulation_period.time_step`; `--spinup-steps` drops the steps numbered up to its value, numbered from the alignment date: in daily mode the forcing often starts before the calibrated period, so to drop the first `N` days of a run that starts at step `F` the value is `F + N - 1` |
 | Cost of an evaluation (lines 909-910) | 228 monthly steps, about half a minute | Add that a daily run has about 30 times more steps, and its evaluations cost accordingly more |
 
 ## doc/source/changelog.rst

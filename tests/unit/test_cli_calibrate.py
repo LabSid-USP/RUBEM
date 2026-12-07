@@ -494,6 +494,20 @@ class TestCliCalibrateHelp:
         assert "calibrate" in capsys.readouterr().out
 
     @pytest.mark.unit
+    def test_the_spinup_help_says_steps_are_numbered_from_the_alignment(
+        self, capsys, restore_logging, monkeypatch
+    ):
+        """The filter is on the step number, counted from the alignment date."""
+        monkeypatch.setenv("COLUMNS", "200")
+        with pytest.raises(SystemExit) as error:
+            main(["calibrate", "--help"])
+
+        assert error.value.code == 0
+        output = " ".join(capsys.readouterr().out.split())
+        assert "Steps numbered up to this value are excluded from the NSE." in output
+        assert "Steps are numbered from the alignment date" in output
+
+    @pytest.mark.unit
     def test_the_help_documents_every_option(self, capsys, restore_logging):
         with pytest.raises(SystemExit) as error:
             main(["calibrate", "--help"])

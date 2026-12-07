@@ -175,8 +175,10 @@ class CalibrationSettings:
         the total runoff per cell in mm.
     :type variable: str
 
-    :param spinup_steps: Number of initial time steps excluded from the
-        efficiency.
+    :param spinup_steps: Steps numbered up to this value are excluded from the
+        efficiency. Steps are numbered from the alignment date (step 1), not
+        from the first simulated step: to drop the first ``N`` steps of a run
+        that starts at step ``F``, use ``F + N - 1``.
     :type spinup_steps: int
 
     :param maxiter: Maximum number of generations.
@@ -1244,8 +1246,10 @@ def _check_observed_series(
     :param last_step: Number of the last simulated step.
     :type last_step: int
 
-    :param spinup_steps: Number of initial time steps excluded from the
-        efficiency.
+    :param spinup_steps: Steps numbered up to this value are excluded from the
+        efficiency. Steps are numbered from the alignment date (step 1), not
+        from the first simulated step: to drop the first ``N`` steps of a run
+        that starts at step ``F``, use ``F + N - 1``.
     :type spinup_steps: int
 
     :param aggregation: The aggregation the time series of the run use.

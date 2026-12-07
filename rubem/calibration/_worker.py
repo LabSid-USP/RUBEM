@@ -74,8 +74,10 @@ class EvaluationContext:
     :param observed: The observed series, read once by the parent.
     :type observed: rubem.calibration.objective.Series
 
-    :param spinup_steps: Number of initial time steps excluded from the
-        efficiency.
+    :param spinup_steps: Steps numbered up to this value are excluded from the
+        efficiency. Steps are numbered from the alignment date (step 1), not
+        from the first simulated step: to drop the first ``N`` steps of a run
+        that starts at step ``F``, use ``F + N - 1``.
     :type spinup_steps: int
 
     :param temp_dir: Directory the per-evaluation output directories are
