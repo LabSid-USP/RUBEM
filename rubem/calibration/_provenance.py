@@ -54,6 +54,7 @@ def write_provenance(
     cpu_count: int | None,
     settings: dict[str, Any],
     argv: Sequence[str],
+    ignored_stations: Sequence[str] = (),
 ) -> None:
     """Record the environment used by this run, including optional checkout details."""
     import numpy
@@ -77,6 +78,7 @@ def write_provenance(
         "observed": str(observed),
         "run_dir": str(path.parent),
         "settings": settings,
+        "ignored_stations": list(ignored_stations),
     }
     source = _source(Path(__file__).resolve().parents[1])
     if source is not None:

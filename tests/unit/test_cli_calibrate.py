@@ -47,6 +47,7 @@ class FakeCalibration:
                 "x": 0.5,
             },
             best_nse=best_nse,
+            best_efficiency=best_nse,
             best_objective=169000.0,
             evaluations=128,
             generations=2,
@@ -97,6 +98,7 @@ class TestCliCalibrateArgumentsReachTheRunner:
         # ``main`` is given the arguments without a program name, and the
         # invocation recorded for the runner puts ``rubem`` in front of them.
         assert argv == ("rubem", *arguments)
+        assert settings.efficiency == "nse"
         assert settings.variable == "arn"
         assert settings.spinup_steps == 0
         assert (settings.tol, settings.atol) == (0.01, 0)
@@ -112,11 +114,20 @@ class TestCliCalibrateArgumentsReachTheRunner:
         assert settings.fixed is None
         assert settings.stations is None
         assert settings.allow_blocking_problems is False
+        assert settings.allow_undefined_stations is False
         assert settings.resume is False
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("stall_option", ["--stall-min-delta", "--stall-min-delta-nse"])
     def test_every_option_reaches_the_settings(
-        self, config_path, observed_path, tmp_path, fake_calibration, restore_logging
+        self,
+        config_path,
+        observed_path,
+        tmp_path,
+        fake_calibration,
+        capsys,
+        restore_logging,
+        stall_option,
     ):
         temp_dir = tmp_path / "scratch"
 
@@ -131,6 +142,8 @@ class TestCliCalibrateArgumentsReachTheRunner:
                 str(tmp_path / "calibration"),
                 "--variable",
                 "rnf",
+                "--efficiency",
+                "kge-prime",
                 "--spinup-steps",
                 "12",
                 "--maxiter",
@@ -143,8 +156,9 @@ class TestCliCalibrateArgumentsReachTheRunner:
                 "2",
                 "--stall-generations",
                 "3",
-                "--stall-min-delta-nse",
+                stall_option,
                 "0.02",
+                "--allow-undefined-stations",
                 "--seed",
                 "7",
                 "--workers",
@@ -155,11 +169,14 @@ class TestCliCalibrateArgumentsReachTheRunner:
         )
 
         settings = fake_calibration.calls[0][3]
+        assert "Best KGE-PRIME: 0.870000" in capsys.readouterr().out
+        assert settings.efficiency == "kge-prime"
         assert settings.variable == "rnf"
         assert settings.spinup_steps == 12
         assert settings.maxiter == 3
         assert (settings.tol, settings.atol) == (0.05, 2)
         assert (settings.stall_generations, settings.stall_min_delta_nse) == (3, 0.02)
+        assert settings.allow_undefined_stations is True
         assert settings.popsize == 4
         assert settings.seed == 7
         assert settings.workers == 2
@@ -550,27 +567,32 @@ class TestCliCalibrateHelp:
         assert error.value.code == 0
         output = capsys.readouterr().out
         assert "Calibrate the model parameters against an observed series." in output
+        words = output.replace(",", " ").split()
         for option in (
             "--configfile",
             "--observed",
             "--run-dir",
             "--variable",
+            "--efficiency",
             "--spinup-steps",
             "--maxiter",
             "--popsize",
+            "--stall-min-delta",
+            "--stall-min-delta-nse",
             "--seed",
             "--workers",
             "--temp-dir",
             "--bound",
             "--fix",
             "--stations",
+            "--allow-undefined-stations",
             "--init",
             "--strategy",
             "--polish",
             "--no-polish",
             "--resume",
         ):
-            assert option in output, f"missing option: {option}\n{output}"
+            assert option in words, f"missing option: {option}\n{output}"
 
     @pytest.mark.unit
     def test_importing_the_command_line_does_not_need_scipy(self):
