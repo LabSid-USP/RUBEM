@@ -1,6 +1,7 @@
 from datetime import date
 
 import pytest
+from pydantic import ValidationError
 
 from rubem.configuration.simulation_period import SimulationPeriod, TimeStep
 
@@ -182,5 +183,5 @@ class TestDailyTimeStep:
 
     @pytest.mark.unit
     def test_an_unknown_time_step_is_refused(self):
-        with pytest.raises(Exception):
+        with pytest.raises(ValidationError, match="time_step"):
             SimulationPeriod(start=date(2000, 1, 1), end=date(2000, 1, 2), time_step="weekly")
