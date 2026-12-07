@@ -271,6 +271,58 @@ class TestInterceptionModule:
         assert result == pytest.approx(expected, rel=1e-2)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("precipitation", "expected"),
+        [
+            # alpha = 0.2 and LAI = 3: a canopy storage capacity of 0.60 mm per
+            # event.
+            (1.0, 0.284),
+            (5.0, 0.491),
+            (10.0, 0.540),
+            (20.0, 0.569),
+            (50.0, 0.587),
+            (100.0, 0.593),
+            (500.0, 0.599),
+        ],
+    )
+    def test_one_event_saturates_at_the_canopy_capacity(self, precipitation, expected):
+        """Daily step, n_r = 1: the interception grows with P and saturates at alpha * LAI."""
+        alfa, lai = 0.2, 3.0
+        field = Interception.get_interception(
+            alfa, pcr.scalar(lai), pcr.scalar(precipitation), 1.0, pcr.scalar(1.0)
+        )
+        result = generalfunctions.getCellValue(field, 0, 0)
+
+        assert result == pytest.approx(expected, abs=1e-3)
+        # Float32: at P = 500 mm the exponent is small and the result loses
+        # digits (measured relative error of 2.4e-5), hence rel=1e-4.
+        assert result == pytest.approx(
+            _interception_equation(alfa, lai, precipitation, 1.0, 1.0), rel=1e-4
+        )
+        assert result < alfa * lai
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("events", [1, 5, 10])
+    def test_the_saturation_is_the_canopy_capacity_times_the_events(self, events):
+        """For a large P, I tends to a_v * alpha * LAI * n_r (per-event reading of S16)."""
+        alfa, lai, a_v = 0.2, 3.0, 0.5
+        field = Interception.get_interception(
+            alfa, pcr.scalar(lai), pcr.scalar(5000.0), float(events), pcr.scalar(a_v)
+        )
+
+        assert generalfunctions.getCellValue(field, 0, 0) == pytest.approx(
+            a_v * alfa * lai * events, rel=2e-3
+        )
+
+    @pytest.mark.unit
+    def test_one_event_on_a_dry_day_intercepts_nothing(self):
+        field = Interception.get_interception(
+            0.2, pcr.scalar(3.0), pcr.scalar(0.0), 1.0, pcr.scalar(1.0)
+        )
+
+        assert generalfunctions.getCellValue(field, 0, 0) == 0.0
+
+    @pytest.mark.unit
     def test_laiCalc_with_a_constant_and_with_a_field_lai_max_agree(self):
         fpar = pcr.scalar(0.7)
         fpar_max = pcr.scalar(0.9)

@@ -134,24 +134,37 @@ class Interception:
         rainy_days: Field,
         vegetated_area_fraction: Field,
     ) -> Field:
-        """Return Interception [mm].
+        """Return the interception of the step [mm] (equations S14 to S17 of the supplement).
 
-        :param alfa: Interception Parameter [-]
+        The equation is a per-event rainfall interception model, after Rutter and
+        Gash: with ``Phi = 1 - exp(-0.463 * LAI)`` and ``k = Phi / (alpha * LAI)``,
+
+        ``I = a_v * P * (1 - exp(-Phi * n_r / (1 + P * k)))``
+
+        and, for a large ``P``, ``I -> a_v * alpha * LAI * n_r``: the canopy storage
+        capacity (``alpha * LAI``, in mm) times the number of events in the step. In
+        monthly mode ``n_r`` is the number of rainy days of the month (``rainydays``
+        table); in daily mode ``n_r = 1`` and the equation is the single-event one,
+        which saturates at the canopy storage capacity. The constant 0.463 only
+        enters ``Phi`` and does not depend on the time step.
+
+        :param alfa: Canopy storage capacity per unit of LAI [mm]
         :type alfa: float
 
         :param leaf_area_index: Leaf Area Index (LAI) [-]
         :type leaf_area_index: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param precipitation: Monthly Precipitation [mm]
+        :param precipitation: Precipitation of the step [mm]
         :type precipitation: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param rainy_days: Number of rainy days for month
-        :type rainy_days: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
+        :param rainy_days: Number of rain events in the step, ``n_r`` (rainy days of the
+            month in monthly mode; 1 in daily mode) [-]
+        :type rainy_days: Field ``PCRASTER_VALUESCALE=VS_SCALAR`` or float
 
         :param vegetated_area_fraction: Vegetated Area Fraction
         :type vegetated_area_fraction: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :returns: Monthly Interception [mm]
+        :returns: Interception of the step [mm]
         :rtype: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
         """
         # condition of precipitation, to divide by non zero number (missing value)

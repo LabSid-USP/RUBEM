@@ -499,6 +499,61 @@ class TestDeprecatedAttributeNames:
             assert model.soil_moistute_content_wilting_point == "updated"
 
 
+def _set_rainy_days(config, value):
+    """Rewrite the rainydays table of the synthetic dataset with ``value`` in every month."""
+    with open(config["TABLES"]["rainydays"], "w", encoding="utf8") as handle:
+        for month in range(1, 13):
+            handle.write(f"{month}\t{value}\n")
+
+
+def _run_daily(base_dir, timesteps=2):
+    document = write_synthetic_daily_document(str(base_dir), timesteps=timesteps)
+    DynamicFrameworkWrapper.load(ModelConfiguration(document, validate_input=False)).run()
+    return document
+
+
+class TestDailyInterception:
+    @pytest.mark.unit
+    def test_each_daily_step_is_one_event(self, tmp_path):
+        """The daily interception is the monthly one with n_r = 1, step by step.
+
+        The interception has no state: it depends only on P, the LAI (NDVI), alpha
+        and a_v. A monthly run with a rainydays table of 1 in every month must
+        therefore reproduce the daily interception at every step; the monthly run
+        with the original table (10 to 12 days) must differ.
+        """
+        daily_dir = tmp_path / "daily"
+        one_dir = tmp_path / "monthly_nr1"
+        table_dir = tmp_path / "monthly_table"
+
+        _run_daily(daily_dir)
+        one_config = write_synthetic_dataset(str(one_dir))
+        _set_rainy_days(one_config, 1)
+        run_model(str(one_dir), config=one_config)
+        run_model(str(table_dir))
+
+        for step in (1, 2):
+            name = series_name("itp", step)
+            same = compare_rasters(daily_dir / "out" / name, one_dir / "out" / name)
+            assert same.equal, f"{name}:\n{same.report()}"
+            assert not compare_rasters(daily_dir / "out" / name, table_dir / "out" / name).equal
+
+    @pytest.mark.unit
+    def test_daily_rainy_days_table_does_not_change_the_interception(self, tmp_path):
+        first_dir = tmp_path / "first"
+        second_dir = tmp_path / "second"
+
+        _run_daily(first_dir)
+        document = write_synthetic_daily_document(str(second_dir))
+        _set_rainy_days({"TABLES": {"rainydays": document["lookup_tables"]["rainy_days"]}}, 25)
+        DynamicFrameworkWrapper.load(ModelConfiguration(document, validate_input=False)).run()
+
+        for step in (1, 2):
+            name = series_name("itp", step)
+            same = compare_rasters(first_dir / "out" / name, second_dir / "out" / name)
+            assert same.equal, f"{name}:\n{same.report()}"
+
+
 class TestSeriesResolvers:
     @pytest.mark.unit
     def test_the_run_reads_the_rasters_the_resolvers_answer(self, tmp_path):

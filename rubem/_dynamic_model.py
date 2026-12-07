@@ -361,11 +361,16 @@ class RainfallRunoffBalanceEnhancedModel(pcrfw.DynamicModel):
             self.config.constants.fraction_photo_active_radiation_max,
             current_lai_max,
         )
+        # Number of rain events in the step (n_r of equation S16): the rainy days
+        # of the month in monthly mode; in daily mode each day is a single event
+        # (n_r = 1), dry days included, where P = 0 gives no interception
+        # whatever n_r is.
+        interception_events = 1.0 if self.config.simulation_period.is_daily else current_rainy_days
         self.current_interception = Interception.get_interception(
             self.config.calibration_parameters.alpha,
             current_leaf_area_index,
             current_precipitation,
-            current_rainy_days,
+            interception_events,
             vegetated_area_fraction,
         )
 
