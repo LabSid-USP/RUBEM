@@ -1,8 +1,9 @@
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from enum import StrEnum
 from typing import Self
 
+from dateutil.relativedelta import relativedelta
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, computed_field, model_validator
 
 DATE_FORMAT = "%d/%m/%Y"
@@ -114,6 +115,25 @@ class SimulationPeriod(BaseModel):
     def total_steps(self) -> int:
         """Number of simulated steps."""
         return self.last_step - self.first_step + 1
+
+    def date_of_step(self, step: int) -> date | datetime:
+        """The date of ``step`` within the simulation.
+
+        Counted from the start date: the first simulated step is the start date
+        itself, and each following step adds one month (monthly, keeping the day
+        of the start date, as before) or one day (daily). The dynamic model uses
+        this date for the month of the rainy days table and for the length of the
+        step in seconds.
+        """
+        offset = step - self.first_step
+        if self.is_daily:
+            return self.start_date + timedelta(days=offset)
+        return self.start_date + relativedelta(months=offset)
+
+    @property
+    def step_label_format(self) -> str:
+        """``strftime`` format of the step date in the progress messages."""
+        return "%d/%b/%Y" if self.is_daily else "%b/%Y"
 
     def __str__(self) -> str:
         # The monthly text stays as it was; only the daily mode gets a suffix.

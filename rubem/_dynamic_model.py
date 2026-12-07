@@ -8,7 +8,6 @@ from pathlib import Path
 import numpy as np
 import pcraster as pcr
 import pcraster.framework as pcrfw
-from dateutil.relativedelta import relativedelta
 from pcraster._pcraster import Field
 
 from .configuration.model_configuration import ModelConfiguration
@@ -256,14 +255,13 @@ class RainfallRunoffBalanceEnhancedModel(pcrfw.DynamicModel):
         The dynamic section is executed a specified number of timesteps.
         """
         current_timestep = self.currentStep
-        current_date = self.config.simulation_period.start_date + relativedelta(
-            months=(current_timestep - self.config.simulation_period.first_step)
-        )
+        # Date of the step: the start date plus months (monthly) or days (daily).
+        current_date = self.config.simulation_period.date_of_step(current_timestep)
         self.logger.info(
             "Cycle %s of %s (%s)",
             current_timestep,
             self.config.simulation_period.last_step,
-            current_date.strftime("%b/%Y"),
+            current_date.strftime(self.config.simulation_period.step_label_format),
         )
         self.progress.info(
             "## Timestep %d of %d", current_timestep, self.config.simulation_period.last_step

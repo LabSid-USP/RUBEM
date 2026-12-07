@@ -13,6 +13,7 @@ from tests.helpers.synthetic import (
     ROWS,
     series_name,
     write_lai_max_table,
+    write_synthetic_daily_document,
     write_synthetic_dataset,
 )
 from tests.unit.core.test_core import expected_outputs, run_model
@@ -535,6 +536,31 @@ class TestSeriesResolvers:
             resolved_dir / "out" / "itp00000.002", distinct_dir / "out" / "itp00000.002"
         )
         assert not differs.equal
+
+    @pytest.mark.unit
+    def test_the_daily_step_advances_the_date_by_day(self, tmp_path, caplog):
+        from datetime import date
+
+        document = write_synthetic_daily_document(str(tmp_path), timesteps=3)
+        configuration = ModelConfiguration(document, validate_input=False)
+
+        with caplog.at_level(logging.INFO, logger="rubem._dynamic_model"):
+            DynamicFrameworkWrapper.load(configuration).run()
+
+        for step in (1, 2, 3):
+            label = date(2000, 1, step).strftime("%d/%b/%Y")
+            assert f"Cycle {step} of 3 ({label})" in caplog.text
+
+    @pytest.mark.unit
+    def test_the_monthly_step_still_advances_by_month(self, tmp_path, caplog):
+        from datetime import date
+
+        with caplog.at_level(logging.INFO, logger="rubem._dynamic_model"):
+            run_model(str(tmp_path))
+
+        for step, month in ((1, 1), (2, 2)):
+            label = date(2000, month, 1).strftime("%b/%Y")
+            assert f"Cycle {step} of 2 ({label})" in caplog.text
 
     @pytest.mark.unit
     def test_a_missing_strict_step_fails_with_the_series_and_step(self, tmp_path):

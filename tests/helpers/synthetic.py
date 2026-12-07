@@ -302,6 +302,32 @@ def write_synthetic_dataset(base_dir, timesteps=2, raster_format="map"):
     }
 
 
+def write_synthetic_daily_document(base_dir, timesteps=2, raster_format="map"):
+    """Write the synthetic dataset and return a format 1.0 document with a daily time step.
+
+    The rasters are those of :func:`write_synthetic_dataset`, one per step; the period
+    becomes ``timesteps`` days from 01/01/2000, with ``simulation_period.time_step =
+    "daily"``. The depths of the dataset (rainfall and ETP) were meant for monthly
+    steps and are large for a day: the document serves tests of mechanics and of
+    balance closure, not a plausible hydrology.
+    """
+    from datetime import timedelta
+
+    from rubem.configuration.model_configuration_file import ModelConfigurationFile
+    from rubem.configuration.model_configuration_file_v1 import ModelConfigurationFileV1
+
+    legacy = ModelConfigurationFile.model_validate(
+        write_synthetic_dataset(base_dir, timesteps=timesteps, raster_format=raster_format)
+    )
+    document = ModelConfigurationFileV1.from_legacy(legacy).to_dict()
+    document["simulation_period"] = {
+        "start": _START_DATE.isoformat(),
+        "finish": (_START_DATE + timedelta(days=timesteps - 1)).isoformat(),
+        "time_step": "daily",
+    }
+    return document
+
+
 def write_lai_max_table(config, values=None):
     """Write a ``lai_max`` lookup table next to the land use tables and return its path.
 

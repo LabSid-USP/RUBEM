@@ -123,6 +123,44 @@ class TestDailyTimeStep:
         assert str(sp) == "2000-01-01 to 2000-01-02 (daily)"
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "start, step, expected",
+        [
+            (date(2000, 1, 15), 1, date(2000, 1, 15)),
+            (date(2000, 1, 15), 2, date(2000, 2, 15)),
+            # Monthly adds months to the start and clips at the end of the month, as before.
+            (date(2000, 1, 31), 2, date(2000, 2, 29)),
+            (date(2000, 1, 1), 13, date(2001, 1, 1)),
+        ],
+    )
+    def test_the_date_of_a_monthly_step(self, start, step, expected):
+        sp = SimulationPeriod(start=start, end=date(2001, 12, 1))
+        assert sp.date_of_step(step) == expected
+        assert sp.step_label_format == "%b/%Y"
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "step, expected",
+        [(1, date(2000, 2, 28)), (2, date(2000, 2, 29)), (3, date(2000, 3, 1))],
+    )
+    def test_the_date_of_a_daily_step(self, step, expected):
+        sp = SimulationPeriod(start=date(2000, 2, 28), end=date(2000, 3, 1), time_step="daily")
+        assert sp.date_of_step(step) == expected
+        assert sp.step_label_format == "%d/%b/%Y"
+
+    @pytest.mark.unit
+    def test_the_step_date_counts_from_the_first_simulated_step(self):
+        sp = SimulationPeriod(
+            start=date(2000, 1, 10),
+            end=date(2000, 1, 12),
+            alignment=date(2000, 1, 1),
+            time_step="daily",
+        )
+        assert sp.first_step == 10
+        assert sp.date_of_step(10) == date(2000, 1, 10)
+        assert sp.date_of_step(12) == date(2000, 1, 12)
+
+    @pytest.mark.unit
     def test_an_unknown_time_step_is_refused(self):
         with pytest.raises(Exception):
             SimulationPeriod(start=date(2000, 1, 1), end=date(2000, 1, 2), time_step="weekly")
