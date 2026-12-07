@@ -405,3 +405,26 @@ class TestRainyDaysTableInTheConfiguration:
 
         with pytest.raises(ConfigurationError, match="Rainy days lookup table is not set"):
             loaded._ModelConfiguration__check_inconsistencies(False)
+
+    @pytest.mark.unit
+    def test_an_empty_path_in_a_monthly_legacy_file_is_an_absent_table(self, tmp_path):
+        """An empty path does not become "." (the working directory); it is absent and blocks."""
+        from rubem.configuration._problems import ConfigurationError
+
+        config = write_synthetic_dataset(str(tmp_path))
+        config["TABLES"]["rainydays"] = ""
+
+        with pytest.raises(ConfigurationError, match="Rainy days lookup table is not set"):
+            ModelConfiguration(config, validate_input=False)
+
+    @pytest.mark.unit
+    def test_an_empty_path_in_daily_mode_is_an_absent_table_without_warning(self, tmp_path):
+        from tests.helpers.synthetic import write_synthetic_daily_document
+
+        document = write_synthetic_daily_document(str(tmp_path))
+        document["lookup_tables"]["rainy_days"] = ""
+
+        loaded = ModelConfiguration(document, base_dir=tmp_path)
+
+        assert loaded.lookuptable_files.rainy_days is None
+        assert self._rainy_days_problems(loaded) == []

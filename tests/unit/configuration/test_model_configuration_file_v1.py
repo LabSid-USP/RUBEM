@@ -487,6 +487,21 @@ class TestTimeStep:
         assert [detail["loc"] for detail in error.value.errors()] == [("simulation_period",)]
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("time_step", ["daily", "monthly"])
+    def test_an_empty_table_path_is_absent(self, document, tmp_path, time_step):
+        """An empty path is absent, as for lai_max, and does not become the base directory."""
+        document["lookup_tables"]["rainy_days"] = ""
+        document["simulation_period"]["time_step"] = time_step
+
+        if time_step == "monthly":
+            with pytest.raises(ValidationError, match="rainy_days is required"):
+                ModelConfigurationFileV1.model_validate(document)
+            return
+        model = ModelConfigurationFileV1.model_validate(document)
+        assert model.lookup_tables.rainy_days is None
+        assert model.resolve_paths(tmp_path).lookup_tables.rainy_days is None
+
+    @pytest.mark.unit
     def test_daily_does_not_require_the_rainy_days_table(self, document, tmp_path):
         del document["lookup_tables"]["rainy_days"]
         document["simulation_period"]["time_step"] = "daily"

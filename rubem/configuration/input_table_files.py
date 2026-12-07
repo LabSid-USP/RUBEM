@@ -2,7 +2,7 @@ import logging
 from pathlib import Path
 from typing import Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from .._paths import as_path
 
@@ -78,10 +78,14 @@ class InputTableFiles(BaseModel):
 
     @field_validator(*TABLE_FIELDS, mode="before")
     @classmethod
-    def _normalise(cls, value):
+    def _normalise(cls, value, info: ValidationInfo):
         # Only the rainy days table accepts None (absent in daily mode); the type
-        # of the other fields requires them.
+        # of the other fields requires them. For that table an empty path is
+        # absent as well, as for lai_max: normalised, it would become "." (the
+        # working directory) and pass the absent-table check.
         if value is None:
+            return None
+        if info.field_name == "rainy_days" and value in ("", b""):
             return None
         return str(as_path(value))
 

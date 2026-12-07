@@ -145,11 +145,18 @@ class TestLeafAreaIndexMaxTable:
     def test_an_empty_required_table_is_still_refused(self, fs):
         """The optional table must not loosen the required ones."""
         with pytest.raises(FileNotFoundError):
-            InputTableFiles(**{**required_tables(fs), "rainy_days": ""})
+            InputTableFiles(**{**required_tables(fs), "a_i": ""})
 
 
 class TestRainyDaysTable:
     """In daily mode the rainy days table may be absent (None)."""
+
+    @pytest.mark.unit
+    def test_an_empty_path_is_absent(self, fs):
+        """An empty path is absent, as for lai_max, and not the working directory."""
+        tables = InputTableFiles(**{**required_tables(fs), "rainy_days": ""})
+
+        assert tables.rainy_days is None
 
     @pytest.mark.unit
     def test_an_absent_table_is_accepted_and_shown_as_not_specified(self, fs):
