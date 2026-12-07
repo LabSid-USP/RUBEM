@@ -465,6 +465,28 @@ class TestTimeStep:
             ModelConfigurationFileV1.model_validate(document)
 
     @pytest.mark.unit
+    def test_the_monthly_error_without_the_table_points_to_the_field(self, document):
+        """The error has the location and the type of a missing required field."""
+        del document["lookup_tables"]["rainy_days"]
+
+        with pytest.raises(ValidationError) as error:
+            ModelConfigurationFileV1.model_validate(document)
+
+        [detail] = error.value.errors()
+        assert detail["loc"] == ("lookup_tables", "rainy_days")
+        assert detail["type"] == "missing"
+
+    @pytest.mark.unit
+    def test_an_invalid_period_does_not_add_the_table_error(self, document):
+        del document["lookup_tables"]["rainy_days"]
+        document["simulation_period"]["finish"] = document["simulation_period"]["start"]
+
+        with pytest.raises(ValidationError) as error:
+            ModelConfigurationFileV1.model_validate(document)
+
+        assert [detail["loc"] for detail in error.value.errors()] == [("simulation_period",)]
+
+    @pytest.mark.unit
     def test_daily_does_not_require_the_rainy_days_table(self, document, tmp_path):
         del document["lookup_tables"]["rainy_days"]
         document["simulation_period"]["time_step"] = "daily"

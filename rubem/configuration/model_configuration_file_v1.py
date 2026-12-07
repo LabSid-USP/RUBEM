@@ -26,9 +26,12 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
+from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from .._paths import PathInput, as_path
 from ._json import DuplicateKeyWarning
@@ -359,15 +362,34 @@ class ModelConfigurationFileV1(_Strict):
     model_constants: Constants
     model_simulation_output: SimulationOutput
 
-    @model_validator(mode="after")
-    def _check_rainy_days_table(self) -> Self:
-        """The rainy days table is required in monthly mode and optional in daily mode."""
-        if self.simulation_period.step is TimeStep.MONTHLY and not self.lookup_tables.rainy_days:
-            raise ValueError(
-                "lookup_tables.rainy_days is required for the monthly time step "
-                "(it is only optional when simulation_period.time_step is 'daily')."
-            )
-        return self
+    @field_validator("lookup_tables", mode="after")
+    @classmethod
+    def _check_rainy_days_table(cls, value: LookupTables, info: ValidationInfo) -> LookupTables:
+        """The rainy days table is required in monthly mode and optional in daily mode.
+
+        The check belongs to the field, not to the whole model, so that the
+        error points to ``lookup_tables.rainy_days`` (type ``missing``), as it
+        did before the table became optional in daily mode.
+        ``simulation_period`` is declared earlier and is already validated; if
+        it is not, its own error is enough.
+        """
+        period = info.data.get("simulation_period")
+        if period is None or period.step is not TimeStep.MONTHLY or value.rainy_days:
+            return value
+        raise ValidationError.from_exception_data(
+            "LookupTables",
+            [
+                InitErrorDetails(
+                    type=PydanticCustomError(
+                        "missing",
+                        "rainy_days is required for the monthly time step (it is only "
+                        "optional when simulation_period.time_step is 'daily')",
+                    ),
+                    loc=("rainy_days",),
+                    input=value.model_dump(exclude_none=True),
+                )
+            ],
+        )
 
     @model_validator(mode="after")
     def _check_aggregation_inputs(self) -> Self:
