@@ -2569,6 +2569,30 @@ class TestModflowRefusals:
         assert no_pool == []
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("efficiency", ["kge", "kge-prime"])
+    def test_a_kge_search_of_both_weights_and_a_modflow_parameter_is_not_polished(
+        self, modflow_dataset, no_pool, efficiency
+    ):
+        # The MODFLOW names defer the check until the configuration is loaded,
+        # where it must still refuse the polish before claiming the run directory.
+        run_dir = modflow_dataset.tmp_run_dir(f"polish-{efficiency}")
+        with pytest.raises(CalibrationError, match="cannot be polished"):
+            calibrate(
+                modflow_dataset.config_file,
+                modflow_dataset.observed,
+                run_dir,
+                modflow_dataset.settings(
+                    efficiency=efficiency,
+                    polish=True,
+                    bounds={SPECIFIC_YIELD: (0.05, 0.3)},
+                    init=modflow_dataset.init({SPECIFIC_YIELD: (0.1, 0.25, 0.2, 0.3, 0.05)}),
+                ),
+            )
+
+        assert not run_dir.exists()
+        assert no_pool == []
+
+    @pytest.mark.unit
     def test_the_search_starts_from_the_modflow_values_of_the_configuration(
         self, modflow_dataset, broken_search
     ):
@@ -3694,3 +3718,48 @@ class TestPopulationCheckpoint:
         assert (directory / "provenance.json").read_bytes() == provenance
         if case not in ("records", "checkpoint"):
             assert _evaluation_ids(directory) == records
+
+
+@needs_mf2005
+class TestModflowResume:
+    @pytest.mark.unit
+    def test_an_interrupted_search_of_a_modflow_parameter_resumes(self, tmp_path, monkeypatch):
+        data = ModflowDataset(tmp_path)
+        _install_cheap_evaluations(monkeypatch)
+        calls, _ = _install_interrupting_search(monkeypatch)
+        specific_yield = np.asarray([0.1, 0.25, 0.2, 0.3, 0.05, 0.15])
+        settings = _checkpoint_overrides(
+            init=np.column_stack([RESUMABLE_INIT, specific_yield]),
+            bounds={SPECIFIC_YIELD: (0.05, 0.3)},
+            fixed={"x": 0.5, KH: 0.2},
+        )
+        with pytest.raises(KeyboardInterrupt):
+            data.calibrate(**settings)
+        checkpoint = json.loads((data.run_dir / "population.json").read_text(encoding="utf-8"))
+        assert checkpoint["free_parameters"][-1] == SPECIFIC_YIELD
+
+        # Every record of the first attempt carries the MODFLOW names, which the
+        # resume must accept as the parameters of its decision space.
+        result = data.calibrate(**{**settings, "resume": True})
+
+        assert "x0" not in calls[1]
+        assert calls[1]["maxiter"] == 2
+        assert result.generations == 3
+        assert list(result.best_parameters) == [*CALIBRATION_PARAMETERS, SPECIFIC_YIELD, KH]
+        rows = read_evaluations(result.evaluations_csv)
+        assert {row["id"] for row in rows} == _evaluation_ids(data.run_dir)
+        position = EVALUATION_COLUMNS.index("x") + 1
+        assert list(rows[0]) == [
+            *EVALUATION_COLUMNS[:position],
+            SPECIFIC_YIELD,
+            KH,
+            *EVALUATION_COLUMNS[position:],
+        ]
+        assert all(row[SPECIFIC_YIELD] for row in rows)
+        assert {row[KH] for row in rows} == {repr(0.2)}
+        table = result.run_dir / "config-calibrated-kh1.tbl"
+        document = json.loads(result.calibrated_config.read_text(encoding="utf-8"))
+        layer = document["MODFLOW"]["layers"][0]
+        assert layer["specific_yield"] == pytest.approx(result.best_parameters[SPECIFIC_YIELD])
+        assert Path(layer["horizontal_conductivity"]["table"]) == table
+        assert table.read_text(encoding="utf8").split() == ["1", "0.5", "2", "0.2"]
