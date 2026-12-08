@@ -782,6 +782,7 @@ def _calibrate(
     evaluations_csv = run_directory / EVALUATIONS_CSV
     result_json = run_directory / RESULT_JSON
     calibrated_config = run_directory / f"{config_file.stem}-calibrated.json"
+    calibrated_tables = _calibrated_tables(calibrated_config, space)
     stations_csv = run_directory / STATIONS_CSV
     best_series = run_directory / f"best_{settings.variable}.csv"
 
@@ -794,6 +795,7 @@ def _calibrate(
         evaluations_csv,
         result_json,
         calibrated_config,
+        *calibrated_tables,
         stations_csv,
         best_series,
     ):
@@ -820,6 +822,7 @@ def _calibrate(
         evaluations_csv,
         result_json,
         calibrated_config,
+        *calibrated_tables,
         stations_csv,
         best_series,
     ):
@@ -855,8 +858,10 @@ def _calibrate(
             raise CalibrationError(f"Cannot resume calibration: {error}") from error
         previous = _record_paths(evaluations_dir)
         discarded_probes.update(checkpoint.discarded_probes)
+        # The records carry the parameters of the search that wrote them; a
+        # resume whose MODFLOW names differ is refused by the settings check.
         previous_records = _verified_records(
-            previous, checkpoint, digests, {*CALIBRATION_PARAMETERS, *space.modflow_names}
+            previous, checkpoint, digests, _recorded_parameters(checkpoint.settings)
         )
         if settings.polish:
             # An interrupted polishing probe has no acceptance decision on disk.
@@ -2097,6 +2102,24 @@ def _valid_resume_record(
     return True
 
 
+def _recorded_parameters(saved: dict[str, Any]) -> set[str]:
+    """Return the parameters a completed record of a checkpointed search carries.
+
+    They are the nine calibration parameters and the MODFLOW parameters the
+    search bounded or fixed, read from the settings of its checkpoint.
+    """
+    names = set(CALIBRATION_PARAMETERS)
+    for key in ("bounds", "fixed"):
+        entries = saved.get(key)
+        if isinstance(entries, dict):
+            names.update(
+                name
+                for name in entries
+                if isinstance(name, str) and name.startswith(MODFLOW_PREFIX)
+            )
+    return names
+
+
 def _verified_records(
     paths: set[Path],
     checkpoint: PopulationCheckpoint,
@@ -2256,6 +2279,22 @@ def _write_calibrated_config(
 def _calibrated_table(calibrated_config: Path, layer: int) -> Path:
     """Return where :func:`_write_calibrated_config` writes the conductivity table of a layer."""
     return calibrated_config.parent / f"{calibrated_config.stem}-kh{layer}.tbl"
+
+
+def _calibrated_tables(calibrated_config: Path, space: DecisionSpace) -> list[Path]:
+    """Return the conductivity tables the calibrated configuration of a search writes.
+
+    A layer has one when the search bounds or fixes a class of its conductivity,
+    a name of the form ``modflow.layers.<n>.kh.<class>``.
+    """
+    layers = sorted(
+        {
+            int(parts[2])
+            for parts in (name.split(".") for name in space.modflow_names)
+            if parts[1] == "layers" and parts[3] == "kh"
+        }
+    )
+    return [_calibrated_table(calibrated_config, layer) for layer in layers]
 
 
 def _check_calibrated_tables(calibrated_config: Path, settings: ModflowSettings) -> None:

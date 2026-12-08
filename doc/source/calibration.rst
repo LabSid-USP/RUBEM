@@ -945,8 +945,8 @@ model inputs. You may move the run directory and the two input files. RUBEM
 checks the SHA-256 hashes of the configuration and observations. Every
 calibration hashes both files before and after reading them, and stops before
 the search if either one changed in between. Make sure all
-paths in the configuration still resolve to the same rasters and other model
-data. RUBEM does not hash those files.
+paths in the configuration still resolve to the same rasters, MODFLOW
+conductivity tables and other model data. RUBEM does not hash those files.
 
 Repeat the original search options. You can change ``--temp-dir``, ``--workers`` and the total
 generation target, ``--maxiter``. Omitting the target or seed reuses the saved

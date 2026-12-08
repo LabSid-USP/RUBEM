@@ -1,5 +1,6 @@
 """The MODFLOW parameters a calibration may search: catalog, domain and document patching."""
 
+import errno
 import json
 import pickle
 import subprocess
@@ -339,6 +340,28 @@ class TestApply:
             line.split() for line in (tmp_path / "kh_layer1.tbl").read_text("utf8").splitlines()
         ]
         assert rows == [["01", "0.75"], ["[3,5]", "0.2"], ["1", "9"]]
+
+    @pytest.mark.unit
+    def test_a_failed_write_keeps_the_previous_table_whole(self, two_layers, tmp_path, monkeypatch):
+        found = catalog(ModflowSettings.model_validate(two_layers))
+        table_dir = tmp_path / "calibration"
+        table_dir.mkdir()
+        found.apply(document_of(two_layers), {"modflow.layers.1.kh.2": 0.25}, table_dir)
+        written = table_dir / "kh_layer1.tbl"
+        previous = written.read_bytes()
+        write_text = Path.write_text
+
+        def cut_short(self, data, *args, **kwargs):
+            # A full disk stops the table after its first bytes.
+            write_text(self, data[:3], *args, **kwargs)
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(Path, "write_text", cut_short)
+        with pytest.raises(OSError, match="No space left"):
+            found.apply(document_of(two_layers), {"modflow.layers.1.kh.2": 0.5}, table_dir)
+
+        assert written.read_bytes() == previous
+        assert list(table_dir.iterdir()) == [written]
 
     @pytest.mark.unit
     def test_the_table_name_can_be_chosen(self, two_layers, tmp_path):

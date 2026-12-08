@@ -2593,6 +2593,24 @@ class TestModflowRefusals:
         assert no_pool == []
 
     @pytest.mark.unit
+    def test_a_directory_where_a_calibrated_table_goes_is_refused_before_the_search(
+        self, modflow_dataset, no_pool
+    ):
+        run_dir = modflow_dataset.tmp_run_dir("table-directory")
+        (run_dir / "config-calibrated-kh1.tbl").mkdir(parents=True)
+
+        with pytest.raises(CalibrationError, match="cannot be used as a directory"):
+            calibrate(
+                modflow_dataset.config_file,
+                modflow_dataset.observed,
+                run_dir,
+                modflow_dataset.settings(fixed={KH: 0.2}),
+            )
+
+        assert not (run_dir / "provenance.json").exists()
+        assert no_pool == []
+
+    @pytest.mark.unit
     def test_the_search_starts_from_the_modflow_values_of_the_configuration(
         self, modflow_dataset, broken_search
     ):
@@ -3720,21 +3738,42 @@ class TestPopulationCheckpoint:
             assert _evaluation_ids(directory) == records
 
 
+def _interrupted_modflow_search(tmp_path, monkeypatch):
+    """One generation of a search of the specific yield, saved as ``population.json``.
+
+    The model is replaced by the cheap objective of the resume tests; the
+    header of ``evaluations.csv`` is recorded before every evaluation, so that
+    each checkpoint of the table the search wrote can be checked.
+    """
+    data = ModflowDataset(tmp_path)
+    _install_cheap_evaluations(monkeypatch)
+    cheap = runner.evaluate
+    headers = []
+
+    def evaluate(vector, *, context):
+        table = Path(context.evaluations_dir).parent / "evaluations.csv"
+        with table.open(encoding="utf-8", newline="") as stream:
+            headers.append(next(csv.reader(stream)))
+        return cheap(vector, context=context)
+
+    monkeypatch.setattr(runner, "evaluate", evaluate)
+    calls, _ = _install_interrupting_search(monkeypatch)
+    specific_yield = np.asarray([0.1, 0.25, 0.2, 0.3, 0.05, 0.15])
+    settings = _checkpoint_overrides(
+        init=np.column_stack([RESUMABLE_INIT, specific_yield]),
+        bounds={SPECIFIC_YIELD: (0.05, 0.3)},
+        fixed={"x": 0.5, KH: 0.2},
+    )
+    with pytest.raises(KeyboardInterrupt):
+        data.calibrate(**settings)
+    return data, settings, calls, headers
+
+
 @needs_mf2005
 class TestModflowResume:
     @pytest.mark.unit
     def test_an_interrupted_search_of_a_modflow_parameter_resumes(self, tmp_path, monkeypatch):
-        data = ModflowDataset(tmp_path)
-        _install_cheap_evaluations(monkeypatch)
-        calls, _ = _install_interrupting_search(monkeypatch)
-        specific_yield = np.asarray([0.1, 0.25, 0.2, 0.3, 0.05, 0.15])
-        settings = _checkpoint_overrides(
-            init=np.column_stack([RESUMABLE_INIT, specific_yield]),
-            bounds={SPECIFIC_YIELD: (0.05, 0.3)},
-            fixed={"x": 0.5, KH: 0.2},
-        )
-        with pytest.raises(KeyboardInterrupt):
-            data.calibrate(**settings)
+        data, settings, calls, headers = _interrupted_modflow_search(tmp_path, monkeypatch)
         checkpoint = json.loads((data.run_dir / "population.json").read_text(encoding="utf-8"))
         assert checkpoint["free_parameters"][-1] == SPECIFIC_YIELD
 
@@ -3749,12 +3788,16 @@ class TestModflowResume:
         rows = read_evaluations(result.evaluations_csv)
         assert {row["id"] for row in rows} == _evaluation_ids(data.run_dir)
         position = EVALUATION_COLUMNS.index("x") + 1
-        assert list(rows[0]) == [
+        columns = [
             *EVALUATION_COLUMNS[:position],
             SPECIFIC_YIELD,
             KH,
             *EVALUATION_COLUMNS[position:],
         ]
+        # The table each generation checkpoints keeps the MODFLOW columns too.
+        assert len(headers) > len(checkpoint["members"])
+        assert all(header == columns for header in headers)
+        assert list(rows[0]) == columns
         assert all(row[SPECIFIC_YIELD] for row in rows)
         assert {row[KH] for row in rows} == {repr(0.2)}
         table = result.run_dir / "config-calibrated-kh1.tbl"
@@ -3763,3 +3806,12 @@ class TestModflowResume:
         assert layer["specific_yield"] == pytest.approx(result.best_parameters[SPECIFIC_YIELD])
         assert Path(layer["horizontal_conductivity"]["table"]) == table
         assert table.read_text(encoding="utf8").split() == ["1", "0.5", "2", "0.2"]
+
+    @pytest.mark.unit
+    def test_a_resume_that_drops_a_modflow_fix_names_the_changed_setting(
+        self, tmp_path, monkeypatch
+    ):
+        data, settings, _, _ = _interrupted_modflow_search(tmp_path, monkeypatch)
+
+        with pytest.raises(CalibrationError, match="fixed differs from the population checkpoint"):
+            data.calibrate(**{**settings, "fixed": {"x": 0.5}, "resume": True})

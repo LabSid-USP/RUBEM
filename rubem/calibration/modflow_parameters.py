@@ -27,6 +27,7 @@ processes, and this module imports no native library.
 
 import math
 import struct
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -227,7 +228,13 @@ def _write_table(path: Path, rows: list[tuple[str, float]], replaced: Mapping[st
         if canonical in pending:
             value = pending.pop(canonical)
         lines.append(f"{key} {_number(value)}\n")
-    path.write_text("".join(lines), encoding="utf8")
+    # The table replaces its destination in one step, as every artifact of a
+    # calibration does, so that a failed write never truncates a table a
+    # calibrated configuration already points at.
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=f".{path.name}-") as directory:
+        staged = Path(directory) / path.name
+        staged.write_text("".join(lines), encoding="utf8")
+        staged.replace(path)
 
 
 def _number(value: float) -> str:
