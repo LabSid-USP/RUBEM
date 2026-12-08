@@ -3815,3 +3815,41 @@ class TestModflowResume:
 
         with pytest.raises(CalibrationError, match="fixed differs from the population checkpoint"):
             data.calibrate(**{**settings, "fixed": {"x": 0.5}, "resume": True})
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("damage", ["missing_fixed_kh", "unexpected_river"])
+    def test_a_late_record_of_other_modflow_parameters_is_refused(
+        self, tmp_path, monkeypatch, damage
+    ):
+        data, settings, calls, _ = _interrupted_modflow_search(tmp_path, monkeypatch)
+        records = data.run_dir / "evaluations"
+        late = json.loads(next(records.glob("*.json")).read_bytes())
+        assert late["error"] is None
+        late["id"] = "late"
+        # A successful record carries exactly the parameters the search recorded.
+        if damage == "missing_fixed_kh":
+            del late["parameters"][KH]
+        else:
+            late["parameters"]["modflow.river.1.conductance"] = 0.3
+        (records / "late.json").write_text(json.dumps(late), encoding="utf-8")
+
+        with pytest.raises(CalibrationError, match="incomplete evaluation record"):
+            data.calibrate(**{**settings, "resume": True})
+        assert len(calls) == 1
+
+
+class TestRecordedParameters:
+    @pytest.mark.unit
+    def test_the_modflow_parameters_a_search_bounded_or_fixed_are_recorded(self):
+        saved = {"bounds": {SPECIFIC_YIELD: [0.05, 0.3], "rcd": [1, 5]}, "fixed": {KH: 0.2}}
+
+        assert runner._recorded_parameters(saved) == {
+            *CALIBRATION_PARAMETERS,
+            SPECIFIC_YIELD,
+            KH,
+        }
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("saved", [{}, {"bounds": None, "fixed": [KH]}])
+    def test_a_checkpoint_without_modflow_settings_records_the_nine_parameters(self, saved):
+        assert runner._recorded_parameters(saved) == set(CALIBRATION_PARAMETERS)
