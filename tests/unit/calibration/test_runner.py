@@ -53,7 +53,13 @@ from rubem.configuration.model_configuration_file_v1 import (
     ModelConfigurationFileV1,
 )
 from tests.helpers.config import REPO_ROOT
-from tests.helpers.synthetic import write_synthetic_dataset
+from tests.helpers.synthetic import (
+    MODFLOW_HEAD,
+    MODFLOW_KH_TABLE,
+    write_grid_map,
+    write_modflow_inputs,
+    write_synthetic_dataset,
+)
 
 # SciPy is the optional ``rubem[calibration]`` extra, and an environment
 # without it (the frozen one of the byte-exact job, for instance) still
@@ -724,7 +730,7 @@ class TestProgress:
     ):
         table = tmp_path / "evaluations.csv"
         completed = {"id": "completed", "objective": 1.0}
-        runner._write_evaluations_csv(table, [completed])
+        runner._write_evaluations_csv(table, [completed], EVALUATION_COLUMNS)
         previous = table.read_bytes()
 
         evaluations = tmp_path / "evaluations"
@@ -771,10 +777,10 @@ class TestProgress:
 
         monkeypatch.setattr(os, "fsync", sync)
         if directory_error != errno.EIO:
-            runner._write_evaluations_csv(table, [])
+            runner._write_evaluations_csv(table, [], EVALUATION_COLUMNS)
         else:
             with pytest.raises(OSError) as caught:
-                runner._write_evaluations_csv(table, [])
+                runner._write_evaluations_csv(table, [], EVALUATION_COLUMNS)
             assert caught.value.errno == directory_error
         assert synced == ["file", "directory"]
 
@@ -792,7 +798,7 @@ class TestProgress:
             return original_open(path, flags, *args, **kwargs)
 
         monkeypatch.setattr(os, "open", open_fd)
-        runner._write_evaluations_csv(table, [{"id": "published"}])
+        runner._write_evaluations_csv(table, [{"id": "published"}], EVALUATION_COLUMNS)
         assert [row["id"] for row in read_evaluations(table)] == ["published"]
 
     @pytest.mark.unit
@@ -1949,8 +1955,12 @@ class TestStationSelection:
         assert "the station(s) 1" in caplog.text
 
 
-def _record_then_raise(error, *, generation=0, failed_only=False):
-    """Simulate a search failure after workers have published their records."""
+def _record_then_raise(error, *, generation=0, failed_only=False, modflow=None):
+    """Simulate a search failure after workers have published their records.
+
+    ``modflow`` holds the values of the MODFLOW parameters the search bounds, in
+    the order of the decision vector, which follow the eight of :data:`INIT`.
+    """
 
     def stub(function, search_bounds, **kwargs):
         context = function.keywords["context"]
@@ -1959,7 +1969,7 @@ def _record_then_raise(error, *, generation=0, failed_only=False):
             "id": "deadbeef",
             "pid": 4321,
             "started_at": "2000-01-01T00:00:00+00:00",
-            "parameters": context.space.to_parameters(INIT[1]),
+            "parameters": context.space.to_parameters([*INIT[1], *(modflow or {}).values()]),
             "nse": 0.25,
             "station_nse": {"1": 0.25},
             "station_metrics": {"1": {"pairs": 3, "nse": 0.25}},
@@ -2225,6 +2235,14 @@ class TestInterruptedSearch:
         assert all(Path(path).is_file() for path in summary["artifacts"].values())
         assert not (dataset.run_dir / "best_arn.csv").exists()
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize("function", ["_checkpoint_evaluations", "_write_evaluations_csv"])
+    def test_the_columns_of_the_table_are_always_given(self, function):
+        # A default would silently fall back to the nine parameters and drop the
+        # MODFLOW columns of the one path that forgot to pass them.
+        parameter = inspect.signature(getattr(runner, function)).parameters["columns"]
+        assert parameter.default is inspect.Parameter.empty
+
 
 class TestProgressReporting:
     @pytest.mark.unit
@@ -2307,6 +2325,521 @@ class TestStationsOfTheObjective:
                 dataset.calibrate(stations=("1", "7"))
 
         assert "does not have (7)" in caplog.text
+
+
+SPECIFIC_YIELD = "modflow.layers.1.specific_yield"
+KH = "modflow.layers.1.kh.2"
+
+needs_mf2005 = pytest.mark.skipif(
+    _deps.resolve_mf2005() is None, reason="the MODFLOW-2005 executable is not installed"
+)
+
+
+class ModflowDataset(Dataset):
+    """The synthetic dataset coupled to MODFLOW, and a series another candidate wrote.
+
+    The configuration under calibration has the specific yield 0.15 and the
+    class 2 conductivity 0.1 of :func:`write_modflow_inputs`; the observed
+    series is what the same configuration writes with ``truth`` instead, so a
+    search that finds the observations has to move the MODFLOW values.
+
+    The river stage lies below the initial head, so the aquifer drains into the
+    river and the baseflow, hence ``arn``, depends on the specific yield (with
+    the stage of :func:`write_modflow_inputs` above the heads the river only
+    loses water and the baseflow is zero whatever the MODFLOW values). The
+    default time discretization is one time step per stress period; ``dis``
+    can exercise a calibration with several substeps per period.
+
+    :param dis: The ``dis`` object of the section, when not the default.
+    """
+
+    def __init__(self, tmp_path, truth=None, dis=None):
+        self.config = write_synthetic_dataset(str(tmp_path), timesteps=TIMESTEPS)
+        section = write_modflow_inputs(self.config)
+        if dis is not None:
+            section["dis"] = dis
+        river = section["river"]["entries"][0]
+        directory = Path(section["top"]).parent
+        river["stage"] = write_grid_map(directory / "drained_stage.map", MODFLOW_HEAD - 5.0)
+        river["bottom"] = write_grid_map(directory / "drained_bottom.map", MODFLOW_HEAD - 8.0)
+        self.config["MODFLOW"] = section
+        self.config_file = tmp_path / "config.json"
+        self.config_file.write_text(json.dumps(self.config), encoding="utf8")
+        self.truth = truth or {}
+        observed_config = json.loads(json.dumps(self.config))
+        layer = observed_config["MODFLOW"]["layers"][0]
+        if SPECIFIC_YIELD in self.truth:
+            layer["specific_yield"] = self.truth[SPECIFIC_YIELD]
+        if KH in self.truth:
+            table = tmp_path / "kh_truth.tbl"
+            table.write_text(f"1 {MODFLOW_KH_TABLE[1]}\n2 {self.truth[KH]}\n", encoding="utf8")
+            layer["horizontal_conductivity"]["table"] = str(table)
+        written = Model.from_config(observed_config).run().time_series["arn"][0]
+        self.observed = tmp_path / "observed.csv"
+        shutil.copyfile(written, self.observed)
+        self.run_dir = tmp_path / "calibration"
+        self.temp_dir = tmp_path / "temp"
+        self.parameters = ModelConfiguration(
+            self.config, validate_input=False
+        ).calibration_parameters.model_dump()
+
+    def tmp_run_dir(self, name):
+        """A fresh run directory, for the tests that share one dataset."""
+        return self.run_dir.parent / f"calibration-{name}"
+
+    def init(self, columns):
+        """``INIT`` widened by one column per MODFLOW name, with one member at the truth.
+
+        The second member is the configuration's own eight free parameters with
+        the MODFLOW values of the observations, so the global optimum is in the
+        initial population and the search is deterministic.
+
+        :param columns: The five values of each MODFLOW name, in the order of
+            the decision vector.
+        """
+        rows = [
+            [*row, *(values[member] for values in columns.values())]
+            for member, row in enumerate(INIT.tolist())
+        ]
+        rows[1] = [
+            *parameters_to_vector(self.parameters).tolist(),
+            *(self.truth.get(name, values[1]) for name, values in columns.items()),
+        ]
+        return np.asarray(rows, dtype=np.float64)
+
+
+@pytest.fixture(scope="class")
+def calibrated_modflow(tmp_path_factory):
+    """One search of the specific yield of layer 1, with one class conductivity pinned.
+
+    The conductivity of a class barely moves ``arn`` on this grid (the sixth
+    significant digit), so it is fixed at the value of the observations rather
+    than searched; the fixed value still goes through every evaluation and into
+    the calibrated configuration.
+    """
+    data = ModflowDataset(
+        tmp_path_factory.mktemp("calibration-modflow"), truth={SPECIFIC_YIELD: 0.25, KH: 0.2}
+    )
+    result = data.calibrate(
+        bounds={SPECIFIC_YIELD: (0.05, 0.3)},
+        fixed={KH: 0.2},
+        init=data.init({SPECIFIC_YIELD: (0.1, 0.25, 0.2, 0.3, 0.05)}),
+    )
+    return data, result
+
+
+@needs_mf2005
+class TestModflowCalibration:
+    @pytest.mark.unit
+    def test_the_modflow_values_of_the_observations_are_found(self, calibrated_modflow):
+        data, result = calibrated_modflow
+
+        assert result.best_nse == pytest.approx(1.0, abs=1e-9)
+        assert result.best_parameters == pytest.approx(
+            {**data.parameters, SPECIFIC_YIELD: 0.25, KH: 0.2}, abs=1e-12
+        )
+        assert list(result.best_parameters) == [*CALIBRATION_PARAMETERS, SPECIFIC_YIELD, KH]
+
+    @pytest.mark.unit
+    def test_the_modflow_names_are_columns_of_the_table(self, calibrated_modflow):
+        _, result = calibrated_modflow
+        rows = read_evaluations(result.evaluations_csv)
+        columns = list(EVALUATION_COLUMNS)
+        columns[columns.index("x") + 1 : columns.index("x") + 1] = [SPECIFIC_YIELD, KH]
+
+        assert list(rows[0]) == columns
+        assert [row["error"] for row in rows if row["error"]] == []
+        assert all(row[SPECIFIC_YIELD] for row in rows)
+        assert len({row[SPECIFIC_YIELD] for row in rows}) > 1
+        assert {row[KH] for row in rows} == {"0.2"}
+
+    @pytest.mark.unit
+    def test_the_series_of_the_best_candidate_is_the_one_of_its_modflow_values(
+        self, calibrated_modflow
+    ):
+        _, result = calibrated_modflow
+
+        # The best candidate reproduces the observations only when it is run
+        # again with its own MODFLOW values, not the ones of the configuration.
+        rows = read_station_table(result.best_series)
+        assert rows
+        for row in rows:
+            for station in ("1", "2"):
+                assert float(row[f"simulated_{station}"]) == pytest.approx(
+                    float(row[f"observed_{station}"]), rel=1e-9, abs=1e-12
+                )
+
+    @pytest.mark.unit
+    def test_the_summary_lists_the_modflow_parameters(self, calibrated_modflow):
+        _, result = calibrated_modflow
+        summary = json.loads(result.result_json.read_text(encoding="utf-8"))
+
+        assert summary["best_parameters"][SPECIFIC_YIELD] == pytest.approx(0.25)
+        assert summary["best_parameters"][KH] == pytest.approx(0.2)
+        assert summary["settings"]["bounds"][SPECIFIC_YIELD] == [0.05, 0.3]
+        assert summary["settings"]["fixed"] == {KH: 0.2}
+
+    @pytest.mark.unit
+    def test_the_calibrated_configuration_carries_the_modflow_values(self, calibrated_modflow):
+        data, result = calibrated_modflow
+        table = result.run_dir / "config-calibrated-kh1.tbl"
+
+        document = json.loads(result.calibrated_config.read_text(encoding="utf-8"))
+        layer = document["MODFLOW"]["layers"][0]
+
+        assert layer["specific_yield"] == pytest.approx(0.25)
+        assert Path(layer["horizontal_conductivity"]["table"]) == table
+        assert table.read_text(encoding="utf8").split() == ["1", "0.5", "2", "0.2"]
+        # The configured table is left as it was.
+        configured = Path(data.config["MODFLOW"]["layers"][0]["horizontal_conductivity"]["table"])
+        assert configured.read_text(encoding="utf8").split() == ["1", "0.5", "2", "0.1"]
+        configuration = ModelConfiguration(result.calibrated_config, validate_input=False)
+        assert configuration.modflow.layers[0].specific_yield == pytest.approx(0.25)
+
+    @pytest.mark.unit
+    def test_no_modflow_directory_or_table_is_left_in_the_temporary_directory(
+        self, calibrated_modflow
+    ):
+        data, _ = calibrated_modflow
+
+        assert list(data.temp_dir.iterdir()) == []
+
+
+@pytest.fixture(scope="class")
+def calibrated_modflow_without_names(tmp_path_factory):
+    """A coupled configuration calibrated on the nine parameters only."""
+    data = ModflowDataset(tmp_path_factory.mktemp("calibration-modflow-nine"))
+    return data, data.calibrate()
+
+
+@needs_mf2005
+class TestModflowConfigurationWithoutModflowNames:
+    @pytest.mark.unit
+    def test_the_table_has_the_columns_of_today(self, calibrated_modflow_without_names):
+        _, result = calibrated_modflow_without_names
+        rows = read_evaluations(result.evaluations_csv)
+
+        assert list(rows[0]) == list(EVALUATION_COLUMNS)
+        assert [row["error"] for row in rows if row["error"]] == []
+
+    @pytest.mark.unit
+    def test_every_evaluation_runs_the_coupled_model(self, calibrated_modflow_without_names):
+        data, result = calibrated_modflow_without_names
+
+        # The observations are the coupled run of the configuration, so only a
+        # coupled evaluation of the configuration reproduces them.
+        assert result.best_nse == pytest.approx(1.0, abs=1e-9)
+        assert list(result.best_parameters) == list(CALIBRATION_PARAMETERS)
+        document = json.loads(result.calibrated_config.read_text(encoding="utf-8"))
+        assert document["MODFLOW"] == json.loads(
+            json.dumps(ModelConfiguration(data.config_file).modflow.model_dump(mode="json"))
+        )
+        assert not list(result.run_dir.glob("*.tbl"))
+
+
+@pytest.fixture(scope="class")
+def modflow_dataset(tmp_path_factory):
+    """A coupled dataset for the refusals, which never start a search."""
+    return ModflowDataset(tmp_path_factory.mktemp("modflow-refusals"))
+
+
+@needs_mf2005
+class TestModflowRefusals:
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("bound", "match"),
+        [
+            ({KH: (0.0, 0.5)}, "not a range inside"),
+            ({"modflow.layers.1.specific_storage": (1e-6, 1e-4)}, "calibratable MODFLOW"),
+            ({"modflow.layers.1.kh.9": (0.1, 0.2)}, "modflow.layers.1.kh.1"),
+        ],
+    )
+    def test_a_modflow_bound_the_configuration_cannot_take_is_refused_before_the_search(
+        self, modflow_dataset, no_pool, bound, match
+    ):
+        with pytest.raises(ValueError, match=match):
+            calibrate(
+                modflow_dataset.config_file,
+                modflow_dataset.observed,
+                modflow_dataset.run_dir,
+                modflow_dataset.settings(bounds=bound),
+            )
+
+        assert not modflow_dataset.run_dir.exists()
+        assert no_pool == []
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("efficiency", ["kge", "kge-prime"])
+    def test_a_kge_search_of_both_weights_and_a_modflow_parameter_is_not_polished(
+        self, modflow_dataset, no_pool, efficiency
+    ):
+        # The MODFLOW names defer the check until the configuration is loaded,
+        # where it must still refuse the polish before claiming the run directory.
+        run_dir = modflow_dataset.tmp_run_dir(f"polish-{efficiency}")
+        with pytest.raises(CalibrationError, match="cannot be polished"):
+            calibrate(
+                modflow_dataset.config_file,
+                modflow_dataset.observed,
+                run_dir,
+                modflow_dataset.settings(
+                    efficiency=efficiency,
+                    polish=True,
+                    bounds={SPECIFIC_YIELD: (0.05, 0.3)},
+                    init=modflow_dataset.init({SPECIFIC_YIELD: (0.1, 0.25, 0.2, 0.3, 0.05)}),
+                ),
+            )
+
+        assert not run_dir.exists()
+        assert no_pool == []
+
+    @pytest.mark.unit
+    def test_a_directory_where_a_calibrated_table_goes_is_refused_before_the_search(
+        self, modflow_dataset, no_pool
+    ):
+        run_dir = modflow_dataset.tmp_run_dir("table-directory")
+        (run_dir / "config-calibrated-kh1.tbl").mkdir(parents=True)
+
+        with pytest.raises(CalibrationError, match="cannot be used as a directory"):
+            calibrate(
+                modflow_dataset.config_file,
+                modflow_dataset.observed,
+                run_dir,
+                modflow_dataset.settings(fixed={KH: 0.2}),
+            )
+
+        assert not (run_dir / "provenance.json").exists()
+        assert no_pool == []
+
+    @pytest.mark.unit
+    def test_the_search_starts_from_the_modflow_values_of_the_configuration(
+        self, modflow_dataset, broken_search
+    ):
+        init = modflow_dataset.init({KH: (0.1, 0.2, 0.3, 0.4, 0.5)})
+        with pytest.raises(RuntimeError, match="the search broke"):
+            calibrate(
+                modflow_dataset.config_file,
+                modflow_dataset.observed,
+                modflow_dataset.tmp_run_dir("start"),
+                modflow_dataset.settings(bounds={KH: (0.05, 0.5)}, init=init),
+            )
+
+        assert broken_search["bounds"][-1] == (0.05, 0.5)
+        assert len(broken_search["bounds"]) == 9
+        assert broken_search["x0"][-1] == pytest.approx(MODFLOW_KH_TABLE[2])
+
+    @pytest.mark.unit
+    def test_the_workers_find_mf2005_on_the_path_they_inherit(
+        self, modflow_dataset, broken_search, monkeypatch
+    ):
+        order = []
+        monkeypatch.setattr(_deps, "ensure_mf2005_on_path", lambda: order.append("path"))
+        built = runner._pool
+
+        def pool(workers):
+            order.append("pool")
+            return built(workers)
+
+        monkeypatch.setattr(runner, "_pool", pool)
+
+        with pytest.raises(RuntimeError, match="the search broke"):
+            calibrate(
+                modflow_dataset.config_file,
+                modflow_dataset.observed,
+                modflow_dataset.tmp_run_dir("path"),
+                modflow_dataset.settings(),
+            )
+
+        assert order == ["path", "pool"]
+
+    @pytest.mark.unit
+    def test_a_conductivity_table_where_the_calibrated_one_goes_is_refused_before_the_search(
+        self, modflow_dataset, tmp_path, no_pool
+    ):
+        run_dir = tmp_path / "calibration"
+        run_dir.mkdir()
+        config = json.loads(json.dumps(modflow_dataset.config))
+        lookup = config["MODFLOW"]["layers"][0]["horizontal_conductivity"]
+        table = run_dir / "config-calibrated-kh1.tbl"
+        shutil.copyfile(lookup["table"], table)
+        lookup["table"] = str(table)
+        config_file = tmp_path / "config.json"
+        config_file.write_text(json.dumps(config), encoding="utf8")
+        before = table.read_bytes()
+        init = modflow_dataset.init({KH: (0.1, 0.2, 0.3, 0.4, 0.5)})
+
+        with pytest.raises(CalibrationError, match="layer 1.*config-calibrated-kh1.tbl"):
+            calibrate(
+                config_file,
+                modflow_dataset.observed,
+                run_dir,
+                modflow_dataset.settings(bounds={KH: (0.05, 0.5)}, init=init),
+            )
+
+        assert table.read_bytes() == before
+        assert [path.name for path in run_dir.iterdir()] == ["config-calibrated-kh1.tbl"]
+        assert no_pool == []
+
+    @pytest.mark.unit
+    def test_an_unreadable_conductivity_table_stops_the_calibration(
+        self, tmp_path, no_pool, caplog
+    ):
+        data = ModflowDataset(tmp_path)
+        table = Path(data.config["MODFLOW"]["layers"][0]["horizontal_conductivity"]["table"])
+        table.write_text("1 0.5\n2 fast\n", encoding="utf8")
+
+        with caplog.at_level(logging.CRITICAL):
+            with pytest.raises(CalibrationError, match="kh1.tbl"):
+                data.calibrate(allow_blocking_problems=True)
+
+        assert no_pool == []
+
+    @pytest.mark.unit
+    def test_a_dead_worker_of_a_coupled_run_keeps_the_resource_advice(
+        self, modflow_dataset, monkeypatch
+    ):
+        monkeypatch.setattr(
+            scipy_optimize,
+            "differential_evolution",
+            _record_then_raise(BrokenProcessPool("A process in the process pool was terminated")),
+        )
+
+        with pytest.raises(CalibrationError, match="memory") as failure:
+            calibrate(
+                modflow_dataset.config_file,
+                modflow_dataset.observed,
+                modflow_dataset.tmp_run_dir("dead"),
+                modflow_dataset.settings(),
+            )
+
+        assert "--workers" in str(failure.value)
+        assert "dis.nstp" not in str(failure.value)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("error", "raised"),
+        [
+            (BrokenProcessPool("A process in the process pool was terminated"), CalibrationError),
+            (KeyboardInterrupt(), KeyboardInterrupt),
+        ],
+        ids=["dead-worker", "interrupted"],
+    )
+    def test_the_table_of_an_ended_search_keeps_the_modflow_columns(
+        self, modflow_dataset, monkeypatch, error, raised
+    ):
+        monkeypatch.setattr(
+            scipy_optimize,
+            "differential_evolution",
+            _record_then_raise(error, modflow={SPECIFIC_YIELD: 0.2}),
+        )
+        run_dir = modflow_dataset.tmp_run_dir(f"ended-{type(error).__name__}")
+
+        with pytest.raises(raised):
+            calibrate(
+                modflow_dataset.config_file,
+                modflow_dataset.observed,
+                run_dir,
+                modflow_dataset.settings(
+                    bounds={SPECIFIC_YIELD: (0.05, 0.3)},
+                    init=modflow_dataset.init({SPECIFIC_YIELD: (0.1, 0.25, 0.2, 0.3, 0.05)}),
+                ),
+            )
+
+        # The table the message points to carries what the evaluations searched.
+        with (run_dir / "evaluations.csv").open(encoding="utf-8", newline="") as table:
+            header = next(csv.reader(table))
+        position = EVALUATION_COLUMNS.index("x") + 1
+        assert header == [
+            *EVALUATION_COLUMNS[:position],
+            SPECIFIC_YIELD,
+            *EVALUATION_COLUMNS[position:],
+        ]
+        rows = {row["id"]: row for row in read_evaluations(run_dir / "evaluations.csv")}
+        assert rows["deadbeef"][SPECIFIC_YIELD] == repr(0.2)
+        assert all(row[SPECIFIC_YIELD] for row in rows.values())
+
+
+@needs_mf2005
+class TestModflowTimeSteps:
+    @pytest.mark.unit
+    @pytest.mark.parametrize("nstp", [1, 5])
+    def test_time_steps_per_period_do_not_require_a_worker_death_warning(
+        self, tmp_path, broken_search, caplog, nstp
+    ):
+        data = ModflowDataset(tmp_path, dis={"nstp": nstp})
+
+        with caplog.at_level(logging.WARNING, logger="rubem.calibration.runner"):
+            with pytest.raises(RuntimeError, match="the search broke"):
+                data.calibrate()
+
+        assert not [record for record in caplog.records if "dis.nstp" in record.getMessage()]
+
+    @pytest.mark.unit
+    def test_non_convergent_substeps_are_recorded_for_every_candidate(self, tmp_path):
+        data = ModflowDataset(tmp_path, dis={"nstp": 5})
+        data.config["MODFLOW"]["solver"] = {
+            "mxiter": 1,
+            "iter1": 1,
+            "hclose": 1e-12,
+            "rclose": 1e-12,
+        }
+        data.config_file.write_text(json.dumps(data.config), encoding="utf8")
+
+        with pytest.raises(CalibrationError, match="Every evaluation of the calibration failed"):
+            data.calibrate(maxiter=0, workers=1)
+
+        rows = read_evaluations(data.run_dir / "evaluations.csv")
+        assert len(rows) == len(INIT)
+        assert all("MODFLOW did not converge" in row["error"] for row in rows)
+        assert all(row["nse"] == "" for row in rows)
+
+
+class TestModflowNamesWithoutModflow:
+    @pytest.mark.unit
+    def test_a_modflow_name_is_refused_when_the_configuration_does_not_enable_it(
+        self, dataset, no_pool
+    ):
+        with pytest.raises(ValueError, match="does not enable MODFLOW"):
+            dataset.calibrate(bounds={SPECIFIC_YIELD: (0.05, 0.3)})
+
+        assert not dataset.run_dir.exists()
+        assert no_pool == []
+
+    @pytest.mark.unit
+    def test_a_run_without_modflow_leaves_the_path_alone(self, dataset, broken_search, monkeypatch):
+        calls = []
+        monkeypatch.setattr(_deps, "ensure_mf2005_on_path", lambda: calls.append("path"))
+
+        with pytest.raises(RuntimeError, match="the search broke"):
+            dataset.calibrate()
+
+        assert calls == []
+
+    @pytest.mark.unit
+    def test_the_message_of_a_dead_worker_is_the_one_of_today(self, dataset, monkeypatch):
+        monkeypatch.setattr(
+            scipy_optimize,
+            "differential_evolution",
+            _record_then_raise(BrokenProcessPool("A process in the process pool was terminated")),
+        )
+
+        with pytest.raises(CalibrationError) as failure:
+            dataset.calibrate()
+
+        assert "dis.nstp" not in str(failure.value)
+
+
+class TestRecordOrder:
+    @pytest.mark.unit
+    def test_the_modflow_values_order_candidates_that_share_the_nine_parameters(self):
+        nine = dict.fromkeys(CALIBRATION_PARAMETERS, 0.5)
+        records = [
+            {"id": "a", "parameters": {**nine, SPECIFIC_YIELD: 0.3}},
+            {"id": "b", "parameters": {**nine, SPECIFIC_YIELD: 0.1}},
+        ]
+
+        ordered = sorted(records, key=runner._record_order)
+
+        assert [record["id"] for record in ordered] == ["b", "a"]
 
 
 class TestUndefinedStations:
@@ -3203,3 +3736,120 @@ class TestPopulationCheckpoint:
         assert (directory / "provenance.json").read_bytes() == provenance
         if case not in ("records", "checkpoint"):
             assert _evaluation_ids(directory) == records
+
+
+def _interrupted_modflow_search(tmp_path, monkeypatch):
+    """One generation of a search of the specific yield, saved as ``population.json``.
+
+    The model is replaced by the cheap objective of the resume tests; the
+    header of ``evaluations.csv`` is recorded before every evaluation, so that
+    each checkpoint of the table the search wrote can be checked.
+    """
+    data = ModflowDataset(tmp_path)
+    _install_cheap_evaluations(monkeypatch)
+    cheap = runner.evaluate
+    headers = []
+
+    def evaluate(vector, *, context):
+        table = Path(context.evaluations_dir).parent / "evaluations.csv"
+        with table.open(encoding="utf-8", newline="") as stream:
+            headers.append(next(csv.reader(stream)))
+        return cheap(vector, context=context)
+
+    monkeypatch.setattr(runner, "evaluate", evaluate)
+    calls, _ = _install_interrupting_search(monkeypatch)
+    specific_yield = np.asarray([0.1, 0.25, 0.2, 0.3, 0.05, 0.15])
+    settings = _checkpoint_overrides(
+        init=np.column_stack([RESUMABLE_INIT, specific_yield]),
+        bounds={SPECIFIC_YIELD: (0.05, 0.3)},
+        fixed={"x": 0.5, KH: 0.2},
+    )
+    with pytest.raises(KeyboardInterrupt):
+        data.calibrate(**settings)
+    return data, settings, calls, headers
+
+
+@needs_mf2005
+class TestModflowResume:
+    @pytest.mark.unit
+    def test_an_interrupted_search_of_a_modflow_parameter_resumes(self, tmp_path, monkeypatch):
+        data, settings, calls, headers = _interrupted_modflow_search(tmp_path, monkeypatch)
+        checkpoint = json.loads((data.run_dir / "population.json").read_text(encoding="utf-8"))
+        assert checkpoint["free_parameters"][-1] == SPECIFIC_YIELD
+
+        # Every record of the first attempt carries the MODFLOW names, which the
+        # resume must accept as the parameters of its decision space.
+        result = data.calibrate(**{**settings, "resume": True})
+
+        assert "x0" not in calls[1]
+        assert calls[1]["maxiter"] == 2
+        assert result.generations == 3
+        assert list(result.best_parameters) == [*CALIBRATION_PARAMETERS, SPECIFIC_YIELD, KH]
+        rows = read_evaluations(result.evaluations_csv)
+        assert {row["id"] for row in rows} == _evaluation_ids(data.run_dir)
+        position = EVALUATION_COLUMNS.index("x") + 1
+        columns = [
+            *EVALUATION_COLUMNS[:position],
+            SPECIFIC_YIELD,
+            KH,
+            *EVALUATION_COLUMNS[position:],
+        ]
+        # The table each generation checkpoints keeps the MODFLOW columns too.
+        assert len(headers) > len(checkpoint["members"])
+        assert all(header == columns for header in headers)
+        assert list(rows[0]) == columns
+        assert all(row[SPECIFIC_YIELD] for row in rows)
+        assert {row[KH] for row in rows} == {repr(0.2)}
+        table = result.run_dir / "config-calibrated-kh1.tbl"
+        document = json.loads(result.calibrated_config.read_text(encoding="utf-8"))
+        layer = document["MODFLOW"]["layers"][0]
+        assert layer["specific_yield"] == pytest.approx(result.best_parameters[SPECIFIC_YIELD])
+        assert Path(layer["horizontal_conductivity"]["table"]) == table
+        assert table.read_text(encoding="utf8").split() == ["1", "0.5", "2", "0.2"]
+
+    @pytest.mark.unit
+    def test_a_resume_that_drops_a_modflow_fix_names_the_changed_setting(
+        self, tmp_path, monkeypatch
+    ):
+        data, settings, _, _ = _interrupted_modflow_search(tmp_path, monkeypatch)
+
+        with pytest.raises(CalibrationError, match="fixed differs from the population checkpoint"):
+            data.calibrate(**{**settings, "fixed": {"x": 0.5}, "resume": True})
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("damage", ["missing_fixed_kh", "unexpected_river"])
+    def test_a_late_record_of_other_modflow_parameters_is_refused(
+        self, tmp_path, monkeypatch, damage
+    ):
+        data, settings, calls, _ = _interrupted_modflow_search(tmp_path, monkeypatch)
+        records = data.run_dir / "evaluations"
+        late = json.loads(next(records.glob("*.json")).read_bytes())
+        assert late["error"] is None
+        late["id"] = "late"
+        # A successful record carries exactly the parameters the search recorded.
+        if damage == "missing_fixed_kh":
+            del late["parameters"][KH]
+        else:
+            late["parameters"]["modflow.river.1.conductance"] = 0.3
+        (records / "late.json").write_text(json.dumps(late), encoding="utf-8")
+
+        with pytest.raises(CalibrationError, match="incomplete evaluation record"):
+            data.calibrate(**{**settings, "resume": True})
+        assert len(calls) == 1
+
+
+class TestRecordedParameters:
+    @pytest.mark.unit
+    def test_the_modflow_parameters_a_search_bounded_or_fixed_are_recorded(self):
+        saved = {"bounds": {SPECIFIC_YIELD: [0.05, 0.3], "rcd": [1, 5]}, "fixed": {KH: 0.2}}
+
+        assert runner._recorded_parameters(saved) == {
+            *CALIBRATION_PARAMETERS,
+            SPECIFIC_YIELD,
+            KH,
+        }
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("saved", [{}, {"bounds": None, "fixed": [KH]}])
+    def test_a_checkpoint_without_modflow_settings_records_the_nine_parameters(self, saved):
+        assert runner._recorded_parameters(saved) == set(CALIBRATION_PARAMETERS)

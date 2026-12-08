@@ -73,6 +73,7 @@ from typing import Any
 
 import numpy as np
 
+from .. import _deps
 from .._paths import PathInput, as_path
 from ..configuration._ranges import variable_range
 from ..configuration.model_configuration_file_v1 import (
@@ -80,10 +81,13 @@ from ..configuration.model_configuration_file_v1 import (
     Aggregation,
     ModelConfigurationFileV1,
 )
+from ..configuration.modflow_configuration import ConductivityLookup, ModflowSettings
+from ..validation.lookup_tables import LookupTableError
 from . import Efficiency, InitMethod
 from ._checkpoint import PopulationCheckpoint, file_digest
 from ._provenance import PROVENANCE_LOCK, lock_provenance, write_provenance
 from ._worker import _INADMISSIBLE_ERROR, EvaluationContext, evaluate, simulate_best
+from .modflow_parameters import MODFLOW_PREFIX, ModflowCatalog, catalog
 from .objective import (
     INADMISSIBLE_OBJECTIVE,
     Series,
@@ -131,7 +135,8 @@ EVALUATION_COLUMNS = (
     "elapsed_seconds",
     "error",
 )
-"""The columns of ``evaluations.csv``, one row per evaluation."""
+"""The columns of ``evaluations.csv``, one row per evaluation, when the run
+calibrates no MODFLOW parameter; the MODFLOW parameters of a run follow ``x``."""
 
 OBSERVED_COLUMNS = (
     "station",
@@ -311,7 +316,8 @@ class CalibrationResult:
     """What a finished calibration found and where it wrote it.
 
     :param best_parameters: The nine calibration parameters of the best
-        candidate, the derived ``w_3`` included.
+        candidate, the derived ``w_3`` included, followed by the MODFLOW
+        parameters the run searched or fixed.
     :type best_parameters: dict[str, float]
 
     :param best_nse: The mean Nash-Sutcliffe efficiency of the best candidate,
@@ -444,6 +450,9 @@ class _Progress:
     efficiency_history: deque[float] = field(default_factory=deque)
     late: set[str] = field(default_factory=set)
     efficiency: str = "nse"
+    # The calibration passes the columns of its decision space, which hold its
+    # MODFLOW parameters; the default is the table of a search without them.
+    columns: tuple[str, ...] = EVALUATION_COLUMNS
 
     def _collect_records(self) -> set[Path]:
         """Cache readable records and return the paths first seen in this batch."""
@@ -505,7 +514,10 @@ class _Progress:
         self.generations = self.resumed_from + int(intermediate_result.nit)
         errors, first = self._batch_failures(self.batch_size)
         _checkpoint_evaluations(
-            self.evaluations_csv, sorted(self.records.values(), key=_record_order), self.efficiency
+            self.evaluations_csv,
+            sorted(self.records.values(), key=_record_order),
+            self.columns,
+            self.efficiency,
         )
         value = float(intermediate_result.fun)
         best = _best_efficiency(value, self.efficiency)
@@ -607,7 +619,8 @@ def calibrate(
         cannot be calibrated as asked, if the observed series shares no time
         step or no station with what the configuration will sample, if the
         station selection names none of those stations, if polishing is
-        asked of a KGE search of both weights, if the temporary or
+        asked of a KGE search of both weights, if a conductivity lookup table
+        of the MODFLOW section cannot be read, if the temporary or
         evaluation directory cannot be created, if a worker process
         died before finishing its evaluation, or if every evaluation of the initial
         population or a later generation failed. If the search raises, the runner
@@ -616,7 +629,9 @@ def calibrate(
     :raises ValueError: If the search settings or initial population are invalid,
         the seed is negative, or the decision space is invalid (an unknown or
         derived parameter, a fixed value or an overridden bound outside the
-        range of the application settings, every parameter fixed).
+        range of the application settings, every parameter fixed, a MODFLOW
+        name the configuration does not offer or a MODFLOW bound outside the
+        values of its parameter).
     :raises TypeError: If ``argv`` is a string, or if the seed or the generation
         target is not an integer.
     :raises ImportError: If PCRaster or GDAL are not installed.
@@ -668,28 +683,14 @@ def _calibrate(
         if not math.isfinite(value) or value < 0:
             raise CalibrationError(f"{name} must be finite and non-negative, got {value}.")
     _check_stations(settings.stations)
-    space = decision_space(fixed=settings.fixed, bounds=settings.bounds)
-    _check_search_settings(settings, space)
-    # A search with at most one free weight has no constraint to hand over: the
-    # sum of the weights is then a bound of the decision space, and SciPy takes
-    # a different code path for a constrained search, so the argument is left
-    # out instead of being passed as ``None``.
-    constraint = space.weights_constraint()
-    if settings.polish and settings.efficiency != Efficiency.nse and constraint is not None:
-        # SciPy polishes a constrained search with trust-constr, which raises on the
-        # infinite cost of a failed or inadmissible KGE evaluation. A resume must keep
-        # the free parameters of its checkpoint, so fixing a weight needs a new search.
-        remedy = (
-            "Resume without --polish; to polish, start a new search in an empty run "
-            "directory with w_1 or w_2 fixed by --fix."
-            if settings.resume
-            else "Omit --polish, or fix w_1 or w_2 with --fix."
-        )
-        raise CalibrationError(
-            f"A {settings.efficiency} search of both weights cannot be polished: "
-            "trust-constr, the local search SciPy uses under their constraint, cannot "
-            f"handle the infinite cost of a failed evaluation. {remedy}"
-        )
+    # The MODFLOW names can only be resolved once the configuration says which
+    # parameters its MODFLOW section offers; a search that names none is checked
+    # before the configuration is loaded.
+    names_modflow = any(
+        name.startswith(MODFLOW_PREFIX)
+        for name in (*(settings.fixed or {}), *(settings.bounds or {}))
+    )
+    space = None if names_modflow else _search_space(settings, modflow=None)
 
     config_file = as_path(config_path).absolute()
     # A resume recognizes the inputs by these digests. Each file is hashed before
@@ -704,6 +705,14 @@ def _calibrate(
         allow_blocking_problems=settings.allow_blocking_problems,
     ).configuration
     file_v1 = _as_v1(configuration)
+    modflow = _modflow_catalog(configuration)
+    if space is None:
+        space = _search_space(settings, modflow)
+    # A search with at most one free weight has no constraint to hand over: the
+    # sum of the weights is then a bound of the decision space, and SciPy takes
+    # a different code path for a constrained search, so the argument is left
+    # out instead of being passed as ``None``.
+    constraint = space.weights_constraint()
     _check_sample_locations(configuration, file_v1)
 
     observed_file = as_path(observed_path).absolute()
@@ -773,6 +782,7 @@ def _calibrate(
     evaluations_csv = run_directory / EVALUATIONS_CSV
     result_json = run_directory / RESULT_JSON
     calibrated_config = run_directory / f"{config_file.stem}-calibrated.json"
+    calibrated_tables = _calibrated_tables(calibrated_config, space)
     stations_csv = run_directory / STATIONS_CSV
     best_series = run_directory / f"best_{settings.variable}.csv"
 
@@ -785,6 +795,7 @@ def _calibrate(
         evaluations_csv,
         result_json,
         calibrated_config,
+        *calibrated_tables,
         stations_csv,
         best_series,
     ):
@@ -795,6 +806,8 @@ def _calibrate(
                 f"The calibration artifact {artifact} would overwrite an input file. "
                 "Choose a different run directory."
             )
+    if modflow is not None:
+        _check_calibrated_tables(calibrated_config, configuration.modflow)
     occupied = (
         f"Cannot create {provenance_json}: the file already exists. Choose an empty run directory."
     )
@@ -809,6 +822,7 @@ def _calibrate(
         evaluations_csv,
         result_json,
         calibrated_config,
+        *calibrated_tables,
         stations_csv,
         best_series,
     ):
@@ -844,7 +858,11 @@ def _calibrate(
             raise CalibrationError(f"Cannot resume calibration: {error}") from error
         previous = _record_paths(evaluations_dir)
         discarded_probes.update(checkpoint.discarded_probes)
-        previous_records = _verified_records(previous, checkpoint, digests)
+        # The records carry the parameters of the search that wrote them; a
+        # resume whose MODFLOW names differ is refused by the settings check.
+        previous_records = _verified_records(
+            previous, checkpoint, digests, _recorded_parameters(checkpoint.settings)
+        )
         if settings.polish:
             # An interrupted polishing probe has no acceptance decision on disk.
             discarded_probes.update(digests.keys() - checkpoint.record_digests.keys())
@@ -900,12 +918,14 @@ def _calibrate(
         except FileExistsError as error:
             raise CalibrationError(occupied) from error
     remaining = target - resumed_from
+    columns = _evaluation_columns(space)
     if checkpoint is None:
-        _write_evaluations_csv(evaluations_csv, [], settings.efficiency)
+        _write_evaluations_csv(evaluations_csv, [], columns, settings.efficiency)
     else:
         _checkpoint_evaluations(
             evaluations_csv,
             sorted(previous_records.values(), key=_record_order),
+            columns,
             settings.efficiency,
         )
     if drawn:
@@ -925,6 +945,7 @@ def _calibrate(
         stations=tuple(sorted(selected - ignored)) if ignored else settings.stations,
         efficiency=settings.efficiency,
         attempt=attempt,
+        modflow=modflow,
     )
 
     planned_members = (
@@ -963,7 +984,12 @@ def _calibrate(
         record_digests=digests,
         efficiency=settings.efficiency,
         efficiency_history=deque(checkpoint.efficiency_history if checkpoint else ()),
+        columns=columns,
     )
+    if modflow is not None:
+        # The extension launches mf2005 from PATH, and the spawned workers
+        # inherit the environment of this process.
+        _deps.ensure_mf2005_on_path()
     executor = _pool(workers)
 
     def population_map(function, candidates):
@@ -993,7 +1019,13 @@ def _calibrate(
         "callback": callback,
     }
     if checkpoint is None:
-        arguments["x0"] = _starting_point(space, configuration.calibration_parameters.model_dump())
+        arguments["x0"] = _starting_point(
+            space,
+            {
+                **configuration.calibration_parameters.model_dump(),
+                **(modflow.values if modflow is not None else {}),
+            },
+        )
     if constraint is not None:
         arguments["constraints"] = constraint
 
@@ -1014,7 +1046,7 @@ def _calibrate(
         _write_stations_csv(
             stations_csv, best.get("station_metrics") or {}, settings.stations, ignored
         )
-        _write_calibrated_config(calibrated_config, configuration, file_v1, parameters)
+        _write_calibrated_config(calibrated_config, configuration, file_v1, parameters, modflow)
         summary = {
             "ignored_stations": sorted(ignored),
             "best_parameters": parameters,
@@ -1070,7 +1102,8 @@ def _calibrate(
             discarded_probes.update(callback.late)
             if records:
                 table_complete = (
-                    _checkpoint_evaluations(evaluations_csv, records, settings.efficiency) is None
+                    _checkpoint_evaluations(evaluations_csv, records, columns, settings.efficiency)
+                    is None
                 )
                 location = evaluations_csv if table_complete else evaluations_dir
                 saved = f" The evaluations made so far are in {location}."
@@ -1107,7 +1140,7 @@ def _calibrate(
     before_polish = {path.stem for path in callback.seen}
     records = callback.final_records()
     discarded_probes.update(callback.late)
-    table_error = _checkpoint_evaluations(evaluations_csv, records, settings.efficiency)
+    table_error = _checkpoint_evaluations(evaluations_csv, records, columns, settings.efficiency)
     _report_failures(records)
     infeasible = getattr(optimum, "maxcv", 0) > 0
     winner = None if infeasible else (space.to_parameters(optimum.x), float(optimum.fun))
@@ -1188,6 +1221,7 @@ def _calibrate(
         document=file_v1.to_dict(),
         base_dir=configuration.base_dir,
         parameters=best_parameters,
+        modflow=modflow,
         variable=settings.variable,
         observed=observed,
         spinup_steps=settings.spinup_steps,
@@ -1240,6 +1274,36 @@ def _require_scipy():
     from scipy.optimize import differential_evolution
 
     return differential_evolution
+
+
+def _search_space(settings: CalibrationSettings, modflow: ModflowCatalog | None) -> DecisionSpace:
+    """Return the decision space of the settings, once the search is known to be possible.
+
+    :raises ValueError: If the decision space or the solver settings are invalid.
+    :raises CalibrationError: If polishing is asked of a KGE search of both weights.
+    """
+    space = decision_space(fixed=settings.fixed, bounds=settings.bounds, modflow=modflow)
+    _check_search_settings(settings, space)
+    if (
+        settings.polish
+        and settings.efficiency != Efficiency.nse
+        and space.weights_constraint() is not None
+    ):
+        # SciPy polishes a constrained search with trust-constr, which raises on the
+        # infinite cost of a failed or inadmissible KGE evaluation. A resume must keep
+        # the free parameters of its checkpoint, so fixing a weight needs a new search.
+        remedy = (
+            "Resume without --polish; to polish, start a new search in an empty run "
+            "directory with w_1 or w_2 fixed by --fix."
+            if settings.resume
+            else "Omit --polish, or fix w_1 or w_2 with --fix."
+        )
+        raise CalibrationError(
+            f"A {settings.efficiency} search of both weights cannot be polished: "
+            "trust-constr, the local search SciPy uses under their constraint, cannot "
+            f"handle the infinite cost of a failed evaluation. {remedy}"
+        )
+    return space
 
 
 def _check_search_settings(settings: CalibrationSettings, space: DecisionSpace) -> None:
@@ -1424,10 +1488,12 @@ def _report_decision_space(space: DecisionSpace, stations: tuple[str, ...] | Non
             "Fixed, not searched: %s.",
             ", ".join(f"{name} = {value:g}" for name, value in space.fixed.items()),
         )
+    # A MODFLOW parameter has no range in the application settings: its bound
+    # is always the caller's.
     narrowed = [
         (name, bound)
         for name, bound in zip(space.free_names, space.bounds, strict=True)
-        if bound != variable_range(name)
+        if name.startswith(MODFLOW_PREFIX) or bound != variable_range(name)
     ]
     if narrowed:
         logger.info(
@@ -1742,6 +1808,7 @@ def _write_best_series(
     document: dict,
     base_dir: str | None,
     parameters: dict[str, float],
+    modflow: ModflowCatalog | None,
     variable: str,
     observed: Series,
     spinup_steps: int,
@@ -1766,7 +1833,7 @@ def _write_best_series(
     executor = _pool(workers)
     try:
         table = executor.submit(
-            simulate_best, document, base_dir, parameters, str(output_dir), variable
+            simulate_best, document, base_dir, parameters, str(output_dir), variable, modflow
         ).result()
         simulated = read_series(table)
     except Exception as error:
@@ -1869,8 +1936,22 @@ def _record_order(record: dict[str, Any]) -> tuple[tuple[float, ...], str]:
     identifier only separates two evaluations of the very same candidate.
     """
     parameters = record.get("parameters") or {}
-    values = tuple(float(parameters.get(name, math.inf)) for name in CALIBRATION_PARAMETERS)
+    names = (
+        *CALIBRATION_PARAMETERS,
+        *sorted(name for name in parameters if name.startswith(MODFLOW_PREFIX)),
+    )
+    values = tuple(float(parameters.get(name, math.inf)) for name in names)
     return values, str(record.get("id", ""))
+
+
+def _evaluation_columns(space: DecisionSpace) -> tuple[str, ...]:
+    """Return the columns of ``evaluations.csv``: the MODFLOW parameters follow ``x``."""
+    position = EVALUATION_COLUMNS.index(CALIBRATION_PARAMETERS[-1]) + 1
+    return (
+        *EVALUATION_COLUMNS[:position],
+        *space.modflow_names,
+        *EVALUATION_COLUMNS[position:],
+    )
 
 
 def _open_file_hint(error: OSError) -> str:
@@ -1885,11 +1966,11 @@ def _open_file_hint(error: OSError) -> str:
 
 
 def _checkpoint_evaluations(
-    path: Path, records: list[dict[str, Any]], efficiency: str
+    path: Path, records: list[dict[str, Any]], columns: tuple[str, ...], efficiency: str
 ) -> OSError | None:
     """Report a checkpoint error without interrupting the search or its recovery."""
     try:
-        _write_evaluations_csv(path, records, efficiency)
+        _write_evaluations_csv(path, records, columns, efficiency)
     except OSError as error:
         logger.warning(
             "Could not checkpoint %s: %s.%s Worker records are in evaluations/.",
@@ -1902,12 +1983,17 @@ def _checkpoint_evaluations(
 
 
 def _write_evaluations_csv(
-    path: Path, records: list[dict[str, Any]], efficiency: str = "nse"
+    path: Path, records: list[dict[str, Any]], columns: tuple[str, ...], efficiency: str = "nse"
 ) -> None:
-    """Write one row per evaluation, in the columns of :data:`EVALUATION_COLUMNS`."""
+    """Write one row per evaluation, in ``columns``, which :func:`_evaluation_columns` gives.
+
+    The columns are always given: a default of :data:`EVALUATION_COLUMNS` would
+    silently drop the MODFLOW parameters of a run on a path that forgot them.
+    """
+    names = columns[columns.index(CALIBRATION_PARAMETERS[0]) : columns.index("nse")]
     with _staged_output(path) as staged, staged.open("w", encoding="utf-8", newline="") as table:
         writer = csv.writer(table)
-        writer.writerow(efficiency if column == "nse" else column for column in EVALUATION_COLUMNS)
+        writer.writerow(efficiency if column == "nse" else column for column in columns)
         for record in records:
             parameters = record.get("parameters") or {}
             writer.writerow(
@@ -1915,7 +2001,7 @@ def _write_evaluations_csv(
                     record.get("id", ""),
                     record.get("pid", ""),
                     record.get("started_at", ""),
-                    *(_cell(parameters.get(name)) for name in CALIBRATION_PARAMETERS),
+                    *(_cell(parameters.get(name)) for name in names),
                     _cell(record.get(efficiency)),
                     _cell(record.get("objective")),
                     _cell(record.get("elapsed_seconds")),
@@ -1974,8 +2060,14 @@ def _record_number(value: Any) -> bool:
     return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
 
 
-def _valid_resume_record(record: dict[str, Any], identifier: str, efficiency: str) -> bool:
-    """Validate the fields consumed by the cumulative table and winner artifacts."""
+def _valid_resume_record(
+    record: dict[str, Any], identifier: str, efficiency: str, parameter_names: Collection[str]
+) -> bool:
+    """Validate the fields consumed by the cumulative table and winner artifacts.
+
+    A completed evaluation carries exactly ``parameter_names``: the nine
+    calibration parameters and the MODFLOW parameters of the decision space.
+    """
     failed_kge = efficiency != "nse" and record.get("error") and record.get("objective", 0) is None
     if record.get("id") != identifier or not (
         failed_kge or _record_number(record.get("objective"))
@@ -1984,7 +2076,7 @@ def _valid_resume_record(record: dict[str, Any], identifier: str, efficiency: st
     parameters = record.get("parameters")
     if not isinstance(parameters, dict) or not all(map(_record_number, parameters.values())):
         return False
-    if not record.get("error") and parameters.keys() != set(CALIBRATION_PARAMETERS):
+    if not record.get("error") and parameters.keys() != set(parameter_names):
         return False
     if (
         efficiency not in record
@@ -2010,8 +2102,29 @@ def _valid_resume_record(record: dict[str, Any], identifier: str, efficiency: st
     return True
 
 
+def _recorded_parameters(saved: dict[str, Any]) -> set[str]:
+    """Return the parameters a completed record of a checkpointed search carries.
+
+    They are the nine calibration parameters and the MODFLOW parameters the
+    search bounded or fixed, read from the settings of its checkpoint.
+    """
+    names = set(CALIBRATION_PARAMETERS)
+    for key in ("bounds", "fixed"):
+        entries = saved.get(key)
+        if isinstance(entries, dict):
+            names.update(
+                name
+                for name in entries
+                if isinstance(name, str) and name.startswith(MODFLOW_PREFIX)
+            )
+    return names
+
+
 def _verified_records(
-    paths: set[Path], checkpoint: PopulationCheckpoint, digests: dict[str, str]
+    paths: set[Path],
+    checkpoint: PopulationCheckpoint,
+    digests: dict[str, str],
+    parameter_names: Collection[str],
 ) -> dict[Path, dict[str, Any]]:
     """Verify checkpoint-era records and include later work from a partial generation."""
     if checkpoint.record_digests.keys() - {p.stem for p in paths}:
@@ -2026,7 +2139,9 @@ def _verified_records(
             and checkpoint.record_digests[path.stem] != digests[path.stem]
         ):
             raise CalibrationError("Cannot resume: altered evaluation record.")
-        if not _valid_resume_record(record, path.stem, checkpoint.settings["efficiency"]):
+        if not _valid_resume_record(
+            record, path.stem, checkpoint.settings["efficiency"], parameter_names
+        ):
             raise CalibrationError("Cannot resume: incomplete evaluation record.")
         records[path] = record
     return records
@@ -2083,7 +2198,8 @@ def _settings_document(
     the run actually used, not the ``None`` the caller may have left them at, so
     that the summary describes a calibration that can be repeated: the bounds are
     the effective ones, one entry per searched parameter, the ranges of the
-    application settings narrowed by whatever the caller asked for.
+    application settings narrowed by whatever the caller asked for, and the
+    caller's own bound for a MODFLOW parameter.
     """
     init = settings.init if isinstance(settings.init, str) else np.asarray(settings.init).tolist()
     return {
@@ -2120,13 +2236,17 @@ def _write_calibrated_config(
     configuration,
     file_v1: ModelConfigurationFileV1,
     best_parameters: dict[str, float],
+    modflow: ModflowCatalog | None = None,
 ) -> None:
     """Write the calibrated configuration in the format the input was written in.
 
     The document goes through the configuration models, so what is written is a
     configuration the loader accepts. Its paths are the ones the loader resolved,
     which are absolute even when the input file wrote them relative to its own
-    directory.
+    directory. The MODFLOW values of the best candidate replace the ones of its
+    section, and a conductivity table with a calibrated class is written next
+    to the configuration as ``<name>-kh<n>.tbl``, ``<name>`` being the name of
+    the configuration without its extension.
     """
     calibrated = file_v1.model_copy(
         update={
@@ -2143,9 +2263,75 @@ def _write_calibrated_config(
             )
         }
     )
+    if modflow is not None:
+        patched = calibrated.to_dict()
+        # The tables are named as _calibrated_table names them.
+        modflow.apply(patched, best_parameters, path.parent, table_prefix=f"{path.stem}-kh")
+        calibrated = ModelConfigurationFileV1.model_validate(patched)
     document = (
         calibrated.to_dict()
         if configuration.file_v1 is not None
         else calibrated.to_legacy().to_dict()
     )
     _write_json(path, document)
+
+
+def _calibrated_table(calibrated_config: Path, layer: int) -> Path:
+    """Return where :func:`_write_calibrated_config` writes the conductivity table of a layer."""
+    return calibrated_config.parent / f"{calibrated_config.stem}-kh{layer}.tbl"
+
+
+def _calibrated_tables(calibrated_config: Path, space: DecisionSpace) -> list[Path]:
+    """Return the conductivity tables the calibrated configuration of a search writes.
+
+    A layer has one when the search bounds or fixes a class of its conductivity,
+    a name of the form ``modflow.layers.<n>.kh.<class>``.
+    """
+    layers = sorted(
+        {
+            int(parts[2])
+            for parts in (name.split(".") for name in space.modflow_names)
+            if parts[1] == "layers" and parts[3] == "kh"
+        }
+    )
+    return [_calibrated_table(calibrated_config, layer) for layer in layers]
+
+
+def _check_calibrated_tables(calibrated_config: Path, settings: ModflowSettings) -> None:
+    """Refuse a run whose calibrated conductivity tables would overwrite a configured one.
+
+    The configured tables are inputs: a run directory that holds one under the
+    name of a calibrated table would lose it when the search ends, so the run
+    is refused before its first evaluation.
+
+    :raises CalibrationError: If a configured conductivity table is a file the
+        calibrated configuration would be written next to under that name.
+    """
+    for number, layer in enumerate(settings.layers, start=1):
+        lookup = layer.horizontal_conductivity
+        if not isinstance(lookup, ConductivityLookup):
+            continue
+        destination = _calibrated_table(calibrated_config, number)
+        if destination.exists() and destination.samefile(lookup.table):
+            raise CalibrationError(
+                f"The conductivity table of MODFLOW layer {number}, {lookup.table}, is where "
+                f"the calibration writes the calibrated table of that layer ({destination}); "
+                "choose another run directory or move the table."
+            )
+
+
+def _modflow_catalog(configuration) -> ModflowCatalog | None:
+    """Return the MODFLOW parameters of a configuration, ``None`` when it does not enable MODFLOW.
+
+    :raises CalibrationError: If a conductivity lookup table cannot be read,
+        which the validation reports as blocking and
+        ``allow_blocking_problems`` may have let through.
+    """
+    if not configuration.modflow_enabled:
+        return None
+    try:
+        return catalog(configuration.modflow)
+    except (OSError, LookupTableError) as error:
+        raise CalibrationError(
+            f"The MODFLOW parameters of the configuration cannot be read: {error}"
+        ) from error
