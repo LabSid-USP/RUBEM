@@ -208,6 +208,17 @@ class TestRecord:
 
 class TestFailedEvaluation:
     @pytest.mark.unit
+    def test_nonfinite_objective_is_recorded_as_a_failure(self, dataset, monkeypatch):
+        monkeypatch.setattr(
+            "rubem.calibration._worker._run_and_evaluate", lambda *_: (float("nan"), {})
+        )
+        assert evaluate(dataset.vector, dataset.context()) == INADMISSIBLE_OBJECTIVE
+        (record,) = dataset.records()
+        assert "non-finite objective" in record["error"]
+        assert record["nse"] is None
+        assert record["objective"] == INADMISSIBLE_OBJECTIVE
+
+    @pytest.mark.unit
     def test_observations_of_another_station_are_recorded_as_the_error(self, dataset, tmp_path):
         foreign = tmp_path / "foreign.csv"
         foreign.write_text("0;A;B\n1;1.0;2.0\n2;2.0;3.0\n3;3.0;4.0\n", encoding="utf8")
@@ -256,6 +267,11 @@ class TestRecordedMetrics:
         assert sorted(metrics) == ["1", "2"]
         for measured in metrics.values():
             assert sorted(measured) == [
+                "alpha",
+                "beta",
+                "gamma",
+                "kge",
+                "kge_prime",
                 "mean_observed",
                 "mean_simulated",
                 "nse",

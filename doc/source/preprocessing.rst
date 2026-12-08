@@ -1,305 +1,354 @@
 Data Pre-processing
 ===================
 
-RUBEM model applications require data input at a specific format and quantity. This manual provides the steps for using the preprocessing scripts to prepare model data for the RUBEM model. The scripts described here are available in the `RUBEM repository on GitHub <https://github.com/LabSid-USP/RUBEM>`__. We recommend that you use a specific Conda environment for this step.
+Use ``rubem preprocess`` to inspect rasters and prepare inputs for the RUBEM
+model. See :doc:`fileformats` for the formats and PCRaster value scales the
+model expects.
 
-Conda Environment
-------------------
+Install the preprocessing extra
+-------------------------------
 
-A conda environment is used to run the scripts available for preprocessing. A :file:`conda_env.yml` file is available for creating the environment with necessary libraries and packages for running all scripts. For more details see the `related documentation. <https://conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html#creating-an-environment-from-an-environment-yml-file>`__
-
-Use the terminal or an Anaconda Prompt for the following steps:
-
-1. Create the environment from the environment.yml file:
-
-.. code-block:: console
-
-    conda env create -f conda_env.yml
-
-Activate the new environment:
+Follow :doc:`installation` to create and activate the RUBEM environment with
+PCRaster and GDAL. From the RUBEM source directory, install the package with
+the ``preprocessing`` extra, which supplies the kriging dependencies:
 
 .. code-block:: console
 
-    conda activate myenv
+   pip install ".[preprocessing]"
 
-Verify that the new environment was installed correctly:
+Run ``rubem preprocess --help`` to list the tools. Add ``--help`` after a
+subcommand, for example ``rubem preprocess tif2map --help``, to see its
+arguments and options.
+
+The commands that write series (``tif2mapseries``, ``mapseries2tif``, ``krige``
+and ``kp``) and ``align`` with a directory input remove any previous
+:file:`manifest.csv` in the output directory before writing the first member.
+They write a new manifest with source and target columns after all members
+have been processed. If validation fails before writing starts, an earlier
+manifest may still be present.
+
+Except for ``align``, the commands that read rasters use only the first band
+of each input raster. Extract any other band into its own file first, for
+example with ``gdal_translate -b 3 humidity.tif humidity_03.tif``. They do
+not read GDAL mask bands. To exclude a cell that only a mask marks as
+missing, first write into it a value that the band declares as no-data.
+``krige`` uses only the grid of its clone, not its cell values.
+
+These commands also read the stored values without applying the band's scale
+or offset. Unpack a band that has them first, for example with
+``gdal_translate -unscale -ot Float32 -a_nodata nan wind.tif wind_unscaled.tif``.
+GDAL then writes the source no-data cells as NaN. Declaring NaN as the new
+no-data value keeps a valid cell that unpacks to the old no-data value, such
+as a calm wind cell, from becoming missing.
+
+info
+----
+
+Inspect the first band of a raster that GDAL can read, such as a GeoTIFF
+or PCRaster map:
 
 .. code-block:: console
 
-    conda env list
+   rubem preprocess info dem.tif
 
-Available Scripts
-------------------
+The command prints the file path, raster dimensions, cell width, west and
+north coordinates, rotation status, data type, no-data value, valid cell
+count, and projection. It also prints the range when the band has valid cells.
 
-TIFF/GeoTIFF to PCRaster Map File Format
-````````````````````````````````````````
+tif2map
+-------
 
-The function of the script allows to convert a file in format :file:`.tif` to a :file:`.map` file.
+Convert one or more GeoTIFFs to individual PCRaster maps:
 
-.. note::
+.. code-block:: console
 
-    The model requires input rasters to be in PCRaster map format, each file also has to match the appropriate PCRaster value format, see :doc:`File Formats </fileformats>` for more information.
+   rubem preprocess tif2map landuse.tif -o maps --value-scale nominal
 
-For correct output file format code, change the line 55 (``outputType``) from :file:`preprocessing/tif2map.py` must be modified according to table follows:
+Supply file paths, directories containing ``.tif`` or ``.tiff`` files, or both.
+Each map uses the input file stem, such as :file:`maps/landuse.map`. If
+``-o`` is omitted, the map is written next to its input. Inputs that would
+produce the same output path are rejected.
 
-+-------------+--------------------+
-| Soutce type | Target value scale |
-+=============+====================+
-| GDT_Byte    | VS_BOOLEAN         |
-+-------------+--------------------+
-| GDT_Int32   | VS_NOMINAL         |
-+-------------+--------------------+
-| GDT_Float32 | VS_SCALAR          |
-+-------------+--------------------+
-| GDT_Float64 | VS_SCALAR          |
-+-------------+--------------------+
+Choose the value scale required by the model input with ``--value-scale``.
+The choices are ``scalar`` (the default), ``boolean``, ``nominal``, ``ordinal``,
+``directional``, and ``ldd``. The raster must be north-up, with square cells
+and eastward-increasing column coordinates. Missing cells become PCRaster
+missing values. By default, an entirely missing raster is an error.
+``--all-nodata warn`` writes it with a warning, and ``--all-nodata skip`` skips it
+with a warning.
 
-Call the function as shown:
+Both ``tif2map`` and ``tif2mapseries`` preserve a valid ``-9999`` in scalar,
+directional, nominal, and ordinal maps. Boolean and LDD maps reject a valid
+``-9999`` because it is outside their value scales. By default, declared
+no-data and non-finite cells become missing. Integer conversions fail if a
+valid cell would overflow a signed 32-bit integer or use the reserved missing
+value ``-2147483648``. A PCRaster map cannot store complex values, so both
+commands stop before writing any map if an input has a complex data type, such
+as ``CInt16`` or ``CFloat32``.
+
+When either command keeps cells equal to ``-9999`` as data, it logs the input
+filename and the number of such cells. If ``-9999`` means missing in your
+inputs, pass ``--nodata -9999`` to either command. For example,
+``rubem preprocess tif2mapseries rainfall/ --prefix rain --nodata -9999``
+applies that value to every GeoTIFF in the series.
+
+The option replaces each file's declared no-data value for this conversion, so
+cells equal to a different, previously declared finite value become data. Both
+commands report the number of these cells per file. Non-finite cells remain
+missing. If every cell becomes missing, the ``--all-nodata`` rule above
+applies.
+
+Every input's data type must store the value exactly. For example, ``-9999``
+does not fit in an unsigned 8-bit (``Byte``) land-use layer or in a 1-bit mask,
+``nan`` does not fit in any integer layer, a ``Float16`` layer would round
+``-9999`` to ``-10000``, and a ``Float32`` layer would round ``0.1``. In that
+case, both commands stop before writing any map and name the file and its data
+type. Declare the no-data value in the header of each input instead, for
+example ``gdal_edit.py -a_nodata VALUE landuse.tif``, and run the conversion
+again without ``--nodata``.
+
+tif2mapseries
+-------------
+
+Build a PCRaster forcing series from a directory of GeoTIFFs:
+
+.. code-block:: console
+
+   rubem preprocess tif2mapseries etp --prefix etp --clone dem.tif -o forcing
+
+Files are read in natural filename order, so :file:`etp2.tif` comes before
+:file:`etp10.tif`. The command assigns consecutive steps starting at
+``--first-step`` (default ``1``), producing names such as :file:`etp00000.001`
+and :file:`etp00000.002`. Use a prefix of one to seven characters without
+dots or path separators. If ``-o`` is omitted, outputs go in the input directory.
+
+Each raster must match the size and transform of ``--clone`` or, if omitted,
+the first GeoTIFF. The coordinate reference systems (CRSs) must also match if
+both rasters have one. The same grid, value-scale, no-data, and all-no-data
+rules as for ``tif2map`` apply, including ``--nodata``. With
+``--all-nodata skip``, a skipped input keeps its step number, is omitted from
+the manifest, and any existing map for that step is removed.
+
+mapseries2tif
+-------------
+
+Export a PCRaster series as GeoTIFFs:
+
+.. code-block:: console
+
+   rubem preprocess mapseries2tif forcing --prefix etp --georeference dem.tif -o exported
+
+The command selects files in the input directory that match the prefix and
+PCRaster 8.3 series format. Each GeoTIFF keeps the step encoded in the source
+name, so :file:`etp00000.001` becomes :file:`etp0000001.tif` and gaps in the
+numbering are preserved. If ``-o`` is omitted, outputs go in the input directory.
+
+All members must match the size and transform of ``--georeference`` or, if
+omitted, the first member. CRSs must match when both rasters carry one.
+The georeference supplies the output CRS. Without it, the GeoTIFFs have no CRS.
+
+The output no-data value (``--nodata``) defaults to ``-9999``. The output band
+is widened when necessary to hold that value, for example when exporting a
+Boolean map. A fractional no-data value is rejected on an integer value scale.
+A member is also rejected if any valid cell already equals the requested
+no-data value.
+
+minmax
+------
+
+Compute per-cell extremes over a GeoTIFF series, for example to derive
+minimum and maximum NDVI maps:
+
+.. code-block:: console
+
+   rubem preprocess minmax ndvi --min ndvi_min.tif --max ndvi_max.tif
+
+Supply files, directories of GeoTIFFs, or both. The minimum and maximum are
+written to two distinct GeoTIFF paths. Missing cells are ignored, and a cell
+missing in every raster remains missing in both outputs.
+
+Every input must match the size and transform of the first raster, or the
+raster given with ``--georeference``. This reference supplies the output grid
+and CRS. CRSs must match when both the input and reference carry one.
+Computed extremes that equal the requested no-data value are rejected.
+
+check-stations
+--------------
+
+Use ``rubem preprocess check-stations`` on monthly rainfall depths from gauges in one climatically homogeneous region. The command tests each station for a break in its relation to the other stations, such as a change of gauge, observer or location, before the kriging spreads it over the grid. A flag marks a candidate break for review, not a proven error. Check the station history and the neighboring gauges around the reported year, then decide whether the break is real and whether to correct, shorten or exclude the record. The command never changes the station file. Streamflow rates and evapotranspiration series have not been validated for this test.
+
+.. code-block:: console
+
+    rubem preprocess check-stations stations.csv --start-year 1990 -o summary.csv --series series.csv
+    rubem preprocess check-stations monthly.csv --stations-format long --delimiter , --start-year 1990 --start-month 7 --year-start-month 10 -o summary.csv --series series.csv
+
+The same check is available from Python. It returns the summary path and raises a ``ValueError`` for invalid station data.
 
 .. code-block:: python
 
-    tif2map('/path/to/files/to/be/converted')
+    from rubem.preprocessing.station_consistency import check_stations
 
-TIFF/GeoTIFF to PCRaster Tss File Format
-````````````````````````````````````````
+    summary = check_stations("monthly.csv", "summary.csv", series="series.csv", stations_format="long",
+                             delimiter=",", start_year=1990, start_month=7, year_start_month=10)
 
-The function of the script allows to convert a series of :file:`.tif` to pcraster map-series at format :file:`*.001`, :file:`*.002` .... These maps represent the meteorological forcing map-series, that are series of input maps with the time step indicated in each filename. The filenames have a strict format with 8 characters before a dot (.), and three characters after the dot.
+Step 1 is the specified calendar year and month (January by default). Each step advances one month. For an October water year, the label 1990 covers October 1990 through September 1991. Both kriging layouts are supported: ``x;y;v1;v2;...`` with station IDs numbered from 1, and ``step;id;x;y;value`` with a header. The checker accepts blank rainfall cells and, in the long layout, absent station observations and internal step gaps. Use zero only for an observed dry month.
 
-Call the function as shown:
+By default a station-year needs 12 observations. Lowering ``--min-months`` includes the sum of the available months, including at either end of the record. Such a partial total may be low because of missing wet-season observations, and a wet month missing in many years can itself look like a break. The checker never scales up a partial total or fills a missing month.
 
-.. code-block:: python
+**Reference of each station.** The reference is the regional vector of Hiez (1977): annual rainfall at a station is approximated by a dimensionless year index times a station coefficient in rainfall-depth units. For gapped records, overlapping positive observations establish the starting scale. The fit then alternates the modal observed/index ratios for each station and the modal observed/coefficient ratios for each year. RUBEM uses the approximation from equation 27 of the paper, which adjusts the sample mean by the standard deviation and a function of sample skewness. It checks both vectors for convergence and normalizes the final year indices to have mode one, leaving out the zero index of a year dry at every gauge. For each tested station the vector is fitted again on the other stations only, so the tested station takes no part in its own reference. This is the principle of the relative tests of Leander and Buishand (2004, equation 2.5), whose reference is the mean of the remaining stations; the vector takes the place of that mean so that stations with different rainfall levels and records with gaps share one reference. The station coefficient is the modal ratio of the station's annual totals to its reference, and the expected total of a year is the coefficient times the reference index.
 
-    myModel= tif2pcrTss('/path/to/tiff/series','run','/path/to/clone.map')
+Each reference needs one connected network of at least four other stations, three observed totals per fitted year and three such years per fitted station, so the check needs at least five stations. These are computational minima; Hiez recommends at least seven gauges. Positive rainfall must link the fitted stations across years. When the records of the other stations overlap in only a few years, the fit can fail to converge, and the station is then reported with that reason. Even when it converges, such a reference can change level where its set of stations changes, and that step can flag a sound station. In simulated networks of two groups of four gauges, 57 years and 2.5% noise, a homogeneous station spanning both groups was flagged in 3 of the 8 networks where its reference converged when the groups shared 3 years, in 4 of 20 with 10 years, in 1 of 20 with 20 years and in none of 20 with complete records. Before acting on a flag, check whether ``reference_stations`` changes near the extreme year. If extremes drive the modal estimate to zero or below, review the station or year identified by the error. A year dry at all reporting fitted gauges (at least three) has index zero. A station whose reference cannot be fitted, or that has fewer than ten years paired with a positive reference, is reported with the reason and without statistics; with at least three such years it still gets its coefficient and double mass columns when a positive station coefficient can be estimated. A large break, such as a gauge that records zeros after a failure, can also drive the modal ratio of the tested station to zero or below. That station has no coefficient, expected totals, ratios or double mass columns, and its ``note`` gives the reason, but it is still tested on its ratios to the reference index, because the statistics do not depend on the station coefficient. A station without positive rainfall in the paired years is not tested. The command fails only when no station can be tested.
 
-First argument folder must have an structure as follows:
-
-.. code-block:: console
-
-    +---series
-    |   etp1.tif
-    |   etp2.tif
-    |   etp3.tif
-    ...
-
-Define second argument as "run" output files look like follow:
-
-.. code-block:: console
-
-    +---series
-    |   run00000.001
-    |   run00000.001
-    |   run00000.001
-    ...
-
-
-Third argument must be a file in format ``VS_BOOLEAN`` :file:`.map` and ``nrOfTimeSteps`` must match the number of files to be converted (e.g. 8 files of ``etp``, ``nrOfTimeSteps = 8``).
-
-.. note::
-
-    A pre-existing :file:`manifest.csv` in the output directory is removed before
-    any map is written, so its presence after the run means every step
-    completed; a step skipped for being entirely no-data does not leave a
-    stale map at its target either.
-
-PCRaster Tss File Format to TIFF/GeoTIFF
-````````````````````````````````````````
-
-The function of the script allows to convert a series of pcraster map-series at format :file:`*.001`, :file:`*.002` ... to :file:`*.tif` file format.
-
-Call the function as shown:
-
-.. code-block:: python
-
-    pcrTss2Tif('/path/to/files/to/be/converted', '/path/to/DEM.tif')
-
-First argument folder must have an structure as follows:
-
-.. code-block:: console
-
-    +---series
-    |   run00000.001
-    |   run00000.001
-    |   run00000.001
-    ...
-
-Second argument corresponds to the Digital Elevation Model in :file:`*.tif` format used to get mask coordinates, projection and driver information for the conversion.
-
-.. note::
-
-    When no georeference is given, every member must still share the geometry
-    of the first one; the GeoTIFF files then carry no projection. If the
-    requested no-data value cannot be represented by a member's data type
-    (for example, the default ``-9999`` on a Boolean or LDD map), the output
-    band is promoted to the smallest type that holds both the data and the
-    no-data value; a fractional no-data value is rejected on an integer
-    value scale. A member is also rejected if a valid cell already equals
-    the no-data value, which would otherwise make it unreadable as data on
-    the next read. As above, a pre-existing :file:`manifest.csv` is removed
-    before any file is written.
-
-Get Maximum and Minimum Value Map
-``````````````````````````````````
-
-This script allows you to get a map for variables as Minimum NDVI and Maximum NDVI from an historical series of files in :file:`*.tif` format. To run the script, the following variables must be set:
-
-.. code-block:: python
-
-    Input_path =  'Directory containing the files'
-    dem_source = 'Path to Digital Elevation Model (DEM) with same resolution and size that input_path files'
-    outpath_min = 'Path and name minimum output file, example=/path/ndvi_min.tif'
-    outpath_max = 'Path and name maximum output file, example=/path/ndvi_max.tif'
-
-``Input_path`` folder must have an structure as follows:
-
-.. code-block:: console
-
-    +---series
-    |   etp1.tif
-    |   etp2.tif
-    |   etp3.tif
-    ...
-
-.. note::
-
-    ``outpath_min`` and ``outpath_max`` must not resolve to the same file, or
-    the maximum would silently overwrite the minimum. The computed minimum
-    and maximum are also rejected if a cell with at least one valid value in
-    the series already equals the requested no-data value.
-
-Kriging Method
-``````````````
-
-The RUBEM model uses meteorological forcing variables as precipitation and evapotranspiration. In general, meteorological data is available for specific locations (stations). This script allows you to generate spatialized maps for the variable from discrete data using the kriging method.
-
-Call the function as shown:
-
-.. code-block:: python
-
-    Krige_Interpolation('/path/for/output/files/','/path/and/filename/dem.map','/path/and/filename/CSV/file/data.csv')
-
-The first argument corresponds to the folder to store the maps generated. The second argument corresponds to the Digital Elevation Model in :file:`*.tif` format used to get mask coordinates, projection and resolution for the files created.
-
-The third argument must be a file in format :file:`*.csv`, each row corresponds to one station data. First and second columns correspond to station Longitude and Latitude, others columns contain data for each timestep. Figure below shows an example of the format of the file.
-
-.. image:: _static/screenshots/preprocessing-1.png
-   :width: 400
-   :align: center
-   :alt: Example of the format of the CSV file.
-
-----------
-
-To use this script, the following conditions must be met:
-
-- A minimum of 3 stations data is mandatory, and every station must have its
-  own coordinate: two stations sharing a coordinate are rejected even when 3
-  or more stations are present, because ordinary kriging cannot invert a
-  system with two identical points;
-- No value data is not allowed; station coordinates and values must also be
-  finite (no ``nan``/``inf``);
-- Projection of station coordinates must correspond to DEM projection;
-- The DEM (clone) geometry must be north-up: rotated, sheared or south-up
-  grids are rejected;
-- ``nrOfTimeSteps`` must be minor or equal to the number of columns data;
-- The variogram model must be ``spherical``, ``exponential`` or ``gaussian``.
-  For a Gaussian model, RUBEM passes seven eighths of the range fitted by
-  scikit-gstat to PyKrige so interpolation uses the fitted curve. The two
-  libraries use the same range for spherical and exponential models.
-  For geographic coordinates, both fitting and interpolation use great-circle distances.
-- No interpolated cell may equal the requested no-data value (after the
-  negative-value policy is applied), or it would be read back as missing.
-
-Class A Pan Coefficient (Kp) Series
-```````````````````````````````````
-
-The model reads the Class A pan coefficient (:math:`kp`) as an input raster
-series (see :ref:`class-a-pan-coefficient-raster-series`). When that series is
-not available but the climate data behind it is, ``rubem preprocess kp`` builds
-it from a wind speed series and a relative humidity series, with the formula of
-the model itself:
+**Test.** The test series of a station is its ratio of observed to expected annual totals over the years with a positive expectation, in chronological order, or its ratio to the reference index when the station has no coefficient. With :math:`Y_1, \dots, Y_n` those ratios, :math:`\bar{Y}` their mean and :math:`s_Y` their standard deviation (denominator :math:`n`), the rescaled cumulative deviations are
 
 .. math::
-   :nowrap:
 
-    \[kp = 0.482 + 0.024 \cdot \ln{(B)} - 0.000376 \cdot U_2 + 0.0045 \cdot UR \]
+    S^{**}_k = \frac{1}{\sqrt{n}} \sum_{i=1}^{k} \frac{Y_i - \bar{Y}}{s_Y}, \qquad 1 \le k \le n,
 
-where:
+and the statistics are :math:`Q = \max_k |S^{**}_k|` and :math:`R = \max_k S^{**}_k - \min_k S^{**}_k` (Leander and Buishand, 2004, p. 7, following Buishand, 1982). :math:`Q` responds most to a single shift in the mean of the ratios and :math:`R` to two opposite shifts, such as a temporary change. The station coefficient cancels out of both statistics. Local maxima and minima of :math:`S^{**}_k` may indicate a change in the mean and help to locate a possible break (Leander and Buishand, 2004, p. 7). The extreme year, where :math:`|S^{**}_k|` is largest, is the candidate last year before a single shift: a year to investigate, not a proven date of change. When tested years are missing after it, a shift there lies between the extreme year and the next tested year. A station whose ratios vary by less than one part in a million has no break to test and is reported without statistics and without a flag. The test assumes that the annual ratios are independent and approximately normal and that the reference is homogeneous.
 
-- :math:`B` – Class A pan border width, the fetch distance, between 20 and 30 m (m);
-- :math:`U_2` – average wind speed at 2 m above the ground surface (m/s);
-- :math:`UR` – relative humidity (%).
+A station is flagged when :math:`Q` or :math:`R` exceeds its critical value at ``--significance``: 0.01 by default, or 0.05 or 0.1. The level applies to each statistic. For a homogeneous station the chance that either statistic exceeds its 1% value is about 1.6% with 30 or more independent normal ratios, and the chance of at least one flag grows with the number of stations. The critical values of Buishand (1982) for 10, 20, 30, 40, 50 and 100 years and for the asymptotic limit are interpolated linearly in :math:`1/\sqrt{n}`. Between the tabulated sizes the interpolated values stay within 0.01 of simulated critical values for independent normal series, and within 0.015 of the 1% criteria that Leander and Buishand (2004, Table 3.2) use for 53 and 71 years and of the values Wijngaard et al. (2003, Table IV) simulate for 70 years. The table values come from open reproductions of Buishand (1982); Wijngaard et al. (2003, Table IV) confirm the :math:`R` values at 1% and 5%.
 
-Call the command as shown:
+A break at one station also shifts, from the same year, the references of the stations that use it, and can flag a station whose record is sound. When several stations are flagged, check again with ``--exclude-from-reference`` and the station with the strongest break: that station is still tested, but no reference uses it. Searcy and Hardison (1960, p. 36) refine their pattern in the same way, "eliminating from the average those stations ... whose double-mass curves show significant breaks in slope". A change shared by a large part of the network moves the references themselves. Hiez (1977, p. 152) multiplied four of seven simulated stations by 1.25 for ten years, and the breaks then appeared at the three unchanged stations, because the vector followed the majority. In a simulated network of seven stations with 4% noise, a 20% drop at three of them flagged all seven at the same extreme year. In such a case the flags show that the stations disagree, not which group changed: check the reference itself, by plotting the cumulative ``reference_index`` and by comparing it with the vector of a neighboring group of stations, as Hiez recommends, and regroup the stations if needed. The statistics respond to sustained shifts in the mean, and a single anomalous year seldom produces a flag, so review isolated errors in the yearly ``ratio``.
+
+The comma-delimited summary written with ``-o`` contains one row per station:
+
+* ``first_year``, ``last_year`` and ``years`` give the years that pair the station with a positive reference, which are the tested years of a tested station, and ``coefficient`` and ``correlation`` the station scale and the Pearson correlation of its totals with its reference over those years. Correlation is blank for constant series and when the reference varies by no more than one part in ten million of its maximum.
+* ``q``, ``r``, ``q_critical`` and ``r_critical`` give the statistics and their critical values. ``extreme_year`` gives the candidate last year before a shift, and ``shift`` gives the mean ratio after that year relative to the mean ratio up to it, minus one: -0.15 for a gauge that records 15% less from the following year. ``shift`` is blank, with a ``note``, when the mean ratio up to the extreme year is zero.
+* ``flagged`` is ``True`` when either statistic exceeds its critical value, ``False`` otherwise, and blank with a ``note`` when the station could not be tested. When only :math:`R` exceeds its value, the years of the maximum and of the minimum of ``cumulative_deviation`` in the series are the candidates for two opposite shifts. The command exits successfully when it writes the reports.
+
+The series written with ``--series`` contains one row per station and reporting year:
+
+* ``months`` and ``annual_total`` give the coverage and the eligible observed sum. ``reference_index``, ``expected`` and ``ratio`` give the year index of the station's reference, the coefficient times that index, and the observed/expected ratio. ``reference_stations`` counts the stations kept in the fit of the reference that have an annual total that year, or all other eligible stations when the reference could not be fitted, which helps to tell a break from a change of the network.
+* Plot ``cumulative_expected`` on the horizontal axis and ``cumulative_observed`` on the vertical axis for each station. This is the double mass curve of the station against its reference: "If the possibility of a variable ratio between the two quantities can be ignored, a break in the slope indicates the time at which a change occurs in the relation between the two quantities" (Searcy and Hardison, 1960, p. 33). Missing pairs leave gaps on both axes, and a positive total against a zero expectation advances only the vertical axis.
+* Plot ``cumulative_deviation`` (:math:`S^{**}_k`) against ``year``. It ends at zero, :math:`Q` is its largest absolute value and :math:`R` its range. Like the residual-mass curve of Searcy and Hardison (1960, p. 50), whose maximum or minimum marks a break in the double mass curve, it turns at the extreme year. Empty fields denote unavailable values, including ratios with a zero denominator.
+
+References:
+
+* `T. A. Buishand (1982), Some methods for testing the homogeneity of rainfall records <https://doi.org/10.1016/0022-1694(82)90066-X>`__, *Journal of Hydrology*, 58, 11–27.
+* `G. Hiez (1977), L’homogénéité des données pluviométriques <https://web.archive.org/web/20230630174337/https://horizon.documentation.ird.fr/exl-doc/pleins_textes/pleins_textes_4/hydrologie/14940.pdf>`__, *Cahiers ORSTOM*, série Hydrologie, XIV(2), 129–172. Sections 3.5–3.6 describe the mode estimator and iteration; section 6 discusses gauge selection.
+* `R. Leander and T. A. Buishand (2004), Rainfall generator for the Meuse basin: inventory and homogeneity analysis of long daily precipitation records <https://open.rijkswaterstaat.nl/publish/pages/129388/knmipublikatie_196_2.pdf>`__, KNMI-publication 196-II. Section 2 defines the statistics and the reference series; Table 3.2 gives the 1% criteria.
+* `J. K. Searcy and C. H. Hardison (1960), Double-mass curves <https://pubs.usgs.gov/wsp/1541b/report.pdf>`__, USGS Water-Supply Paper 1541-B.
+* `J. B. Wijngaard, A. M. G. Klein Tank and G. P. Können (2003), Homogeneity of 20th century European daily temperature and precipitation series <https://doi.org/10.1002/joc.906>`__, *International Journal of Climatology*, 23, 679–692.
+
+krige
+-----
+
+Interpolate station observations, such as precipitation, onto a raster grid
+using ordinary kriging:
 
 .. code-block:: console
 
-    rubem preprocess kp --wind /path/to/u2 --humidity /path/to/ur \
-        --fetch 25 -o /path/to/kp --prefix kp
+   rubem preprocess krige stations.csv --clone dem.tif -o rain --prefix prec
 
-The two inputs are directories of GeoTIFF files (or explicit files, repeating
-``--wind`` and ``--humidity``) that form two series of the same length on the
-same grid. The members are paired in natural order of their file names
-(``u2_2`` before ``u2_10``): the nth wind speed raster is evaluated with the
-nth relative humidity raster, and one member of the :math:`kp` series is
-written per pair.
+The default station file is a semicolon-delimited matrix without a header.
+Each row contains one station's ``x;y`` coordinates followed by its value
+for each time step. For a projected DEM that covers these coordinates,
+this example supplies five stations and two steps:
 
-The options are:
+.. code-block:: text
 
-- ``--wind``: wind speed at 2 m (m/s), a directory of GeoTIFF files or a file
-  (repeatable);
-- ``--humidity``: relative humidity (%), a directory of GeoTIFF files or a
-  file (repeatable);
-- ``--fetch``: the fetch distance :math:`B` in meters, one value for the whole
-  grid; a value outside the 20 to 30 m the formula was fitted for is accepted
-  with a warning;
-- ``--fetch-raster``: the fetch distance in meters as a raster on the geometry
-  of the series, instead of ``--fetch``; exactly one of the two is required;
-- ``-o``, ``--output-dir``: where the members and ``manifest.csv`` are written;
-- ``--prefix``: prefix of the member file names;
-- ``--format``: ``map`` (default) writes PCRaster maps named like the other
-  input series (:file:`kp000000.001`, :file:`kp000000.002`, ...), ``tif``
-  writes GeoTIFF files named like the model outputs
-  (:file:`kp00000001.tif`, :file:`kp00000002.tif`, ...);
-- ``--first-step``: step number of the first member (default ``1``);
-- ``--nodata``: missing value written to the members (default ``-9999.0``).
+   250;1250;10;1
+   1250;1250;20;1
+   250;250;30;1
+   1250;250;40;1
+   1100;700;50;1
 
-A cell missing in the wind speed, in the relative humidity or in the fetch
-raster is missing in :math:`kp`, and the command warns about it: the model
-reports a :math:`kp` member that carries missing cells, so the inputs should
-cover every cell of the clone. Every member is written through a temporary
-file and renamed into place, and ``manifest.csv`` is written last, with one row
-per input raster (both sources of a member point at the same target), so its
-presence means the run completed.
+For one observation per row, use ``--stations-format long`` and the header
+``step;id;x;y;value``. Steps in that file start at 1 and have no gaps. Each
+station must appear once per step with the same coordinates.
 
-.. note::
+Use at least three stations with distinct coordinate pairs, finite
+coordinates, and a finite observation at every step. Use the coordinate
+system of the clone for the station coordinates (longitude and latitude
+for a geographic CRS). The clone must be a north-up raster with square
+cells and eastward-increasing column coordinates. The command interpolates
+at every cell center on that grid. The variogram fit and the interpolation
+use the same distance metric. In ``auto`` mode it is Euclidean for a
+projected CRS and great-circle for a geographic CRS or a clone without a CRS.
+Use ``--coordinates-type euclidean`` for projected station coordinates when
+the clone has no CRS.
 
-    The model refuses a :math:`kp` raster that is not positive in every valid
-    cell, as :math:`kp` divides the potential evapotranspiration. The tool
-    applies the same rule: it evaluates the whole series first and, if any cell
-    of any member is not positive or not finite, reports every offending member
-    with its number of cells and writes nothing. Such a result usually means
-    the inputs are not in the units the formula expects (wind speed at 2 m in
-    m/s, relative humidity in %, fetch distance in m).
+The command writes one scalar PCRaster map per step, such as
+:file:`rain/prec0000.001`. By default it processes every step in the file.
+Use ``--steps`` to take only the first *N* steps. A value of *N* larger than
+the number of steps in the file is rejected. Use ``--first-step`` to change
+the starting number in the output names. The supported variogram models are
+``spherical`` (the default), ``exponential``, and ``gaussian``. For a
+Gaussian model, RUBEM passes seven eighths of the range fitted by
+scikit-gstat to PyKrige so interpolation uses the fitted curve. The two
+libraries use the same range for spherical and exponential
+models. The default negative-value policy clamps negative results to zero.
+After applying the policy, the command rejects any valid output cell that
+equals the requested no-data value.
 
-    The value range configured for the :math:`kp` input, ``[0, 1]``, is only
-    reported by the model, not enforced, and the formula rises above 1 for a
-    relative humidity close to 100 %: a member with cells above the maximum of
-    that range is written, with a warning naming the member and the number of
-    cells.
+Class A Pan Coefficient (Kp) Series
+-----------------------------------
 
-To use this command, the following conditions must be met:
+Use ``rubem preprocess kp`` to build the
+:ref:`Class A pan coefficient series <class-a-pan-coefficient-raster-series>`
+from wind speed and relative humidity:
 
-- Both series must have the same number of members, and every raster must
-  share the geometry (size, transform and coordinate reference system) of the
-  first wind speed raster, as must the fetch raster;
-- The fetch distance must be positive, as a scalar and in every valid cell of
-  the fetch raster: the formula takes its logarithm;
-- No valid cell may equal the requested no-data value, or it would be read
-  back as missing;
-- ``map`` members are written on a north-up grid with square cells, the only
-  geometry the PCRaster map format expresses.
+.. code-block:: console
 
-Align Rasters to the Clone Grid
-```````````````````````````````
+   rubem preprocess kp --wind u2 --humidity ur --fetch 25 -o kp --prefix kp
+
+The calculation uses the same formula as the model:
+
+.. math::
+
+   kp = 0.482 + 0.024 \cdot \ln(B) - 0.000376 \cdot U_2 + 0.0045 \cdot UR
+
+- :math:`B` is the fetch distance (Class A pan border width) in meters.
+- :math:`U_2` is the average wind speed at 2 m above the ground in m/s.
+- :math:`UR` is the relative humidity in percent.
+
+Supply a directory of GeoTIFFs for each series or repeat ``--wind`` and
+``--humidity`` for individual files. The tool pairs members by position after
+ordering the files within each directory by natural filename order. The
+series must have the same length. Every raster must share the size and
+transform of the first wind raster, with matching CRSs when both carry one.
+
+Give exactly one of ``--fetch`` (a scalar) and ``--fetch-raster`` (a raster on
+the same grid). The scalar must be finite and positive, and every valid cell
+in a fetch raster must be positive. Fetch distances outside the 20 to 30 m
+range used to fit the formula produce a warning.
+
+By default, each pair produces one PCRaster map, for example
+:file:`kp/kp000000.001`. ``--first-step`` (default ``1``) sets the step number
+of the first member, and ``--nodata`` (default ``-9999``) sets the no-data
+value of GeoTIFF members. PCRaster output requires a north-up grid with square
+cells and eastward-increasing column coordinates. Use ``--format tif`` to produce
+GeoTIFFs such as :file:`kp/kp00000001.tif`. The manifest records the wind
+and humidity inputs for each output.
+
+A cell missing from any input is missing in the output, with a warning.
+Supply coverage for the model clone to avoid missing-cell reports during a
+simulation. If any valid cell has a non-positive or non-finite result, the
+tool reports each offending member and aborts before writing any member.
+In either output format, it also rejects a valid result that equals
+``--nodata``.
+Results above the maximum of the ``kp`` input range, 1 by default, are
+written with a warning.
+
+The tool treats a cell as missing only when its value is not finite or equals
+the no-data value its input declares. Cells outside a dataset's coverage,
+such as over the sea, can hold ``0`` without a no-data declaration, either in
+the product itself or after a conversion that drops its fill value. Where both
+wind speed and relative humidity are ``0``, the result is
+:math:`0.482 + 0.024 \cdot \ln(B)`, about 0.554 to 0.564 for fetch distances
+of 20 to 30 m. That is below the default maximum of 1, so the tool writes
+these cells without a warning. Check how your inputs store these cells. If
+they hold ``0``, replace their values in each input with a value that the
+raster declares as no-data, declaring one if it has none, before running
+``kp``. Select these cells with the dataset's coverage or land mask, if it
+provides one, rather than the model domain, which can include zero-filled
+cells. The tool reads only cell values and the declared no-data value, not
+GDAL mask bands. Do not declare ``0`` as the no-data value of the wind speed
+series, because calm cells within the coverage would become missing.
+
+align
+-----
 
 Use ``rubem preprocess align`` to put a source raster on the clone's coordinate reference system (CRS), origin, pixel size, and dimensions. The clone may be a north-up GeoTIFF or PCRaster map. Its cells define the grid, including cells where the clone has missing data.
 
@@ -319,9 +368,11 @@ Python callers can use the same operation directly. The return value is the list
 
     rainfall_files = align("rainfall", "clone.tif", "rainfall_aligned", resampling="average")
 
+``rubem.preprocessing`` is not part of the stable ``rubem.api`` surface (see :doc:`api`) and may change without a minor version bump.
+
 Use the CRS that describes the clone's existing coordinates. ``--clone-crs`` and ``--source-crs`` supply missing metadata. When both inputs have a CRS, the source is reprojected as needed. When neither has a CRS, the tool assumes the same local coordinate system. If only one has a CRS, supply the missing one.
 
-Set ``--value-scale`` for untagged class rasters. A PCRaster value-scale tag supplies the default when present. A tag that RUBEM does not recognize, such as ``VS_NOTDETERMINED``, needs ``--value-scale``. Other sources default to ``scalar``.
+Set ``--value-scale`` for untagged class rasters. A recognized PCRaster value-scale tag sets the value scale, and a different ``--value-scale`` is rejected. A tag that RUBEM does not recognize, such as ``VS_NOTDETERMINED``, needs ``--value-scale``. Other sources default to ``scalar``.
 
 - Scalar values default to ``bilinear``. Use ``average`` to aggregate continuous observations onto coarser cells, or choose ``cubic``, ``nearest``, or ``mode``.
 - Boolean, nominal, ordinal, and directional values default to ``nearest`` and also accept ``mode``. Both methods select existing values.
@@ -330,7 +381,7 @@ Set ``--value-scale`` for untagged class rasters. A PCRaster value-scale tag sup
 Interpolation mixes neighboring cells
 """""""""""""""""""""""""""""""""""""
 
-``bilinear``, the default for scalar data, ``cubic``, and ``average`` compute an aligned cell from several source cells. Check that this is what you want for your dataset. A source that stores missing values as an ordinary number, such as 0 over the sea, has those values mixed into valid cells, for example along a coast. The altered values no longer equal the marker, so they cannot be masked afterwards. The command logs a warning whenever it uses one of these methods.
+``bilinear``, the default for scalar data, ``cubic``, and ``average`` compute an aligned cell from several source cells. Check that this is what you want for your dataset. A source that stores missing values as an ordinary number, such as 0 over the sea, has those values mixed into valid cells, for example along a coast. The altered values no longer equal the marker, so they cannot be masked afterwards. The command logs a warning once per run for each of these methods it uses.
 
 Before aligning, declare the marker as the no-data value or mask those cells; GDAL then leaves them out of the interpolation. For a source that uses 0 only to mark missing data:
 

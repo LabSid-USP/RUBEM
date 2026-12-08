@@ -15,8 +15,7 @@ and an isolated run inside it would nest one process pool in another.
 
 :func:`evaluate` never raises: a candidate outside the admissible region is
 rejected without a run, and any failure of the run or of the evaluation is
-recorded and turned into
-:data:`rubem.calibration.objective.INADMISSIBLE_OBJECTIVE`, so that one failing
+recorded and assigned the failure cost of the selected efficiency, so that one failing
 candidate does not end the calibration. :func:`simulate_best`, which the search
 calls once at the end to keep the series of the candidate it chose, does raise:
 there is one named candidate and nothing to rank a failure behind.
@@ -26,6 +25,7 @@ import copy
 import dataclasses
 import json
 import logging
+import math
 import os
 import shutil
 import tempfile
@@ -39,12 +39,14 @@ from pathlib import Path
 import numpy as np
 
 from ..configuration.model_configuration_file_v1 import VARIABLE_IDS
+from . import Efficiency
 from .modflow_parameters import ModflowCatalog
 from .objective import (
     INADMISSIBLE_OBJECTIVE,
     Series,
     StationMetrics,
     evaluate_series,
+    mean_efficiency,
     objective,
     read_series,
 )
@@ -106,6 +108,14 @@ class EvaluationContext:
         MODFLOW values of a candidate into its document. ``None``, the default,
         when the configuration does not enable MODFLOW.
     :type modflow: rubem.calibration.modflow_parameters.ModflowCatalog | None
+
+    :param attempt: Identifies the calibration attempt that dispatched the
+        evaluation, and is copied into its record. A resumed calibration uses
+        it to recognize a record that a worker of an earlier attempt, still
+        running after its parent died, publishes later. ``None`` by default.
+    :type attempt: str | None
+
+    :param efficiency: Efficiency used to rank the candidate.
     """
 
     document: dict
@@ -119,6 +129,13 @@ class EvaluationContext:
     space: DecisionSpace = field(default_factory=decision_space)
     stations: tuple[str, ...] | None = None
     modflow: ModflowCatalog | None = None
+    attempt: str | None = None
+    efficiency: str = "nse"
+
+    @property
+    def failure_cost(self) -> float:
+        """Retain the NSE penalty. A KGE failure ranks behind every finite KGE cost."""
+        return INADMISSIBLE_OBJECTIVE if self.efficiency == "nse" else math.inf
 
 
 def evaluate(vector: Sequence[float] | np.ndarray, context: EvaluationContext) -> float:
@@ -140,7 +157,7 @@ def evaluate(vector: Sequence[float] | np.ndarray, context: EvaluationContext) -
     :type context: EvaluationContext
 
     :return: The objective value, or
-        :data:`rubem.calibration.objective.INADMISSIBLE_OBJECTIVE` when the
+        the failure cost of the selected efficiency when the
         candidate was rejected or its evaluation failed.
     :rtype: float
     """
@@ -150,9 +167,9 @@ def evaluate(vector: Sequence[float] | np.ndarray, context: EvaluationContext) -
         parameters = context.space.to_parameters(vector)
     except ValueError as error:
         _write_record(
-            context, started_at, {}, None, {}, INADMISSIBLE_OBJECTIVE, 0.0, _describe(error)
+            context, started_at, {}, None, {}, context.failure_cost, 0.0, _describe(error)
         )
-        return INADMISSIBLE_OBJECTIVE
+        return context.failure_cost
 
     if not context.space.is_admissible(vector):
         logger.debug("Rejecting an inadmissible candidate without running the model.")
@@ -162,15 +179,18 @@ def evaluate(vector: Sequence[float] | np.ndarray, context: EvaluationContext) -
             parameters,
             None,
             {},
-            INADMISSIBLE_OBJECTIVE,
+            context.failure_cost,
             time.perf_counter() - started,
             _INADMISSIBLE_ERROR,
         )
-        return INADMISSIBLE_OBJECTIVE
+        return context.failure_cost
 
     output_dir = tempfile.mkdtemp(prefix="evaluation-", dir=context.temp_dir)
     try:
-        nse, metrics = _run_and_evaluate(context, parameters, output_dir)
+        score, metrics = _run_and_evaluate(context, parameters, output_dir)
+        value = objective(score)
+        if not math.isfinite(value):
+            raise ValueError(f"The {context.efficiency} score produced a non-finite objective.")
     except Exception as error:
         # One failing candidate must not end the calibration: it is recorded and
         # ranked behind every candidate that was actually evaluated.
@@ -181,20 +201,19 @@ def evaluate(vector: Sequence[float] | np.ndarray, context: EvaluationContext) -
             parameters,
             None,
             {},
-            INADMISSIBLE_OBJECTIVE,
+            context.failure_cost,
             time.perf_counter() - started,
             _describe(error),
         )
-        return INADMISSIBLE_OBJECTIVE
+        return context.failure_cost
     finally:
         shutil.rmtree(output_dir, ignore_errors=True)
 
-    value = objective(nse)
     _write_record(
         context,
         started_at,
         parameters,
-        nse,
+        score,
         metrics,
         value,
         time.perf_counter() - started,
@@ -269,7 +288,13 @@ def _run_and_evaluate(
         document, validate_input=context.validate_input, base_dir=context.base_dir
     ).run()
     simulated = read_series(_time_series_table(result, context.variable))
-    return evaluate_series(simulated, context.observed, context.spinup_steps, context.stations)
+    return evaluate_series(
+        simulated,
+        context.observed,
+        context.spinup_steps,
+        context.stations,
+        efficiency=context.efficiency,
+    )
 
 
 def _time_series_table(result, variable: str) -> Path:
@@ -358,7 +383,7 @@ def _write_record(
     context: EvaluationContext,
     started_at: str,
     parameters: dict[str, float],
-    nse: float | None,
+    score: float | None,
     metrics: dict[str, StationMetrics],
     value: float,
     elapsed_seconds: float,
@@ -383,16 +408,19 @@ def _write_record(
     }
     record = {
         "id": uuid.uuid4().hex,
+        "attempt": context.attempt,
         "pid": os.getpid(),
         "started_at": started_at,
         "parameters": parameters,
-        "nse": nse,
+        context.efficiency: score,
         "station_nse": {station: measured["nse"] for station, measured in station_metrics.items()},
         "station_metrics": station_metrics,
-        "objective": value,
+        "objective": value if math.isfinite(value) else None,
         "elapsed_seconds": elapsed_seconds,
         "error": error,
     }
+    if context.efficiency != "nse":
+        record["nse"] = mean_efficiency(metrics, context.stations, Efficiency.nse)
     directory = Path(context.evaluations_dir)
     target = directory / f"{record['id']}.json"
     handle, temporary = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=directory)
