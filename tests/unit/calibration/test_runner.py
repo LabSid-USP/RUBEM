@@ -2049,7 +2049,7 @@ class TestInterruptedSearch:
             for advice in (
                 "died before finishing",
                 "memory",
-                "--workers",
+                "fewer workers",
                 "evaluations.csv",
                 "result.json",
             ):

@@ -654,17 +654,21 @@ class TestWithoutTheNativeDependencies:
         assert "environment.yml" in completed.stdout
 
     @pytest.mark.unit
-    def test_the_command_line_still_exits_where_the_api_raises(self, monkeypatch):
-        """The two front ends share the text, not the exception."""
-        assert _deps.missing_runtime_deps() == [], "this environment has the native dependencies"
+    def test_the_command_line_still_exits_where_the_api_raises(
+        self, monkeypatch, tmp_path, restore_logging
+    ):
+        from rubem.cli import main
+
         # The API imported the function by name, so both bindings are replaced.
         monkeypatch.setattr(_deps, "missing_runtime_deps", lambda: ["pcraster"])
         monkeypatch.setattr(api, "missing_runtime_deps", lambda: ["pcraster"])
+        path = tmp_path / "config.json"
+        path.write_text("{}", encoding="utf-8")
 
         with pytest.raises(SystemExit) as exit_:
-            _deps.require_runtime_deps()
+            main(["run", "-c", str(path)])
         with pytest.raises(ImportError) as imported:
-            Model.from_config({})
+            Model.from_file(path)
 
         assert str(exit_.value) == _deps.runtime_deps_message(["pcraster"])
         assert str(imported.value) == str(exit_.value)

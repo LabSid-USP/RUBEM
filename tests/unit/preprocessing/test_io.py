@@ -10,6 +10,7 @@ from rubem.preprocessing._io import (
     BandType,
     PreprocessingError,
     RasterData,
+    RasterStatistics,
     ValueScale,
     apply_all_nodata_policy,
     check_no_collisions,
@@ -36,6 +37,19 @@ def sample(nodata=-9999.0):
     array = np.arange(9, dtype=np.float32).reshape(3, 3)
     array[0, 0] = nodata
     return array
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ([-9999, 2, 5, np.nan], RasterStatistics(2, 2.0, 5.0)),
+        ([-9999, np.nan], RasterStatistics(0, None, None)),
+    ],
+)
+def test_statistics_use_only_valid_cells(values, expected):
+    raster = RasterData(np.array([values]), -9999, TRANSFORM, "")
+    assert raster.statistics() == expected
 
 
 class TestReadWrite:
