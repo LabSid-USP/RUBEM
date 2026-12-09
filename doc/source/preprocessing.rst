@@ -27,10 +27,11 @@ They write a new manifest with source and target columns after all members
 have been processed. If validation fails before writing starts, an earlier
 manifest may still be present.
 
-Except for ``align``, the commands that read rasters use only the first band
-of each input raster. Extract any other band into its own file first, for
-example with ``gdal_translate -b 3 humidity.tif humidity_03.tif``. They do
-not read GDAL mask bands. To exclude a cell that only a mask marks as
+Except for ``align`` and the commands named below, the commands that read
+rasters use only the first band of each input raster. Extract any other band
+into its own file first, for example with
+``gdal_translate -b 3 humidity.tif humidity_03.tif``. They do not read GDAL
+mask bands. To exclude a cell that only a mask marks as
 missing, first write into it a value that the band declares as no-data.
 ``krige`` uses only the grid of its clone, not its cell values.
 
@@ -40,6 +41,13 @@ or offset. Unpack a band that has them first, for example with
 GDAL then writes the source no-data cells as NaN. Declaring NaN as the new
 no-data value keeps a valid cell that unpacks to the old no-data value, such
 as a calm wind cell, from becoming missing.
+
+``rainy-days``, and ``gee`` for its clone, accept only single-band rasters,
+apply the band's scale and offset, and treat as missing the cells that GDAL's
+mask band marks invalid. ``fill-ndvi`` reads the first band of its NDVI and
+land cover rasters and, as ``align`` does, treats as missing the cells that an
+explicit mask band or a last alpha band marks invalid. Its section describes
+how it uses the NDVI scale and offset.
 
 info
 ----
@@ -413,7 +421,7 @@ A directory contributes its ``.tif``, ``.tiff``, and ``.map`` files in natural o
 .. _preprocess-rainy-days:
 
 Monthly rainy days from daily precipitation
-```````````````````````````````````````````
+-------------------------------------------
 
 Use ``rubem preprocess rainy-days`` to build the twelve monthly values for the
 :ref:`Monthly Rainy Days table <fileformats:Monthly Rainy Days table>`.
@@ -583,7 +591,7 @@ The `toolkit soil script <https://github.com/LabSid-USP/rubem-data-toolkit/blob/
 Each run creates its output directory after every member has downloaded successfully. Choose a new directory for each variable or date range. :file:`provenance.json` records the recipe, source bands, scaling and masks, period, grid, member dates and UTC download time. :file:`manifest.csv` maps the source periods to output paths. A missing collection or month with no valid cells fails the run. To exercise a small live SRTM download with configured credentials, set ``RUBEM_GEE_PROJECT`` to your registered project and run ``pytest -m gee_live``.
 
 Fill gaps in monthly NDVI
-`````````````````````````
+-------------------------
 
 Use ``rubem preprocess fill-ndvi`` to fill missing NDVI cells on the clone grid. The method pairs each month with its land cover and fills each class using observations from that class, as described in section 3.1.5 and illustrated in Figure S6 of the `RUBEM supplementary document <https://doi.org/10.5281/zenodo.6614981>`__.
 
