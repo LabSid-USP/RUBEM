@@ -350,13 +350,27 @@ class TestCliCalibrateOutput:
 
 class TestCliCalibrateFailures:
     @pytest.mark.unit
+    @pytest.mark.parametrize("worker_failed", [False, True])
     def test_a_calibration_error_exits_with_one_without_a_traceback(
-        self, config_path, observed_path, tmp_path, monkeypatch, capsys, restore_logging
+        self,
+        config_path,
+        observed_path,
+        tmp_path,
+        monkeypatch,
+        capsys,
+        restore_logging,
+        worker_failed,
     ):
-        from rubem.calibration.runner import CalibrationError
+        from rubem.calibration.runner import CalibrationError, CalibrationWorkerError
+
+        failure = (
+            CalibrationWorkerError("a worker died")
+            if worker_failed
+            else CalibrationError("every evaluation failed: no such variable")
+        )
 
         def fail(*args, **kwargs):
-            raise CalibrationError("every evaluation failed: no such variable")
+            raise failure
 
         monkeypatch.setattr("rubem.calibration.runner.calibrate", fail)
 
@@ -375,7 +389,8 @@ class TestCliCalibrateFailures:
 
         captured = capsys.readouterr().err
         assert error.value.code == 1
-        assert "every evaluation failed: no such variable" in captured
+        assert str(failure) in captured
+        assert ("--workers" in captured) == worker_failed
         assert "Traceback" not in captured
 
     @pytest.mark.unit

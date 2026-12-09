@@ -11,6 +11,8 @@ from typing import Annotated
 
 import typer
 
+from .gee_cli import app as gee_app
+
 app = typer.Typer(
     help=(
         "Prepare model inputs: inspect, align and convert rasters, build series, "
@@ -19,6 +21,8 @@ app = typer.Typer(
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
 )
+
+app.add_typer(gee_app, name="gee")
 
 
 @app.command()
@@ -33,17 +37,16 @@ def info(
 
     def operation():
         data = read_raster(raster)
-        valid = data.mask()
+        stats = data.statistics()
         print(f"File: {data.source}")
         print(f"Size: {data.cols} columns x {data.rows} rows")
         print(f"Cell: {data.cell_size} (west {data.west}, north {data.north})")
         print(f"Rotated: {'yes' if data.is_rotated else 'no'}")
         print(f"Type: {data.array.dtype}")
         print(f"No-data value: {data.nodata}")
-        print(f"Valid cells: {int(valid.sum())} of {valid.size}")
-        if valid.any():
-            values = data.array[valid]
-            print(f"Range: {values.min()} to {values.max()}")
+        print(f"Valid cells: {stats.valid_cells} of {data.rows * data.cols}")
+        if stats.valid_cells:
+            print(f"Range: {stats.minimum} to {stats.maximum}")
         print(f"Projection: {data.projection or 'none'}")
 
     _run(operation)
@@ -294,6 +297,66 @@ def check_stations_command(
     )
 
 
+@app.command("fill-ndvi")
+def fill_ndvi_command(
+    input_dir: Annotated[
+        Path, typer.Argument(exists=True, file_okay=False, help="Monthly NDVI series directory.")
+    ],
+    prefix: Annotated[str, typer.Option(help="NDVI series prefix.")],
+    land_cover: Annotated[
+        Path, typer.Option(exists=True, file_okay=False, help="Land cover series directory.")
+    ],
+    land_cover_prefix: Annotated[str, typer.Option(help="Land cover series prefix.")],
+    clone: Annotated[
+        Path, typer.Option(exists=True, dir_okay=False, help="Reference raster geometry.")
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "-o", "--output-dir", help="New directory for the filled series and audit tables."
+        ),
+    ],
+    last_step: Annotated[int, typer.Option(min=1, help="Last monthly NDVI step (inclusive).")],
+    start_year: Annotated[
+        int, typer.Option(min=1, max=9999, help="Calendar year of the first selected step.")
+    ],
+    start_month: Annotated[
+        int, typer.Option(min=1, max=12, help="Calendar month of the first selected step.")
+    ],
+    first_step: Annotated[
+        int, typer.Option(min=1, help="First monthly NDVI step (inclusive).")
+    ] = 1,
+    land_cover_mode: Annotated[
+        str,
+        typer.Option(
+            help="annual (member numbered by calendar year) or steps (carry forward the latest land cover)."
+        ),
+    ] = "annual",
+) -> None:
+    """Fill monthly NDVI gaps using observed means by land cover class."""
+    from .._deps import require_runtime_deps
+
+    require_runtime_deps()
+    from .fill_ndvi import fill_ndvi
+
+    for path in _run(
+        lambda: fill_ndvi(
+            input_dir,
+            prefix,
+            land_cover,
+            land_cover_prefix,
+            clone,
+            output_dir,
+            first_step=first_step,
+            last_step=last_step,
+            start_year=start_year,
+            start_month=start_month,
+            land_cover_mode=land_cover_mode,
+        )
+    ):
+        print(path)
+
+
 @app.command("krige")
 def krige_command(
     stations: Annotated[
@@ -381,6 +444,80 @@ def krige_command(
 
     for path in _run(operation):
         print(path)
+
+
+@app.command("rainy-days")
+def rainy_days_command(
+    source: Annotated[
+        Path, typer.Argument(exists=True, help="Station CSV or directory of daily GeoTIFFs.")
+    ],
+    output: Annotated[
+        Path,
+        typer.Option("-o", "--output", dir_okay=False, help="Monthly model lookup table to write."),
+    ],
+    inspection: Annotated[
+        Path | None,
+        typer.Option(
+            "--inspection",
+            dir_okay=False,
+            help="Inspection CSV (default: <output stem>_stations.csv, or _cells.csv for grids).",
+        ),
+    ] = None,
+    clone: Annotated[
+        Path | None,
+        typer.Option(
+            "--clone", exists=True, dir_okay=False, help="Catchment mask for gridded input."
+        ),
+    ] = None,
+    delimiter: Annotated[
+        str, typer.Option("--delimiter", help="Column delimiter of the station CSV.")
+    ] = ";",
+    threshold: Annotated[
+        float,
+        typer.Option(
+            "--threshold", min=0, help="Positive rainfall threshold for a rainy day (mm/day)."
+        ),
+    ] = 0.1,
+    period: Annotated[
+        str | None, typer.Option("--period", help="Inclusive range of years, YYYY-YYYY.")
+    ] = None,
+    max_missing: Annotated[
+        float,
+        typer.Option(
+            "--max-missing",
+            min=0,
+            max=1,
+            help="Maximum missing fraction of a station-month or cell-month.",
+        ),
+    ] = 0.0,
+) -> None:
+    """Build the monthly rainy days lookup table from daily precipitation."""
+    from .rainy_days import build_rainy_days
+
+    for path in _run(
+        lambda: build_rainy_days(
+            source,
+            output,
+            inspection=inspection,
+            clone=clone,
+            delimiter=delimiter,
+            threshold=threshold,
+            period=_parse_period(period),
+            max_missing=max_missing,
+        )
+    ):
+        print(path)
+
+
+def _parse_period(period: str | None) -> tuple[int, int] | None:
+    import re
+
+    if period is None:
+        return None
+    match = re.fullmatch(r"([0-9]{4})-([0-9]{4})", period)
+    if not match:
+        raise ValueError("--period must be an inclusive year range, e.g. 1991-2020.")
+    return int(match[1]), int(match[2])
 
 
 @app.command("kp")

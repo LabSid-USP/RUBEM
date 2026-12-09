@@ -32,8 +32,9 @@ warnings.warn(
     stacklevel=2,
 )
 
+import errno
 import os
-import time
+import stat
 
 import numpy as np
 import pykrige.kriging_tools as kt
@@ -42,6 +43,22 @@ from osgeo import gdal
 from pcraster import *
 from pcraster.framework import *
 from pykrige.ok import OrdinaryKriging
+
+
+def _resolve_directory(path):
+    """Return the real path of a directory, raising the error ``os.chdir(path)`` raises.
+
+    :raises OSError: The error of ``os.stat(path)`` if the path cannot be reached.
+    :raises NotADirectoryError: If the path is not a directory.
+    :raises PermissionError: If the process may not search the directory.
+    """
+    path = os.fspath(path)
+    if not stat.S_ISDIR(os.stat(path).st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
+    # os.chdir() checks the effective ids; os.access() checks the real ones by default.
+    if not os.access(path, os.X_OK, effective_ids=os.access in os.supports_effective_ids):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+    return os.path.realpath(path)
 
 
 class Krige_Interpolation(DynamicModel):
@@ -75,7 +92,9 @@ class Krige_Interpolation(DynamicModel):
         lry = uly + (ds.RasterYSize * yres)
         self.gridx = np.arange(ulx + (xres / 2), lrx, xres)
         self.gridy = np.arange(lry + (-yres / 2), uly, -yres)
-        os.chdir(self.Files_path)
+        # Resolve the directory once: the time steps neither depend on the caller's
+        # working directory nor start from a path that is not a directory.
+        self._directory = _resolve_directory(self.Files_path)
 
         # User must define Number of lags (depends on the number of stations)
         self.n_lags = 25
@@ -86,9 +105,9 @@ class Krige_Interpolation(DynamicModel):
         :returns: tss files interpolated
         :rtype:PCRaster MAP Series"""
 
-        t = scalar(self.currentStep)
-        x = int(np.unique(pcr2numpy(t + 1, -999)))
-        rain_data = np.genfromtxt(self.rain_file, delimiter=";")
+        x = self.currentTimeStep() + 1
+        # A relative station file is read from the output directory.
+        rain_data = np.genfromtxt(os.path.join(self._directory, self.rain_file), delimiter=";")
         values = rain_data[:, x]
         result = np.all(values == values[0])
         if result:
@@ -122,20 +141,26 @@ class Krige_Interpolation(DynamicModel):
         self.rain = numpy2pcr(Scalar, self.z1, -999)
 
         # Second argument correspond to files prefix (e.g. 'prec','etp','kp')
-        self.report(self.rain, "prec")
+        self.report(self.rain, os.path.join(self._directory, "prec"))
+
+
+def main(output_dir, dem, stations, timesteps):
+    """Run the example and display elapsed time."""
+    from time import perf_counter
+
+    start = perf_counter()
+    model = Krige_Interpolation(output_dir, dem, stations)
+    DynamicFramework(model, timesteps).run()
+    print(f"Elapsed time: {perf_counter() - start} seconds")
 
 
 if __name__ == "__main__":
     # Example invocation; edit the paths before running the module directly.
-    t1 = time.time()
     # Number of timesteps must to be <= csv columns data
     nrOfTimeSteps = 20
-    myModel = Krige_Interpolation(
+    main(
         "/path/for/output/files/",
         "/path/and/filename/dem.map",
         "/path/and/filename/CSV/file/data.csv",
+        nrOfTimeSteps,
     )
-    dynamicModel = DynamicFramework(myModel, nrOfTimeSteps)
-    dynamicModel.run()
-
-    print("Elapsed time: {} seconds".format(time.time() - t1))

@@ -16,6 +16,9 @@ Added
 - Added ``--nodata VALUE`` to ``rubem preprocess tif2map`` and ``tif2mapseries``, which replaces the declared no-data value of every input GeoTIFF for the conversion. Both commands stop before writing any map when an input's data type cannot store the value exactly (`#388 <https://github.com/LabSid-USP/RUBEM/issues/388>`__).
 - Added ``rubem preprocess check-stations``, which tests monthly rainfall stations for breaks before kriging: each station is compared with the regional vector of Hiez (1977) fitted on the other stations, and the cumulative deviations of its annual ratio to that reference give Buishand's Q and R statistics, the extreme year and a flag at a chosen significance level. A summary CSV has one row per station, and an optional series CSV has the double mass and cumulative deviation columns per station and year; ``rubem.preprocessing.station_consistency.check_stations`` runs the same check from Python (`#386 <https://github.com/LabSid-USP/RUBEM/issues/386>`__).
 - Added ``rubem preprocess align`` to reproject and resample a raster or directory onto the exact clone grid, with value-scale-aware resampling, ``--band`` selection for multi-band sources, a warning when interpolation mixes neighboring cells, and checks for incomplete coverage (`#384 <https://github.com/LabSid-USP/RUBEM/issues/384>`__).
+- Added ``rubem preprocess rainy-days`` to build the monthly lookup table from daily station records or clone-masked precipitation rasters (`#385 <https://github.com/LabSid-USP/RUBEM/issues/385>`__).
+- Added optional Earth Engine preprocessing commands to download monthly hydrological inputs and static rasters directly on the clone grid, with source provenance (`#377 <https://github.com/LabSid-USP/RUBEM/issues/377>`__).
+- Added ``rubem preprocess fill-ndvi`` to fill monthly NDVI gaps using observed means by land cover class and report which criterion filled each class (`#383 <https://github.com/LabSid-USP/RUBEM/issues/383>`__).
 - Added ``rubem calibrate``: a differential evolution (SciPy) over the free
   calibration parameters, with ``w3`` derived from the other two weights,
   minimizing ``1000 (100 (1 - NSE))^2`` on the station series of one output
@@ -191,6 +194,7 @@ Added
 Changed
 ```````
 
+- Library operations raise exceptions instead of exiting: the runtime, preprocessing and calibration dependency checks raise ``MissingDependencyError`` (an ``ImportError``) instead of ``SystemExit``, and only the command line turns it into an exit. Error messages from ``migrate_legacy_file()`` and ``calibrate()`` no longer name command-line options; the CLI adds ``--force`` and ``--workers`` hints. The functions of the legacy preprocessing scripts keep the caller's working directory, and ``tif2map()`` and ``pcrTss2Tif()`` report each source path through an optional ``on_file`` callback, and Ruff rejects command-line imports in library modules. The configuration file check moves to ``rubem.validation.config_path.validate_config_path()``, which raises ``ValueError``; the ``--configfile`` option translates it and no longer reports unexpected errors as invalid arguments (`#406 <https://github.com/LabSid-USP/RUBEM/issues/406>`__, `#407 <https://github.com/LabSid-USP/RUBEM/issues/407>`__).
 - The model overview states, next to the equations they modify, the six rules the model applies
   beyond the published formulation and confirmed by the model authors: the zero floor of the
   root zone storage, the saturated root zone of open water cells, the saturation-excess runoff
@@ -361,6 +365,7 @@ Fixed
 Removed
 ```````
 
+- ``rubem.validation.cli_validators.file_path_cli_arg_validator()``, the argparse check of the configuration file path: the ``--configfile`` option calls ``rubem.validation.config_path.validate_config_path()`` instead (`#406 <https://github.com/LabSid-USP/RUBEM/issues/406>`__).
 - Replaced the PyInstaller bundles with sdist/wheel distributions verified by
   the release pipeline.
 

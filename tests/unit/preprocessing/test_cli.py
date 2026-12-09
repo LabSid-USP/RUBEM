@@ -119,6 +119,47 @@ class TestPreprocessCommand:
         assert "Traceback" not in captured
 
     @pytest.mark.unit
+    def test_fill_ndvi_runs_with_cli_arguments_and_reports_input_errors(
+        self, tmp_path, capsys, restore_logging
+    ):
+        config = write_synthetic_dataset(str(tmp_path))
+        output = tmp_path / "filled"
+        args = [
+            "preprocess",
+            "fill-ndvi",
+            config["DIRECTORIES"]["ndvi"],
+            "--prefix",
+            "ndvi",
+            "--land-cover",
+            config["DIRECTORIES"]["landuse"],
+            "--land-cover-prefix",
+            "cob",
+            "--land-cover-mode",
+            "steps",
+            "--clone",
+            config["RASTERS"]["clone"],
+            "--output-dir",
+            str(output),
+            "--last-step",
+            "1",
+            "--start-year",
+            "2000",
+            "--start-month",
+            "1",
+        ]
+
+        main(args)
+        captured = capsys.readouterr()
+        assert "Step 1 filled cells: criterion 1=0, 2=0, 3=0" in captured.out
+        assert str(output / "ndvi0000.001") in captured.out
+        assert (output / "ndvi0000.001").is_file()
+
+        with pytest.raises(SystemExit) as error:
+            main(args)
+        assert error.value.code == 1
+        assert "Choose a new output directory" in capsys.readouterr().err
+
+    @pytest.mark.unit
     def test_align_prints_the_written_path(self, tmp_path, capsys, restore_logging):
         config = write_synthetic_dataset(str(tmp_path))
         dem = config["RASTERS"]["dem"]
@@ -196,3 +237,109 @@ class TestPreprocessCommand:
         captured = capsys.readouterr()
         assert captured.out.strip() == str(out / "months_band2.tif")
         assert "Using only band 2 of" in captured.err
+
+    @pytest.mark.unit
+    def test_rainy_days_translates_cli_arguments(self, tmp_path, mocker, capsys, restore_logging):
+        source, output, inspection = (
+            tmp_path / name for name in ("daily.csv", "basin.txt", "stations.csv")
+        )
+        source.touch()
+        build = mocker.patch(
+            "rubem.preprocessing.rainy_days.build_rainy_days", return_value=(output, inspection)
+        )
+        options = "--period 1991-2020 --delimiter , --threshold 2 --max-missing 0.1".split()
+
+        main(
+            [
+                "preprocess",
+                "rainy-days",
+                str(source),
+                "-o",
+                str(output),
+                "--inspection",
+                str(inspection),
+                *options,
+            ]
+        )
+
+        build.assert_called_once_with(
+            source,
+            output,
+            inspection=inspection,
+            clone=None,
+            period=(1991, 2020),
+            delimiter=",",
+            threshold=2,
+            max_missing=0.1,
+        )
+        assert capsys.readouterr().out.splitlines() == [str(output), str(inspection)]
+
+    @pytest.mark.unit
+    def test_rainy_days_cli_defaults_match_the_library(
+        self, tmp_path, mocker, capsys, restore_logging
+    ):
+        import inspect
+
+        from rubem.preprocessing.rainy_days import build_rainy_days
+
+        source, output = tmp_path / "daily.csv", tmp_path / "basin.txt"
+        source.touch()
+        build = mocker.patch(
+            "rubem.preprocessing.rainy_days.build_rainy_days", return_value=(output, output)
+        )
+
+        main(["preprocess", "rainy-days", str(source), "-o", str(output)])
+
+        library = inspect.signature(build_rainy_days).parameters
+        passed = build.call_args.kwargs
+        for name in ("inspection", "clone", "delimiter", "threshold", "period", "max_missing"):
+            assert passed[name] == library[name].default, name
+        assert passed["threshold"] == 0.1
+
+    @pytest.mark.unit
+    def test_rainy_days_rejects_invalid_period_spelling(self, tmp_path, capsys, restore_logging):
+        source = tmp_path / "daily.csv"
+        source.touch()
+        with pytest.raises(SystemExit) as error:
+            main(
+                [
+                    "preprocess",
+                    "rainy-days",
+                    str(source),
+                    "-o",
+                    str(tmp_path / "basin.txt"),
+                    "--period",
+                    "1991:2020",
+                ]
+            )
+        assert error.value.code == 1
+        assert "--period" in capsys.readouterr().err
+
+    @pytest.mark.unit
+    def test_missing_grid_dependencies_are_catchable_in_python(
+        self, tmp_path, monkeypatch, restore_logging
+    ):
+        from rubem import _deps
+        from rubem.preprocessing.rainy_days import build_rainy_days
+
+        monkeypatch.setattr(_deps, "missing_runtime_deps", lambda: ["osgeo"])
+        clone = tmp_path / "clone.map"
+        clone.touch()
+        output = tmp_path / "table.txt"
+        with pytest.raises(ImportError) as python_error:
+            build_rainy_days(tmp_path, output, clone=clone)
+        with pytest.raises(SystemExit) as cli_error:
+            main(
+                [
+                    "preprocess",
+                    "rainy-days",
+                    str(tmp_path),
+                    "--clone",
+                    str(clone),
+                    "-o",
+                    str(output),
+                ]
+            )
+        assert (
+            str(cli_error.value) == str(python_error.value) == _deps.runtime_deps_message(["osgeo"])
+        )

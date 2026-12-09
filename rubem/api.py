@@ -48,7 +48,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ._deps import missing_runtime_deps, runtime_deps_message
+from ._deps import require_runtime_deps
 from ._paths import PathInput
 from .configuration._problems import ConfigurationError
 from .configuration.output_format import OutputFileFormat, TimeSeriesFileFormat
@@ -160,7 +160,7 @@ class Model:
         :raises ConfigurationError: If the inputs carry blocking problems, unless
             ``allow_blocking_problems`` is set.
         """
-        _require_runtime_deps()
+        require_runtime_deps()
         from .configuration.model_configuration import ModelConfiguration
 
         configuration = ModelConfiguration(
@@ -205,7 +205,7 @@ class Model:
         :raises ConfigurationError: If the inputs carry blocking problems, unless
             ``allow_blocking_problems`` is set.
         """
-        _require_runtime_deps()
+        require_runtime_deps()
         from .configuration.model_configuration import ModelConfiguration
 
         if not isinstance(config, ModelConfiguration):
@@ -234,7 +234,7 @@ class Model:
         :raises ImportError: If PCRaster or GDAL are not installed.
         :raises Exception: Whatever the simulation itself raises, unchanged.
         """
-        _require_runtime_deps()
+        require_runtime_deps()
         from .core import DynamicFrameworkWrapper
 
         logger.info("Starting an in-process run.")
@@ -278,7 +278,7 @@ class Model:
         :raises ImportError: If PCRaster or GDAL are not installed.
         :raises RuntimeError: If the subprocess dies before the run finishes.
         """
-        _require_runtime_deps()
+        require_runtime_deps()
         logger.info("Starting an isolated run in a spawned subprocess.")
         executor = ProcessPoolExecutor(
             max_workers=1,
@@ -324,26 +324,13 @@ def _run_document(
     :param allow_blocking_problems: Whether to run past blocking problems.
     :return: The :class:`RunResult` of the run, as a JSON-able dictionary.
     """
-    from .configuration.model_configuration import ModelConfiguration
-    from .core import DynamicFrameworkWrapper
-
-    configuration = ModelConfiguration(
-        document, validate_input, base_dir, allow_blocking_problems=allow_blocking_problems
+    model = Model.from_config(
+        document,
+        validate_input=validate_input,
+        base_dir=base_dir,
+        allow_blocking_problems=allow_blocking_problems,
     )
-    started = time.perf_counter()
-    DynamicFrameworkWrapper(configuration).run()
-    elapsed = time.perf_counter() - started
-    return _result_to_json(_describe_run(configuration, elapsed))
-
-
-def _require_runtime_deps() -> None:
-    """Raise with the installation guidance when PCRaster or GDAL are missing.
-
-    :raises ImportError: If any conda-only runtime dependency is missing.
-    """
-    missing = missing_runtime_deps()
-    if missing:
-        raise ImportError(runtime_deps_message(missing))
+    return _result_to_json(model.run())
 
 
 def _describe_run(configuration: "ModelConfiguration", elapsed_seconds: float) -> RunResult:
