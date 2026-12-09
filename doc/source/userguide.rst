@@ -1609,12 +1609,15 @@ Use ``-h`` or ``--help`` to get a brief description of each command and its argu
                                      best1exp]
      --polish / --no-polish          Refine the best candidate with a local
                                      search.  [default: no-polish]
+     --sensitivity-check             Check each free parameter and stop before the search.
      --allow-blocking-problems       Search even if the input validation finds
                                      blocking problems; they are logged as errors
                                      instead of stopping the calibration.
      -h, --help                      Show this message and exit.
 
-``calibrate`` needs SciPy, which comes with ``pip install
+For a report on which free parameters affect the compared series, use ``--sensitivity-check``. See :ref:`calibration:Sensitivity check`.
+
+The calibration search needs SciPy, which comes with ``pip install
 "rubem[calibration]"``. It writes ``observed.csv`` (what the observations offer
 at each station, before the search), ``provenance.json`` (the environment and
 the command line that produced the run, also before the search),
