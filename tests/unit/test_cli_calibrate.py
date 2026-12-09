@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -45,6 +47,7 @@ class FakeCalibration:
                 "x": 0.5,
             },
             best_nse=best_nse,
+            best_efficiency=best_nse,
             best_objective=169000.0,
             evaluations=128,
             generations=2,
@@ -58,8 +61,8 @@ class FakeCalibration:
             stations_csv=Path(run_dir) / "stations.csv",
         )
 
-    def __call__(self, config_path, observed_path, run_dir, settings):
-        self.calls.append((config_path, observed_path, run_dir, settings))
+    def __call__(self, config_path, observed_path, run_dir, settings, *, argv=()):
+        self.calls.append((config_path, observed_path, run_dir, settings, argv))
         return self.result
 
 
@@ -76,25 +79,30 @@ class TestCliCalibrateArgumentsReachTheRunner:
         self, config_path, observed_path, tmp_path, fake_calibration, restore_logging
     ):
         run_dir = tmp_path / "calibration"
+        arguments = [
+            "calibrate",
+            "-c",
+            str(config_path),
+            "--observed",
+            str(observed_path),
+            "-o",
+            str(run_dir),
+        ]
 
-        main(
-            [
-                "calibrate",
-                "-c",
-                str(config_path),
-                "--observed",
-                str(observed_path),
-                "-o",
-                str(run_dir),
-            ]
-        )
+        main(arguments)
 
-        (given_config, given_observed, given_run_dir, settings) = fake_calibration.calls[0]
+        given_config, given_observed, given_run_dir, settings, argv = fake_calibration.calls[0]
         assert Path(given_config) == config_path
         assert Path(given_observed) == observed_path
         assert Path(given_run_dir) == run_dir
+        # ``main`` is given the arguments without a program name, and the
+        # invocation recorded for the runner puts ``rubem`` in front of them.
+        assert argv == ("rubem", *arguments)
+        assert settings.efficiency == "nse"
         assert settings.variable == "arn"
         assert settings.spinup_steps == 0
+        assert (settings.tol, settings.atol) == (0.01, 0)
+        assert (settings.stall_generations, settings.stall_min_delta_nse) == (0, 0.001)
         assert settings.maxiter == 100
         assert settings.popsize == 15
         assert settings.seed is None
@@ -106,10 +114,20 @@ class TestCliCalibrateArgumentsReachTheRunner:
         assert settings.fixed is None
         assert settings.stations is None
         assert settings.allow_blocking_problems is False
+        assert settings.allow_undefined_stations is False
+        assert settings.resume is False
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("stall_option", ["--stall-min-delta", "--stall-min-delta-nse"])
     def test_every_option_reaches_the_settings(
-        self, config_path, observed_path, tmp_path, fake_calibration, restore_logging
+        self,
+        config_path,
+        observed_path,
+        tmp_path,
+        fake_calibration,
+        capsys,
+        restore_logging,
+        stall_option,
     ):
         temp_dir = tmp_path / "scratch"
 
@@ -124,12 +142,23 @@ class TestCliCalibrateArgumentsReachTheRunner:
                 str(tmp_path / "calibration"),
                 "--variable",
                 "rnf",
+                "--efficiency",
+                "kge-prime",
                 "--spinup-steps",
                 "12",
                 "--maxiter",
                 "3",
                 "--popsize",
                 "4",
+                "--tol",
+                "0.05",
+                "--atol",
+                "2",
+                "--stall-generations",
+                "3",
+                stall_option,
+                "0.02",
+                "--allow-undefined-stations",
                 "--seed",
                 "7",
                 "--workers",
@@ -140,13 +169,66 @@ class TestCliCalibrateArgumentsReachTheRunner:
         )
 
         settings = fake_calibration.calls[0][3]
+        assert "Best KGE-PRIME: 0.870000" in capsys.readouterr().out
+        assert settings.efficiency == "kge-prime"
         assert settings.variable == "rnf"
         assert settings.spinup_steps == 12
         assert settings.maxiter == 3
+        assert (settings.tol, settings.atol) == (0.05, 2)
+        assert (settings.stall_generations, settings.stall_min_delta_nse) == (3, 0.02)
+        assert settings.allow_undefined_stations is True
         assert settings.popsize == 4
         assert settings.seed == 7
         assert settings.workers == 2
         assert Path(settings.temp_dir) == temp_dir
+
+    @pytest.mark.unit
+    def test_resume_keeps_the_saved_budget_unless_a_new_total_is_given(
+        self, config_path, observed_path, tmp_path, fake_calibration, restore_logging
+    ):
+        """``--resume`` is the only signal the runner gets; an omitted budget stays unset."""
+        main(
+            [
+                "calibrate",
+                "-c",
+                str(config_path),
+                "--observed",
+                str(observed_path),
+                "-o",
+                str(tmp_path / "calibration"),
+                "--resume",
+            ]
+        )
+
+        settings = fake_calibration.calls[0][3]
+        assert settings.resume is True
+        assert settings.maxiter is None
+        assert settings.seed is None
+
+        main(
+            [
+                "calibrate",
+                "-c",
+                str(config_path),
+                "--observed",
+                str(observed_path),
+                "-o",
+                str(tmp_path / "continued"),
+                "--resume",
+                "--maxiter",
+                "4",
+                "--workers",
+                "2",
+                "--seed",
+                "3",
+            ]
+        )
+
+        continued = fake_calibration.calls[1][3]
+        assert continued.resume is True
+        assert continued.maxiter == 4
+        assert continued.workers == 2
+        assert continued.seed == 3
 
     @pytest.mark.unit
     def test_the_runner_keeps_its_own_default_worker_count(
@@ -183,6 +265,29 @@ class TestCliCalibrateArgumentsReachTheRunner:
         )
 
         assert fake_calibration.calls[0][3].workers == 7
+
+    @pytest.mark.unit
+    def test_main_without_arguments_forwards_sys_argv(
+        self, config_path, observed_path, tmp_path, fake_calibration, monkeypatch, restore_logging
+    ):
+        # The default is the process command line, program name included,
+        # rather than a name invented for the entry point.
+        run_dir = tmp_path / "calibration"
+        forwarded = [
+            "/usr/bin/rubem",
+            "calibrate",
+            "-c",
+            str(config_path),
+            "--observed",
+            str(observed_path),
+            "-o",
+            str(run_dir),
+        ]
+        monkeypatch.setattr(sys, "argv", forwarded)
+
+        main()
+
+        assert fake_calibration.calls[0][4] == tuple(forwarded)
 
 
 class TestCliCalibrateOutput:
@@ -361,6 +466,7 @@ class TestCliCalibrateFailures:
             ("--workers", "0"),
             ("--workers", "-1"),
             ("--spinup-steps", "-1"),
+            ("--stall-min-delta-nse", "-0.01"),
         ],
     )
     def test_a_search_size_outside_its_range_is_rejected(
@@ -461,33 +567,36 @@ class TestCliCalibrateHelp:
         assert error.value.code == 0
         output = capsys.readouterr().out
         assert "Calibrate the model parameters against an observed series." in output
+        words = output.replace(",", " ").split()
         for option in (
             "--configfile",
             "--observed",
             "--run-dir",
             "--variable",
+            "--efficiency",
             "--spinup-steps",
             "--maxiter",
             "--popsize",
+            "--stall-min-delta",
+            "--stall-min-delta-nse",
             "--seed",
             "--workers",
             "--temp-dir",
             "--bound",
             "--fix",
             "--stations",
+            "--allow-undefined-stations",
             "--init",
             "--strategy",
             "--polish",
             "--no-polish",
+            "--resume",
         ):
-            assert option in output, f"missing option: {option}\n{output}"
+            assert option in words, f"missing option: {option}\n{output}"
 
     @pytest.mark.unit
     def test_importing_the_command_line_does_not_need_scipy(self):
         """The CLI module stays importable without the optional extra."""
-        import subprocess
-        import sys
-
         completed = subprocess.run(
             [sys.executable, "-c", "import sys, rubem.cli; print('scipy' in sys.modules)"],
             cwd=Path(__file__).resolve().parents[2],
@@ -642,9 +751,7 @@ class TestCliCalibrateProgress:
 
     @pytest.mark.unit
     @pytest.mark.slow
-    def test_a_real_calibration_prints_the_budget_and_one_line_per_generation(
-        self, tmp_path, capsys, restore_logging
-    ):
+    def test_a_real_calibration_prints_the_budget_and_one_line_per_generation(self, tmp_path):
         """The whole command, on the synthetic dataset, with a search of two generations.
 
         The observations are the series the configuration itself wrote, so the
@@ -663,29 +770,41 @@ class TestCliCalibrateProgress:
         observed.write_bytes(Model.from_config(config).run().time_series["arn"][0].read_bytes())
         run_dir = tmp_path / "calibration"
 
-        main(
-            [
-                "calibrate",
-                "-c",
-                str(config_file),
-                "--observed",
-                str(observed),
-                "-o",
-                str(run_dir),
-                "--maxiter",
-                "1",
-                "--popsize",
-                "1",
-                "--workers",
-                "2",
-                "--seed",
-                "1",
-                "--temp-dir",
-                str(tmp_path / "temp"),
-            ]
+        command = [
+            sys.executable,
+            "-B",
+            "-m",
+            "rubem",
+            "calibrate",
+            "-c",
+            str(config_file),
+            "--observed",
+            str(observed),
+            "-o",
+            str(run_dir),
+            "--maxiter",
+            "1",
+            "--popsize",
+            "1",
+            "--workers",
+            "2",
+            "--seed",
+            "0",
+            "--temp-dir",
+            str(tmp_path / "temp"),
+        ]
+        result = subprocess.run(
+            command,
+            cwd=Path(__file__).resolve().parents[2],
+            capture_output=True,
+            text=True,
+            check=True,
         )
+        provenance = json.loads((run_dir / "provenance.json").read_text(encoding="utf-8"))
+        assert provenance["argv"] == command
+        assert provenance["settings"]["seed"] == 0
 
-        output = capsys.readouterr().out
+        output = result.stdout
         assert "Calibrating 8 free parameter(s)" in output, output
         assert "compares 3 time step(s)" in output, output
         assert "Generation 1:" in output, output

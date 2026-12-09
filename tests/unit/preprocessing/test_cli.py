@@ -101,3 +101,129 @@ class TestPreprocessCommand:
         assert error.value.code == 1
         assert "cannot be opened as a raster" in captured.err
         assert "Traceback" not in captured.err
+
+    @pytest.mark.unit
+    def test_check_stations_reports_and_maps_errors(self, tmp_path, capsys, restore_logging):
+        source, report = tmp_path / "stations.csv", tmp_path / "report.csv"
+        series = tmp_path / "series.csv"
+        months = [f"{10 + (month * 7) % 5}" for month in range(120)]
+        source.write_text(
+            "".join(
+                f"{i},0," + ",".join(str(i * float(v)) for v in months) + "\n" for i in range(1, 7)
+            )
+        )
+        command = [
+            "preprocess",
+            "check-stations",
+            str(source),
+            "--start-year",
+            "2000",
+            "--delimiter",
+            ",",
+            "--significance",
+            "0.05",
+            "--exclude-from-reference",
+            "5",
+            "--series",
+            str(series),
+            "-o",
+        ]
+
+        main([*command, str(report)])
+        output = capsys.readouterr().out
+        assert str(report) in output
+        assert "Tested 6 of 6 stations at the 5% level per statistic; flagged 0." in output
+        assert report.is_file() and series.is_file()
+
+        with pytest.raises(SystemExit) as error:
+            main([*command, str(source)])
+        assert error.value.code == 1
+        assert "different files" in capsys.readouterr().err
+
+        blocker = tmp_path / "blocker.txt"
+        blocker.write_text("kept\n")
+        with pytest.raises(SystemExit) as error:
+            main([*command, str(blocker / "report.csv")])
+        assert error.value.code == 1
+        captured = capsys.readouterr().err
+        assert "inside a file" in captured
+        assert "Traceback" not in captured
+
+    @pytest.mark.unit
+    def test_align_prints_the_written_path(self, tmp_path, capsys, restore_logging):
+        config = write_synthetic_dataset(str(tmp_path))
+        dem = config["RASTERS"]["dem"]
+        out = tmp_path / "aligned"
+        main(["preprocess", "align", dem, "--clone", dem, "-o", str(out)])
+        [target] = out.glob("*.tif")
+        assert capsys.readouterr().out.strip() == str(target)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("missing", ["source", "clone"])
+    def test_align_names_the_missing_crs_option(self, missing, tmp_path, capsys, restore_logging):
+        import numpy as np
+
+        from rubem.preprocessing._io import write_geotiff
+
+        data = np.ones((1, 1))
+        grid = (0, 1, 0, 1, 0, -1)
+        bare = write_geotiff(tmp_path / "bare.tif", data, grid)
+        tagged = write_geotiff(tmp_path / "tagged.tif", data, grid, "EPSG:4326")
+        src, clone = (bare, tagged) if missing == "source" else (tagged, bare)
+        with pytest.raises(SystemExit) as error:
+            main(
+                [
+                    "preprocess",
+                    "align",
+                    str(src),
+                    "--clone",
+                    str(clone),
+                    "-o",
+                    str(tmp_path / "out"),
+                ]
+            )
+        assert error.value.code == 1
+        assert f"--{missing}-crs" in capsys.readouterr().err
+
+    @pytest.mark.unit
+    def test_align_warns_about_interpolation_on_stderr(self, tmp_path, capsys, restore_logging):
+        config = write_synthetic_dataset(str(tmp_path))
+        dem = config["RASTERS"]["dem"]
+        out = tmp_path / "aligned"
+        main(["preprocess", "align", dem, "--clone", dem, "-o", str(out)])
+        captured = capsys.readouterr()
+        assert "Bilinear resampling mixes neighboring source cells" in captured.err
+        assert "mixes" not in captured.out
+
+    @pytest.mark.unit
+    def test_align_asks_for_and_selects_a_band(self, tmp_path, capsys, restore_logging):
+        from osgeo import gdal
+
+        src = tmp_path / "months.tif"
+        dataset = gdal.GetDriverByName("GTiff").Create(str(src), 1, 1, 2, gdal.GDT_Byte)
+        dataset.SetGeoTransform((0, 1, 0, 1, 0, -1))
+        dataset = None
+        out = tmp_path / "out"
+        arguments = ["preprocess", "align", str(src), "--clone", str(src), "-o", str(out)]
+        with pytest.raises(SystemExit) as error:
+            main(arguments)
+        assert error.value.code == 1
+        message = capsys.readouterr().err
+        assert "has 2 bands" in message
+        assert "Check --band." in message
+
+        with pytest.raises(SystemExit) as error:
+            main([*arguments, "--band", "3"])
+        assert error.value.code == 1
+        message = capsys.readouterr().err
+        assert "band 3 does not exist" in message
+        assert "Check --band." in message
+        with pytest.raises(SystemExit) as error:
+            main([*arguments, "--band", "0"])
+        assert error.value.code == 2
+        capsys.readouterr()
+
+        main([*arguments, "--band", "2"])
+        captured = capsys.readouterr()
+        assert captured.out.strip() == str(out / "months_band2.tif")
+        assert "Using only band 2 of" in captured.err

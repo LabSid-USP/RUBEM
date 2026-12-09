@@ -1,5 +1,6 @@
 import importlib
 import sys
+from functools import partial
 
 import numpy as np
 import pytest
@@ -147,6 +148,40 @@ class TestPolicies:
 def kriging_deps_fixture():
     pytest.importorskip("pykrige")
     pytest.importorskip("skgstat")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("model", [model.value for model in VariogramModel])
+def test_krige_step_preserves_the_fitted_variogram(model, kriging_deps, mocker):
+    import pykrige.ok as ok
+    import skgstat as skg
+
+    stations = Stations(
+        x=np.array([0.0, 40.0, 0.0, 80.0]),
+        y=np.array([0.0, 0.0, 60.0, 60.0]),
+        values=np.array([[1.0, 3.0, 2.0, 5.0]]),
+        ids=("a", "b", "c", "d"),
+    )
+    effective_range, partial_sill, nugget = 80.0, 6.0, 2.0
+    # A manual fit gives each model a reproducible range and a nonzero nugget.
+    manual_fit = partial(
+        skg.Variogram,
+        fit_method="manual",
+        fit_range=effective_range,
+        fit_sill=partial_sill,
+        fit_nugget=nugget,
+        use_nugget=True,
+    )
+    mocker.patch.object(skg, "Variogram", manual_fit)
+    constructor = mocker.spy(ok, "OrdinaryKriging")
+
+    krige_step(stations, 0, np.array([20.0]), np.array([30.0]), CoordinatesType.EUCLIDEAN, model)
+
+    kriging = constructor.spy_return
+    lags = effective_range * np.array([0.0, 0.1, 0.5, 1.0, 2.0, 4.0])
+    expected = getattr(skg.models, model)(lags, effective_range, partial_sill, nugget)
+    actual = kriging.variogram_function(kriging.variogram_model_parameters, lags)
+    np.testing.assert_allclose(actual, expected)
 
 
 class TestKrigeSeries:

@@ -1232,15 +1232,32 @@ Use ``-h`` or ``--help`` to get a brief description of each command and its argu
                                      or PCRaster TSS).  [required]
      -o, --run-dir <path>            Directory for the calibration artifacts.
                                      [required]
+     --resume                        Resume from the last completed generation in
+                                     the run directory.
      --variable <str>                Output variable compared with the observed
                                      series.  [default: arn]
-     --spinup-steps <int range>      Leading time steps excluded from the NSE.
-                                     [default: 0; x>=0]
-     --maxiter <int range>           Maximum number of generations.  [default:
-                                     100; x>=1]
+     --efficiency <nse|kge|kge-prime>
+                                     Efficiency maximized across the selected
+                                     stations.  [default: nse]
+     --spinup-steps <int range>      Leading time steps excluded from the
+                                     efficiency.  [default: 0; x>=0]
+     --maxiter <int range>           Total generation target. Defaults to 100 for
+                                     a new search or the saved target on resume.
+                                     [x>=1]
+     --tol <float range>             Relative tolerance of population energies.
+                                     [default: 0.01; x>=0]
+     --atol <float range>            Absolute tolerance of population energies.
+                                     [default: 0.0; x>=0]
+     --stall-generations <int range>
+                                     Generations over which to check efficiency
+                                     gain (0 disables).  [default: 0; x>=0]
+     --stall-min-delta, --stall-min-delta-nse <float range>
+                                     Minimum best efficiency gain over the stall
+                                     window.  [default: 0.001; x>=0]
      --popsize <int range>           Population multiplier of the search.
                                      [default: 15; x>=1]
-     --seed <int>                    Seed of the differential evolution.
+     --seed <int>                    Search seed. Omit to draw a new seed or
+                                     reuse the saved seed on resume.
      --workers <int range>           Parallel evaluations (default: all cores but
                                      one).  [x>=1]
      --temp-dir <path>               Parent of the per-evaluation output
@@ -1251,6 +1268,8 @@ Use ``-h`` or ``--help`` to get a brief description of each command and its argu
                                      NAME=VALUE.
      --stations <str>                Station ids of the objective, comma-
                                      separated (default: every shared station).
+     --allow-undefined-stations      Ignore selected stations whose observations
+                                     cannot be scored.
      --init <sobol|latinhypercube|halton|random>
                                      Initial population of the search.  [default:
                                      sobol]
@@ -1259,27 +1278,38 @@ Use ``-h`` or ``--help`` to get a brief description of each command and its argu
      --polish / --no-polish          Refine the best candidate with a local
                                      search.  [default: no-polish]
      --allow-blocking-problems       Search even if the input validation finds
-                                     blocking problems; they are logged as
-                                     errors instead of stopping the
-                                     calibration.
+                                     blocking problems; they are logged as errors
+                                     instead of stopping the calibration.
      -h, --help                      Show this message and exit.
 
 ``calibrate`` needs SciPy, which comes with ``pip install
 "rubem[calibration]"``. It writes ``observed.csv`` (what the observations offer
-at each station, before the search), ``evaluations.csv`` (one row per
-evaluation), ``stations.csv`` (the goodness of fit of the best candidate at
-each station), ``best_<variable>.csv`` (its series beside the observed one),
-``result.json``, ``<config>-calibrated.json`` and the ``evaluations/``
-directory of per-evaluation records into the ``--run-dir``, which must be empty
-of earlier records. ``--bound`` and ``--fix`` are repeatable, one parameter
-each; ``--stations`` names the gauges the objective averages, and the others
-are still measured and reported. ``--allow-blocking-problems`` is the
-counterpart of the option of ``run``: the inputs are validated once, before the
-search, and the option lets a configuration whose inputs carry blocking
-problems be searched on anyway. The method itself (the objective, the
-parameter bounds, the derivation of ``w3``, how to budget the number of
-evaluations, what the run prints and what it needs from the configuration) is
-documented in :doc:`Calibration </calibration>`.
+at each station, before the search), ``provenance.json`` (the environment and
+the command line that produced the run, also before the search),
+``evaluations.csv`` (one row per evaluation), ``population.json`` (the
+population of the last completed generation, what ``--resume`` continues from),
+``stations.csv`` (the goodness of
+fit of the best candidate at each station), ``best_<variable>.csv`` (its series
+beside the observed one), ``result.json``, ``<config>-calibrated.json`` and the
+``evaluations/`` directory of per-evaluation records into the ``--run-dir``,
+which must be free of earlier provenance and evaluation records — unless
+``--resume`` continues the interrupted search that wrote them, in which case
+the records of both parts are consolidated and the summary counts them both.
+``--bound`` and ``--fix`` are repeatable, one parameter each; ``--stations`` names
+the gauges the objective averages, and the others are still measured and
+reported. When the observations cannot support the chosen efficiency at a
+selected gauge, RUBEM names the gauge and the cause. Use
+``--allow-undefined-stations`` to fit the remaining gauges. At least one must be
+usable. ``--allow-blocking-problems`` is the counterpart of the option of
+``run``: the inputs are validated once, before the search, and the option lets
+a configuration whose inputs carry blocking problems be searched on anyway.
+The search ends on SciPy's convergence test
+(``--tol``, ``--atol``), on the stall rule of ``--stall-generations`` and
+``--stall-min-delta`` (``--stall-min-delta-nse`` is retained as an alias), or at ``--maxiter``. It also stops if every
+evaluation in the initial population or a later generation fails. A saved
+:file:`result.json` records the reason in ``termination``. For the objective,
+parameter bounds, derivation of ``w3``, evaluation budget, progress reports
+and configuration requirements, see :doc:`Calibration </calibration>`.
 
 .. code-block:: console
 
@@ -1287,11 +1317,12 @@ documented in :doc:`Calibration </calibration>`.
        --spinup-steps 12
    Loading configuration and validating inputs...
    Calibration started...
+   Seed: 3358297306 (drawn, none was given)
    The calibration compares 216 time step(s); the observed series covers 216 of them, the step(s) 13 to 228.
    Station 1: 198 observed value(s) on the compared steps, 18 dropped as gaps.
    Calibrating 8 free parameter(s) with 128 population member(s) per generation and at most 100 generation(s): up to 12928 model run(s), on 15 worker process(es).
-   Generation 1: best objective 1.60757e+06, best NSE 0.601240, 256 evaluation(s) recorded.
-   Generation 16: best objective 160757, best NSE 0.873210, 2048 evaluation(s) recorded.
+   Generation 1: best objective 1.60757e+06, best NSE 0.599055, 256 evaluation(s) recorded, 1 failed this generation, 247.00 s elapsed.
+   Generation 16: best objective 160757, best NSE 0.873210, 2048 evaluation(s) recorded, 0 failed this generation, 238.00 s elapsed.
    Calibration finished after 2048 evaluation(s) in 16 generation(s): best objective 160757, best NSE 0.873210.
    Calibration finished successfully!
    Best NSE: 0.873210

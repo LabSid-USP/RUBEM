@@ -4,6 +4,7 @@ Native libraries and optional packages are loaded only by the commands that
 use them, so ``rubem preprocess --help`` works without those dependencies.
 """
 
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated
 
@@ -12,7 +13,10 @@ import typer
 from .._cli_deps import require_preprocessing_deps, require_runtime_deps
 
 app = typer.Typer(
-    help="Prepare model inputs: inspect and convert rasters, build series, interpolate stations.",
+    help=(
+        "Prepare model inputs: inspect, align and convert rasters, build series, "
+        "interpolate stations."
+    ),
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
 )
@@ -43,6 +47,24 @@ def info(
     _run(operation)
 
 
+def _parse_nodata(value: str) -> Decimal:
+    try:
+        return Decimal(value)
+    except InvalidOperation as error:
+        raise typer.BadParameter("Expected a numeric no-data value.") from error
+
+
+InputNoData = Annotated[
+    Decimal | None,
+    typer.Option(
+        "--nodata",
+        parser=_parse_nodata,
+        metavar="VALUE",
+        help="Treat this value as missing in every input, replacing each GeoTIFF's no-data value.",
+    ),
+]
+
+
 @app.command("tif2map")
 def tif2map_command(
     inputs: Annotated[
@@ -64,6 +86,7 @@ def tif2map_command(
             "--all-nodata", help="What to do with an all-no-data raster: error, warn or skip."
         ),
     ] = "error",
+    nodata: InputNoData = None,
 ) -> None:
     """Convert GeoTIFF files to PCRaster maps."""
     require_runtime_deps()
@@ -71,7 +94,9 @@ def tif2map_command(
     from .conversions import tif2map
 
     for path in _run(
-        lambda: tif2map(inputs, output_dir, ValueScale(value_scale), AllNoDataPolicy(all_nodata))
+        lambda: tif2map(
+            inputs, output_dir, ValueScale(value_scale), AllNoDataPolicy(all_nodata), nodata=nodata
+        )
     ):
         print(path)
 
@@ -109,6 +134,7 @@ def tif2mapseries_command(
     first_step: Annotated[
         int, typer.Option("--first-step", min=1, help="Step number of the first file.")
     ] = 1,
+    nodata: InputNoData = None,
 ) -> None:
     """Convert a directory of GeoTIFF files to a PCRaster map series."""
     require_runtime_deps()
@@ -124,6 +150,7 @@ def tif2mapseries_command(
             ValueScale(value_scale),
             AllNoDataPolicy(all_nodata),
             first_step,
+            nodata=nodata,
         )
     ):
         print(path)
@@ -195,6 +222,68 @@ def minmax_command(
         print(path)
 
 
+@app.command("check-stations")
+def check_stations_command(
+    stations: Annotated[
+        Path, typer.Argument(exists=True, dir_okay=False, help="Monthly rainfall station CSV.")
+    ],
+    output: Annotated[
+        Path,
+        typer.Option("-o", "--output", dir_okay=False, help="Station summary CSV to write."),
+    ],
+    start_year: Annotated[int, typer.Option(min=1, max=9999, help="Calendar year of step 1.")],
+    series: Annotated[
+        Path | None,
+        typer.Option(
+            dir_okay=False,
+            help="Station-year CSV to write with the double mass and cumulative deviation columns.",
+        ),
+    ] = None,
+    start_month: Annotated[int, typer.Option(min=1, max=12, help="Calendar month of step 1.")] = 1,
+    year_start_month: Annotated[
+        int, typer.Option(min=1, max=12, help="First month of each reporting year.")
+    ] = 1,
+    min_months: Annotated[
+        int, typer.Option(min=1, max=12, help="Minimum observed months for a station-year total.")
+    ] = 12,
+    stations_format: Annotated[
+        str, typer.Option(help="Station layout: matrix or long.")
+    ] = "matrix",
+    delimiter: Annotated[str, typer.Option(help="Station file column delimiter.")] = ";",
+    significance: Annotated[
+        float,
+        typer.Option(help="Significance level of each statistic: 0.1, 0.05 or 0.01."),
+    ] = 0.01,
+    exclude_from_reference: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--exclude-from-reference",
+            help="Station to test but keep out of every reference (repeatable).",
+        ),
+    ] = None,
+) -> None:
+    """Test monthly rainfall stations for breaks against a regional vector before kriging."""
+    from .station_consistency import check_stations
+
+    print(
+        _run(
+            lambda: check_stations(
+                stations,
+                output,
+                start_year=start_year,
+                start_month=start_month,
+                year_start_month=year_start_month,
+                min_months=min_months,
+                stations_format=stations_format,
+                delimiter=delimiter,
+                series=series,
+                significance=significance,
+                exclude_from_reference=exclude_from_reference or (),
+            )
+        )
+    )
+
+
 @app.command("krige")
 def krige_command(
     stations: Annotated[
@@ -258,7 +347,8 @@ def krige_command(
     """Interpolate station series onto the clone grid with ordinary kriging."""
     require_runtime_deps()
     require_preprocessing_deps()
-    from .kriging_series import CoordinatesType, NegativePolicy, StationsFormat, krige_file
+    from .kriging_series import CoordinatesType, NegativePolicy, krige_file
+    from .stations import StationsFormat
 
     def operation():
         return krige_file(
@@ -349,6 +439,81 @@ def kp_command(
             first_step=first_step,
             nodata=nodata,
         )
+
+    for path in _run(operation):
+        print(path)
+
+
+@app.command("align")
+def align_command(
+    input_path: Annotated[
+        Path,
+        typer.Argument(
+            exists=True, help="One raster or a directory of .tif, .tiff and .map files."
+        ),
+    ],
+    clone: Annotated[
+        Path,
+        typer.Option(
+            "--clone", exists=True, dir_okay=False, help="Raster defining the output grid."
+        ),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "-o", "--output-dir", file_okay=False, help="Directory for the aligned GeoTIFFs."
+        ),
+    ],
+    value_scale: Annotated[
+        str | None,
+        typer.Option(
+            "--value-scale",
+            help="Scalar, directional, nominal, ordinal or boolean (lowercase). Defaults to the PCRaster tag or scalar.",
+        ),
+    ] = None,
+    resampling: Annotated[
+        str | None,
+        typer.Option(
+            "--resampling",
+            help="nearest, mode, bilinear, cubic or average. Defaults to bilinear for scalar and nearest otherwise.",
+        ),
+    ] = None,
+    source_crs: Annotated[
+        str | None,
+        typer.Option("--source-crs", help="Supply a missing source CRS, e.g. EPSG:4326."),
+    ] = None,
+    clone_crs: Annotated[
+        str | None, typer.Option("--clone-crs", help="Supply a missing clone CRS.")
+    ] = None,
+    band: Annotated[
+        int | None,
+        typer.Option(
+            "--band",
+            min=1,
+            help="Band to align, required for multi-band rasters. Adds _bandN to the output names.",
+        ),
+    ] = None,
+) -> None:
+    """Reproject and resample rasters onto the clone grid."""
+    require_runtime_deps()
+    from ._io import ValueScale
+    from .alignment import AlignmentArgumentError, align
+
+    def operation():
+        try:
+            return align(
+                input_path,
+                clone,
+                output_dir,
+                value_scale=ValueScale(value_scale) if value_scale is not None else None,
+                resampling=resampling,
+                source_crs=source_crs,
+                clone_crs=clone_crs,
+                band=band,
+            )
+        except AlignmentArgumentError as error:
+            option = "--" + error.parameter.replace("_", "-")
+            raise ValueError(f"{error} Check {option}.") from error
 
     for path in _run(operation):
         print(path)
