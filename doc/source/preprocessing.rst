@@ -21,11 +21,11 @@ subcommand, for example ``rubem preprocess tif2map --help``, to see its
 arguments and options.
 
 The commands that write series (``tif2mapseries``, ``mapseries2tif``, ``krige``
-and ``kp``) and ``align`` with a directory input remove any previous
-:file:`manifest.csv` in the output directory before writing the first member.
-They write a new manifest with source and target columns after all members
-have been processed. If validation fails before writing starts, an earlier
-manifest may still be present.
+and ``kp``), ``align`` with a directory input and ``project-land-cover`` remove
+any previous :file:`manifest.csv` in the output directory before writing their
+first output. They write a new manifest with source and target columns after
+all outputs have been written. If validation fails before writing starts, an
+earlier manifest may still be present.
 
 Except for ``align``, the commands that read rasters use only the first band
 of each input raster. Extract any other band into its own file first, for
