@@ -7,6 +7,7 @@ import pytest
 from rubem.preprocessing._io import (
     AllNoDataPolicy,
     AtomicOutput,
+    BandType,
     PreprocessingError,
     RasterData,
     ValueScale,
@@ -15,6 +16,7 @@ from rubem.preprocessing._io import (
     check_nodata_collision,
     check_same_geometry,
     natural_sorted,
+    read_band_type,
     read_raster,
     write_geotiff,
     write_manifest,
@@ -105,15 +107,18 @@ class TestReadWrite:
         assert (stats.valid_cells, *extrema) == expected
 
     @pytest.mark.unit
-    def test_physical_values_reject_ambiguous_multiband_input(self, tmp_path):
+    @pytest.mark.parametrize("band", [1, 3])
+    def test_physical_values_reject_ambiguous_multiband_input(self, tmp_path, band):
         from osgeo import gdal
 
         path = tmp_path / "quality_and_rain.tif"
         with gdal.GetDriverByName("GTiff").Create(str(path), 1, 1, 2, gdal.GDT_Byte) as dataset:
             dataset.GetRasterBand(1).Fill(2)
             dataset.GetRasterBand(2).Fill(0)
-        with pytest.raises(PreprocessingError, match="single-band"):
-            read_raster(path, physical_values=True)
+        # The single-band rule comes first, even for a band the raster does not have.
+        with pytest.raises(PreprocessingError) as error:
+            read_raster(path, band, physical_values=True)
+        assert str(error.value) == f"{path}: expected a single-band raster, got 2 bands."
 
     @pytest.mark.unit
     def test_physical_values_respect_raw_nodata_validity_mask_scale_and_offset(self, tmp_path):
@@ -278,6 +283,39 @@ class TestReadWrite:
         np.testing.assert_allclose(data.array[data.mask()], [1.75, 90.0, 180.0])
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("value_scale", [ValueScale.NOMINAL, ValueScale.ORDINAL])
+    def test_reserved_int32_value_is_allowed_only_as_nodata(self, tmp_path, value_scale):
+        import pcraster as pcr
+
+        missing = np.iinfo(np.int32).min
+        array = np.array([[missing, -9999]], dtype=np.int32)
+        target = tmp_path / "ids.map"
+        with pytest.raises(PreprocessingError, match=f"{missing} is reserved"):
+            write_pcraster_map(target, array, value_scale, TRANSFORM)
+        assert not target.exists()
+
+        write_pcraster_map(target, array, value_scale, TRANSFORM, nodata=missing)
+        np.testing.assert_array_equal(
+            pcr.pcr2numpy(pcr.readmap(str(target)), 12345), [[12345, -9999]]
+        )
+
+    @pytest.mark.unit
+    def test_complex_cells_are_refused(self, tmp_path):
+        # Ordering compares complex values by their real part first, so a range check
+        # alone would let this cell through and its real part would become missing.
+        array = np.array([[-(2**31) + 1j, 7]])
+        target = tmp_path / "ids.map"
+        with pytest.raises(PreprocessingError, match="cannot store complex cells"):
+            write_pcraster_map(target, array, ValueScale.NOMINAL, TRANSFORM)
+        assert not target.exists()
+
+    @pytest.mark.unit
+    def test_wide_integer_cannot_wrap_to_missing(self, tmp_path):
+        array = np.array([[2**31, 7]], dtype=np.uint32)
+        with pytest.raises(PreprocessingError, match="outside the usable int32 range"):
+            write_pcraster_map(tmp_path / "ids.map", array, ValueScale.NOMINAL, TRANSFORM)
+
+    @pytest.mark.unit
     def test_reading_errors_are_explicit(self, tmp_path):
         with pytest.raises(FileNotFoundError):
             read_raster(tmp_path / "absent.tif")
@@ -289,6 +327,32 @@ class TestReadWrite:
         written = write_geotiff(tmp_path / "grid.tif", sample(), TRANSFORM)
         with pytest.raises(PreprocessingError, match="band 2 does not exist"):
             read_raster(written, band=2)
+        with pytest.raises(FileNotFoundError):
+            read_band_type(tmp_path / "absent.tif")
+        with pytest.raises(PreprocessingError, match="cannot be opened"):
+            read_band_type(broken)
+        with pytest.raises(PreprocessingError, match="band 2 does not exist"):
+            read_band_type(written, band=2)
+
+    @pytest.mark.unit
+    def test_band_type_names_the_storage_of_the_cells(self, tmp_path):
+        from osgeo import gdal
+
+        ensure_gdal_drivers()
+        written = write_geotiff(tmp_path / "grid.tif", sample(), TRANSFORM)
+        assert read_band_type(written) == BandType(np.dtype(np.float32), "Float32")
+        assert str(read_band_type(written)) == "Float32"
+        assert read_band_type(written).dtype == read_raster(written).array.dtype
+
+        packed = tmp_path / "mask.tif"
+        dataset = gdal.GetDriverByName("GTiff").Create(
+            str(packed), 3, 1, 1, gdal.GDT_Byte, options=["NBITS=1"]
+        )
+        dataset.GetRasterBand(1).WriteArray(np.array([[0, 1, 0]]))
+        dataset = None
+        assert read_band_type(packed) == BandType(np.dtype(np.uint8), "Byte", bits=1)
+        assert str(read_band_type(packed)) == "1-bit Byte"
+        assert BandType.of(np.dtype(np.uint8)) == BandType(np.dtype(np.uint8), "Byte")
 
     @pytest.mark.unit
     def test_the_synthetic_dem_reads_as_a_raster(self, tmp_path):

@@ -1,7 +1,7 @@
 """Automatic calibration of the model parameters against observed streamflow.
 
-The package holds the objective function (Nash-Sutcliffe efficiency over the
-sample stations), the decision vector of the free calibration parameters, the
+The package holds the objective function (mean efficiency over the sample
+stations), the decision vector of the free calibration parameters, the
 worker that evaluates one candidate, and the runner that drives SciPy's
 differential evolution.
 
@@ -21,3 +21,11 @@ class InitMethod(StrEnum):
     latinhypercube = "latinhypercube"
     halton = "halton"
     random = "random"
+
+
+class Efficiency(StrEnum):
+    """Efficiency averaged across the selected calibration stations."""
+
+    nse = "nse"
+    kge = "kge"
+    kge_prime = "kge-prime"

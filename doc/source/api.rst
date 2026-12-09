@@ -281,5 +281,4 @@ documented from them; only ``rubem.api`` is stable.
 
 .. note::
 
-   The ``rubem.preprocessing`` helpers are not part of the documented API
-   yet; they will be added when the preprocessing tools are reworked.
+   See :doc:`preprocessing` for the command-line tools that prepare model inputs.

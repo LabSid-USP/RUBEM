@@ -24,7 +24,7 @@ from pydantic import ValidationError
 
 from . import __release__
 from ._deps import MissingDependencyError, require_calibration_deps, require_runtime_deps
-from .calibration import InitMethod
+from .calibration import Efficiency, InitMethod
 from .configuration._problems import ConfigurationError
 from .configuration.app_settings import AppSettings
 from .preprocessing.cli import app as preprocess_app
@@ -325,16 +325,34 @@ def calibrate(
         Path,
         typer.Option("-o", "--run-dir", help="Directory for the calibration artifacts."),
     ],
+    resume: Annotated[
+        bool,
+        typer.Option(
+            "--resume",
+            help="Resume from the last completed generation in the run directory.",
+        ),
+    ] = False,
     variable: Annotated[
         str, typer.Option("--variable", help="Output variable compared with the observed series.")
     ] = "arn",
+    efficiency: Annotated[
+        Efficiency,
+        typer.Option("--efficiency", help="Efficiency maximized across the selected stations."),
+    ] = Efficiency.nse,
     spinup_steps: Annotated[
         int,
-        typer.Option("--spinup-steps", min=0, help="Leading time steps excluded from the NSE."),
+        typer.Option(
+            "--spinup-steps", min=0, help="Leading time steps excluded from the efficiency."
+        ),
     ] = 0,
     maxiter: Annotated[
-        int, typer.Option("--maxiter", min=1, help="Maximum number of generations.")
-    ] = 100,
+        int | None,
+        typer.Option(
+            "--maxiter",
+            min=1,
+            help="Total generation target. Defaults to 100 for a new search or the saved target on resume.",
+        ),
+    ] = None,
     tol: Annotated[
         float, typer.Option("--tol", min=0, help="Relative tolerance of population energies.")
     ] = 0.01,
@@ -346,13 +364,16 @@ def calibrate(
         typer.Option(
             "--stall-generations",
             min=0,
-            help="Generations over which to check NSE gain (0 disables).",
+            help="Generations over which to check efficiency gain (0 disables).",
         ),
     ] = 0,
     stall_min_delta_nse: Annotated[
         float,
         typer.Option(
-            "--stall-min-delta-nse", min=0, help="Minimum best NSE gain over the stall window."
+            "--stall-min-delta",
+            "--stall-min-delta-nse",
+            min=0,
+            help="Minimum best efficiency gain over the stall window.",
         ),
     ] = 0.001,
     popsize: Annotated[
@@ -360,7 +381,9 @@ def calibrate(
     ] = 15,
     seed: Annotated[
         int | None,
-        typer.Option("--seed", help="Search seed. Omit to draw and record a 32-bit seed."),
+        typer.Option(
+            "--seed", help="Search seed. Omit to draw a new seed or reuse the saved seed on resume."
+        ),
     ] = None,
     workers: Annotated[
         int | None,
@@ -385,6 +408,13 @@ def calibrate(
             help="Station ids of the objective, comma-separated (default: every shared station).",
         ),
     ] = None,
+    allow_undefined_stations: Annotated[
+        bool,
+        typer.Option(
+            "--allow-undefined-stations",
+            help="Ignore selected stations whose observations cannot be scored.",
+        ),
+    ] = False,
     init: Annotated[
         InitMethod, typer.Option("--init", help="Initial population of the search.")
     ] = InitMethod.sobol,
@@ -420,6 +450,8 @@ def calibrate(
     from .calibration.runner import calibrate as run_calibration
 
     settings_arguments: dict = {
+        "efficiency": efficiency.value,
+        "allow_undefined_stations": allow_undefined_stations,
         "variable": variable,
         "spinup_steps": spinup_steps,
         "maxiter": maxiter,
@@ -433,6 +465,7 @@ def calibrate(
         "strategy": strategy,
         "polish": polish,
         "allow_blocking_problems": allow_blocking_problems,
+        "resume": resume,
     }
     if workers is not None:
         settings_arguments["workers"] = workers
@@ -478,9 +511,10 @@ def calibrate(
         logger.exception(e)
         raise typer.Exit(code=1) from e
 
-    best_nse = "n/a" if result.best_nse is None else f"{result.best_nse:.6f}"
+    score = result.best_efficiency
+    best_score = "n/a" if score is None else f"{score:.6f}"
     print("Calibration finished successfully!", flush=True)
-    print(f"Best NSE: {best_nse}", flush=True)
+    print(f"Best {efficiency.upper()}: {best_score}", flush=True)
     print(f"Best objective: {result.best_objective:.6g}", flush=True)
     print(f"Evaluations: {result.evaluations}", flush=True)
     print(f"Generations: {result.generations}", flush=True)

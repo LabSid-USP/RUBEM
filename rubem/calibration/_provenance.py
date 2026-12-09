@@ -4,12 +4,15 @@ import json
 import os
 import platform
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from .. import __version__
+
+PROVENANCE_LOCK = ".provenance.json.lock"
 
 
 def _source(package: Path) -> dict[str, str | bool | None] | None:
@@ -51,6 +54,7 @@ def write_provenance(
     cpu_count: int | None,
     settings: dict[str, Any],
     argv: Sequence[str],
+    ignored_stations: Sequence[str] = (),
 ) -> None:
     """Record the environment used by this run, including optional checkout details."""
     import numpy
@@ -74,6 +78,7 @@ def write_provenance(
         "observed": str(observed),
         "run_dir": str(path.parent),
         "settings": settings,
+        "ignored_stations": list(ignored_stations),
     }
     source = _source(Path(__file__).resolve().parents[1])
     if source is not None:
@@ -86,3 +91,29 @@ def write_provenance(
     except BaseException:
         path.unlink(missing_ok=True)
         raise
+
+
+@contextmanager
+def lock_provenance(path: Path) -> Generator[None, None, None]:
+    """Keep a single search in the directory; the OS releases the lock on process exit."""
+    # Windows byte-range locks can block readers of the provenance document.
+    # Keep the separate lock file so all contenders lock the same file.
+    lock_path = path.with_name(PROVENANCE_LOCK)
+    with lock_path.open("a+b") as stream:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise ValueError(f"Cannot lock {lock_path} for this calibration: {error}") from error
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)

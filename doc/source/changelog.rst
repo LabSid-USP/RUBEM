@@ -13,6 +13,7 @@ The format follows `Keep a Changelog <https://keepachangelog.com/en/1.1.0/>`__.
 Added
 `````
 
+- Added ``--nodata VALUE`` to ``rubem preprocess tif2map`` and ``tif2mapseries``, which replaces the declared no-data value of every input GeoTIFF for the conversion. Both commands stop before writing any map when an input's data type cannot store the value exactly (`#388 <https://github.com/LabSid-USP/RUBEM/issues/388>`__).
 - Added ``rubem preprocess check-stations``, which tests monthly rainfall stations for breaks before kriging: each station is compared with the regional vector of Hiez (1977) fitted on the other stations, and the cumulative deviations of its annual ratio to that reference give Buishand's Q and R statistics, the extreme year and a flag at a chosen significance level. A summary CSV has one row per station, and an optional series CSV has the double mass and cumulative deviation columns per station and year; ``rubem.preprocessing.station_consistency.check_stations`` runs the same check from Python (`#386 <https://github.com/LabSid-USP/RUBEM/issues/386>`__).
 - Added ``rubem preprocess align`` to reproject and resample a raster or directory onto the exact clone grid, with value-scale-aware resampling, ``--band`` selection for multi-band sources, a warning when interpolation mixes neighboring cells, and checks for incomplete coverage (`#384 <https://github.com/LabSid-USP/RUBEM/issues/384>`__).
 - Added ``rubem preprocess rainy-days`` to build the monthly lookup table from daily station records or clone-masked precipitation rasters (`#385 <https://github.com/LabSid-USP/RUBEM/issues/385>`__).
@@ -56,6 +57,7 @@ Added
   minimum gain alongside SciPy's success flag. Generation logs include the
   batch's failure count and elapsed time
   (`#360 <https://github.com/LabSid-USP/RUBEM/issues/360>`__).
+- Added ``rubem calibrate --resume`` and ``CalibrationSettings(resume=True)`` to restart a search from its last completed generation. The evaluation table and result include every attempt (`#361 <https://github.com/LabSid-USP/RUBEM/issues/361>`__).
 - Added ``rubem run --allow-blocking-problems``, which runs the model even when the input
   validation finds blocking problems: the same checks run, every problem is still reported
   (the non-blocking ones as warnings, the blocking ones as errors, followed by one error line
@@ -266,6 +268,7 @@ Changed
 Fixed
 `````
 
+- Kept valid ``-9999`` cells as data in ``rubem preprocess tif2map`` and ``tif2mapseries``, which used ``-9999`` as their own missing-value marker and erased those cells even when the GeoTIFF declared another no-data value or none. Both commands now log, per file, the number of ``-9999`` cells kept as data, Boolean and LDD maps reject them, and integer maps reject values that overflow a signed 32-bit integer or equal its reserved missing value. Both commands also reject a complex input before writing any map, where they used to drop its imaginary part (`#388 <https://github.com/LabSid-USP/RUBEM/issues/388>`__).
 - Corrected the Gaussian variogram range in ``rubem preprocess krige`` so
   interpolation uses the curve fitted to the station data
   (`#387 <https://github.com/LabSid-USP/RUBEM/issues/387>`__).
