@@ -16,6 +16,7 @@ from rubem.preprocessing.station_consistency import (
     critical_values,
     cumulative_deviations,
 )
+from tests.helpers.config import REPO_ROOT
 
 pytestmark = pytest.mark.unit
 
@@ -263,6 +264,27 @@ def test_the_tested_station_is_not_part_of_its_reference():
 
     np.testing.assert_array_equal(after.reference, before.reference)
     np.testing.assert_array_equal(after.reference_stations, before.reference_stations)
+
+
+def test_check_stations_documented_example(tmp_path):
+    stations = Path(REPO_ROOT) / "doc/source/examples/check-stations/stations.csv"
+
+    summary, series = run(stations, tmp_path, start_year=1990)
+
+    assert len(summary) == 8
+    assert all(flagged(row) is not None for row in summary.values())
+    assert {station for station, row in summary.items() if flagged(row)} == {"4", "7"}
+    for station, shift, extreme in (("4", -0.173, 2.02), ("7", 0.038, -1.45)):
+        assert summary[station]["extreme_year"] == "1999"
+        assert round(float(summary[station]["shift"]), 3) == shift
+        assert round(float(series[station, 1999]["cumulative_deviation"]), 2) == extreme
+        assert round(float(summary[station]["q"]), 2) == abs(extreme)
+
+    revised, _ = run(stations, tmp_path, start_year=1990, exclude_from_reference=["4"])
+
+    assert {station for station, row in revised.items() if flagged(row)} == {"4"}
+    assert flagged(revised["7"]) is False
+    assert round(float(revised["7"]["q"]), 2) == 1.24
 
 
 def test_a_station_excluded_from_the_reference_is_still_tested(tmp_path):
