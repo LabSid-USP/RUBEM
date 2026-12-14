@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__
+from .._formulation import FORMULATION
 
 PROVENANCE_LOCK = ".provenance.json.lock"
 
@@ -65,6 +66,7 @@ def write_provenance(
     document = {
         "started_at": datetime.now(UTC).isoformat(),
         "rubem": __version__,
+        "formulation": FORMULATION,
         "python": platform.python_version(),
         "scipy": scipy.__version__,
         "numpy": numpy.__version__,

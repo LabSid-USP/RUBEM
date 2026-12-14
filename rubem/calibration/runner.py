@@ -73,6 +73,7 @@ from typing import Any
 
 import numpy as np
 
+from .._formulation import FORMULATION
 from .._paths import PathInput, as_path
 from ..configuration._ranges import variable_range
 from ..configuration.model_configuration_file_v1 import (
@@ -963,6 +964,7 @@ def _calibrate(
             "inputs": inputs,
             "provenance_sha256": file_digest(provenance_json),
             "discarded_probes": sorted(discarded_probes),
+            "formulation": FORMULATION,
         },
         resumed_from=resumed_from,
         attempt=attempt,

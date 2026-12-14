@@ -92,6 +92,23 @@ def test_a_ramp_in_degrees_is_measured_in_metres_at_the_latitude_of_each_row():
     assert 0.9 < float(np.nanmean(slope[1:-1, 1:-1])) < 1.1
 
 
+def test_a_grid_in_grads_gives_the_slope_of_the_same_grid_in_degrees():
+    # 0.001 grad is 0.0009 degree, and 50.0045 grads is 45.00405 degrees: the two
+    # grids cover the same ground, so a ramp rising both ways has the same slope.
+    rows, cols = 5, 5
+    ramp = np.add.outer(np.arange(rows) * 7.0, np.arange(cols) * 5.0)
+    grads = DemUnits(True, 1.0, "crs", "grad", degrees_per_unit=0.9)
+    slopes = []
+    for units, cell, top in [(grads, 0.001, 50.0045), (DEGREES, 0.0009, 45.00405)]:
+        pcr.setclone(rows, cols, cell, 0.0, top)
+        transformation = (0.0, cell, 0.0, top, 0.0, -cell)
+        slopes.append(_array(slope_percent(_field(ramp), units, transformation)))
+
+    np.testing.assert_allclose(slopes[0], slopes[1], rtol=1e-12)
+    # Measured in degrees as if they were grads, the cells would be 10 % longer.
+    assert 1.0 < float(np.mean(slopes[0][1:-1, 1:-1])) < 100.0
+
+
 def test_missing_cells_stay_missing_in_degrees():
     cell = 1 / 216
     pcr.setclone(4, 4, cell, -49.69, -25.2259)

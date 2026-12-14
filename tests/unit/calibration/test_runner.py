@@ -24,6 +24,7 @@ import numpy as np
 import pytest
 
 from rubem import _deps
+from rubem._formulation import FORMULATION
 from rubem.api import Model
 from rubem.calibration import runner
 from rubem.calibration._provenance import lock_provenance
@@ -1095,6 +1096,7 @@ class TestProvenance:
         assert f"Seed: {seed} (drawn, none was given)" in progress_log.text
         assert started.utcoffset() == datetime.timedelta(0)
         assert document["rubem"] == rubem.__version__
+        assert document["formulation"] == FORMULATION
         assert document["python"] == platform.python_version()
         assert document["scipy"] == scipy.__version__
         assert document["numpy"] == np.__version__
@@ -1153,6 +1155,39 @@ class TestResumeIntegrity:
         with pytest.raises(CalibrationError, match=message):
             calibrate(data.config_file, data.observed, directory, data.settings(resume=True))
         assert summary.read_bytes() == original
+        assert no_pool == []
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("formulation", "found"),
+        [(None, "no model formulation"), (FORMULATION - 1, f"model formulation {FORMULATION - 1}")],
+        ids=["unversioned", "other"],
+    )
+    def test_a_checkpoint_of_another_model_formulation_is_refused(
+        self, calibrated, tmp_path, no_pool, formulation, found
+    ):
+        # Scores computed by another formulation of the model cannot be compared
+        # with new ones: neither the best record nor the stall history may carry over.
+        data, result = calibrated
+        directory = tmp_path / "copy"
+        shutil.copytree(result.run_dir, directory)
+        population = directory / "population.json"
+        document = json.loads(population.read_text(encoding="utf-8"))
+        assert document["formulation"] == FORMULATION
+        if formulation is None:
+            del document["formulation"]
+        else:
+            document["formulation"] = formulation
+        population.write_text(json.dumps(document), encoding="utf-8")
+        before = {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+
+        with pytest.raises(CalibrationError) as failure:
+            calibrate(data.config_file, data.observed, directory, data.settings(resume=True))
+
+        assert found in str(failure.value)
+        assert f"simulates with model formulation {FORMULATION}" in str(failure.value)
+        assert "Start a new calibration in another run directory" in str(failure.value)
+        assert {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()} == before
         assert no_pool == []
 
 

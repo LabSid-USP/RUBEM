@@ -104,9 +104,9 @@ def _rational_method_coefficients(config, precipitation):
     landuse = _read_input(config, _series_path(config, "landuse", "cob", 1))
     assert np.unique(landuse).tolist() == [3], "step 1 must be the class the tables describe"
     pcr.setclone(config["RASTERS"]["clone"])
-    slope = 100 * pcr.pcr2numpy(
-        pcr.slope(pcr.readmap(config["RASTERS"]["dem"])), np.nan
-    ).astype(np.float64)
+    slope = 100 * pcr.pcr2numpy(pcr.slope(pcr.readmap(config["RASTERS"]["dem"])), np.nan).astype(
+        np.float64
+    )
     calibration = config["CALIBRATION"]
     moisture = config["INITIAL_SOIL_CONDITIONS"]["t_ini"] * TU_SAT
     soil_moisture_coef = (moisture / TU_SAT) ** calibration["b"]

@@ -23,9 +23,18 @@ class TestHorizontalUnits:
     def test_a_geographic_system_is_in_degrees(self):
         units = dem_horizontal_units(_wkt(4326), DEGREE_GRID, 158, 133)
 
-        assert (units.degrees, units.basis) == (True, "crs")
+        assert (units.degrees, units.basis, units.degrees_per_unit) == (True, "crs", 1.0)
         assert "in degrees (geographic coordinate reference system)" in units.message
         assert "converted to metres" in units.message
+
+    def test_a_geographic_system_in_grads_is_converted_to_degrees(self):
+        units = dem_horizontal_units(_wkt(4807), DEGREE_GRID, 158, 133)
+
+        assert (units.degrees, units.unit) == (True, "grad")
+        assert units.degrees_per_unit == pytest.approx(0.9, rel=1e-12)
+        assert "in grad (geographic coordinate reference system), 0.9 degree each" in (
+            units.message
+        )
 
     def test_a_projected_system_in_metres_is_not_converted(self):
         units = dem_horizontal_units(_wkt(31983), UTM_GRID, 10, 10)
@@ -43,7 +52,11 @@ class TestHorizontalUnits:
     def test_a_local_system_in_metres_is_not_converted(self):
         units = dem_horizontal_units(_wkt(local_unit=("metre", 1.0)), UTM_GRID, 10, 10)
 
-        assert (units.degrees, units.metres_per_unit) == (False, 1.0)
+        assert (units.degrees, units.metres_per_unit, units.local) == (False, 1.0, True)
+        assert units.message == (
+            "The DEM grid has a local coordinate reference system in metre; "
+            "the slope is not converted."
+        )
 
     def test_without_a_system_degrees_are_the_default(self):
         units = dem_horizontal_units("", DEGREE_GRID, 158, 133)
@@ -67,7 +80,7 @@ class TestHorizontalUnits:
 
 
 class TestWarning:
-    def test_metres_identified_by_the_system_are_only_logged(self):
+    def test_metres_identified_by_a_projected_system_are_only_logged(self):
         units = dem_horizontal_units(_wkt(31983), UTM_GRID, 10, 10)
 
         assert check_dem_units(units, "dem.tif") is None
@@ -91,6 +104,34 @@ class TestWarning:
         assert not problem.blocking
         assert problem.reason == units.message
         assert problem.file == "dem.map"
+
+    @pytest.mark.parametrize(
+        ("wkt", "grid"),
+        [
+            (_wkt(4326), DEGREE_GRID),
+            (_wkt(4807), DEGREE_GRID),
+            (_wkt(2227), UTM_GRID),
+            (_wkt(local_unit=("metre", 1.0)), UTM_GRID),
+        ],
+        ids=["degrees", "grads", "feet", "local-metres"],
+    )
+    def test_a_known_system_is_told_to_use_a_projected_system_in_metres(self, wkt, grid):
+        problem = check_dem_units(dem_horizontal_units(wkt, grid, 10, 10), "dem.tif")
+
+        assert problem is not None
+        assert not problem.blocking
+        assert problem.implication.endswith(
+            "The recommended input is a DEM in a projected coordinate reference system in metres."
+        )
+        assert "Supply the coordinate reference system" not in problem.implication
+
+    @pytest.mark.parametrize("grid", [DEGREE_GRID, UTM_GRID], ids=["degrees", "metres"])
+    def test_a_unit_inferred_without_a_system_asks_for_the_system(self, grid):
+        problem = check_dem_units(dem_horizontal_units("", grid, 10, 10), "dem.map")
+
+        assert problem is not None
+        assert "Supply the coordinate reference system of the DEM" in problem.implication
+        assert "recommended input" not in problem.implication
 
 
 class TestConfiguration:

@@ -5,10 +5,11 @@ in percent of a rise over a horizontal distance in metres, as WetSpass-M,
 where the equation comes from, does. The DEM elevations are in metres, so the
 horizontal unit of the grid decides how the slope is computed:
 
-* a geographic coordinate reference system: the grid is in degrees and the
+* a geographic coordinate reference system: the grid is in its angular unit
+  (degrees, or another unit such as the grad, converted to degrees) and the
   slope is converted to metres with the length of a degree at the latitude of
   each row;
-* a projected (or local) system: the grid is in its linear unit, converted to
+* a projected or local system: the grid is in its linear unit, converted to
   metres by the factor of that unit (1 for the metre);
 * no coordinate reference system (a PCRaster map carries none, and neither the
   clone, the georeference raster nor the DEM supplies one): the grid is assumed
@@ -16,7 +17,10 @@ horizontal unit of the grid decides how the slope is computed:
   coordinates cannot be longitudes and latitudes, in which case it is taken to
   be in metres.
 
-Every case but a system in metres is reported to the user as a warning.
+Every case but a projected system in metres is reported to the user as a
+warning that does not stop the run. When the system is known, the warning
+recommends a DEM in a projected system in metres; when it is not, it asks for
+the coordinate reference system that makes the unit explicit.
 """
 
 from __future__ import annotations
@@ -31,6 +35,10 @@ from ..configuration._problems import Problem
 
 Basis = Literal["crs", "assumed", "coordinates"]
 
+_RECOMMENDATION = (
+    " The recommended input is a DEM in a projected coordinate reference system in metres."
+)
+
 
 @dataclass(frozen=True)
 class DemUnits:
@@ -43,23 +51,35 @@ class DemUnits:
         ``"assumed"`` for the default of a grid without one, ``"coordinates"``
         for a grid without one whose coordinates cannot be degrees.
     :param unit: Name of the unit, for the messages.
+    :param degrees_per_unit: Degrees in one unit of a grid in an angular unit
+        (1 for the degree, 0.9 for the grad).
+    :param local: Whether the coordinate reference system is a local one, not
+        tied to the Earth.
     """
 
     degrees: bool
     metres_per_unit: float
     basis: Basis
     unit: str
+    degrees_per_unit: float = 1.0
+    local: bool = False
 
     @property
     def message(self) -> str:
         """What was identified and what the slope computation does with it."""
         if self.degrees:
-            found = (
-                "The DEM grid is in degrees (geographic coordinate reference system)"
-                if self.basis == "crs"
-                else "The DEM grid has no coordinate reference system and is assumed to be "
-                "in degrees, the default"
-            )
+            if self.basis != "crs":
+                found = (
+                    "The DEM grid has no coordinate reference system and is assumed to be "
+                    "in degrees, the default"
+                )
+            elif self.degrees_per_unit == 1.0:
+                found = "The DEM grid is in degrees (geographic coordinate reference system)"
+            else:
+                found = (
+                    f"The DEM grid is in {self.unit} (geographic coordinate reference system), "
+                    f"{self.degrees_per_unit:.12g} degree each"
+                )
             return (
                 f"{found}; the slope is converted to metres with the length of a degree "
                 "at the latitude of each row."
@@ -70,11 +90,16 @@ class DemUnits:
                 "cannot be degrees, so it is taken to be in metres; the slope is not "
                 "converted."
             )
-        if self.metres_per_unit == 1.0:
+        if self.local:
+            where = f"The DEM grid has a local coordinate reference system in {self.unit}"
+        elif self.metres_per_unit == 1.0:
             return "The DEM grid is in metres; the slope is not converted."
+        else:
+            where = f"The DEM grid is in {self.unit}"
+        if self.metres_per_unit == 1.0:
+            return f"{where}; the slope is not converted."
         return (
-            f"The DEM grid is in {self.unit} ({self.metres_per_unit} m); the slope is "
-            "converted to metres by that factor."
+            f"{where} ({self.metres_per_unit} m); the slope is converted to metres by that factor."
         )
 
 
@@ -101,9 +126,7 @@ def _could_be_degrees(transformation, cols: int, rows: int) -> bool:
     )
 
 
-def dem_horizontal_units(
-    crs_wkt: str | None, transformation, cols: int, rows: int
-) -> DemUnits:
+def dem_horizontal_units(crs_wkt: str | None, transformation, cols: int, rows: int) -> DemUnits:
     """Identify the horizontal unit of the DEM grid.
 
     :param crs_wkt: The reference coordinate reference system as WKT, if any
@@ -115,12 +138,17 @@ def dem_horizontal_units(
     reference = _spatial_reference(crs_wkt)
     if reference is not None:
         if reference.IsGeographic():
-            return DemUnits(True, 1.0, "crs", reference.GetAngularUnitsName() or "degree")
-        if reference.IsProjected() or reference.IsLocal():
+            # GDAL gives the angular unit in radians.
+            step = math.degrees(float(reference.GetAngularUnits()))
+            if math.isfinite(step) and step > 0:
+                name = reference.GetAngularUnitsName() or "degree"
+                return DemUnits(True, 1.0, "crs", name, degrees_per_unit=step)
+        elif reference.IsProjected() or reference.IsLocal():
             factor = float(reference.GetLinearUnits())
             if math.isfinite(factor) and factor > 0:
                 name = reference.GetLinearUnitsName() or "unit"
-                return DemUnits(False, 1.0 if factor == 1.0 else factor, "crs", name)
+                local = not reference.IsProjected()
+                return DemUnits(False, factor, "crs", name, local=local)
     if _could_be_degrees(transformation, cols, rows):
         return DemUnits(True, 1.0, "assumed", "degree")
     return DemUnits(False, 1.0, "coordinates", "metre")
@@ -129,19 +157,35 @@ def dem_horizontal_units(
 def check_dem_units(units: DemUnits, file) -> Problem | None:
     """The warning that tells the user how the slope of the DEM is computed.
 
-    :return: ``None`` for a grid in metres identified by its coordinate
+    :return: ``None`` for a grid in metres identified by a projected coordinate
         reference system; a non-blocking :class:`Problem` otherwise.
     """
-    if units.basis == "crs" and not units.degrees and units.metres_per_unit == 1.0:
+    known = units.basis == "crs"
+    if known and not units.degrees and not units.local and units.metres_per_unit == 1.0:
         return None
+    implication = (
+        "The slope of equation S9 is computed in percent of a rise over a horizontal "
+        "distance in metres."
+    )
+    if not known:
+        implication += (
+            " Supply the coordinate reference system of the DEM, for example a GeoTIFF "
+            "georeference raster, to make the unit explicit."
+        )
+    else:
+        if units.degrees:
+            implication += (
+                " The length of a degree is that of the WGS 84 ellipsoid at the centre of each row."
+            )
+        elif units.local:
+            implication += (
+                " A local system is not tied to the Earth; its unit is taken as declared."
+            )
+        implication += _RECOMMENDATION
     return Problem(
         description="Horizontal unit of the DEM identified for the slope.",
         reason=units.message,
-        implication=(
-            "The slope of equation S9 is computed in percent of a rise over a horizontal "
-            "distance in metres. Supply the coordinate reference system of the DEM, for "
-            "example a GeoTIFF georeference raster, to make the unit explicit."
-        ),
+        implication=implication,
         file=str(file),
         blocking=False,
     )

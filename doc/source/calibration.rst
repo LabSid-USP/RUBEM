@@ -679,7 +679,8 @@ with; :file:`evaluations.csv` is comma-separated.
    Written before the search starts, alongside :file:`observed.csv`. Even if
    the first evaluation is interrupted, this file records the UTC start time
    (``started_at``), software versions (``rubem``, ``python``, ``scipy``,
-   ``numpy``, ``pcraster``, ``gdal``), ``platform``, ``cpu_count`` and ``workers``.
+   ``numpy``, ``pcraster``, ``gdal``), the model formulation (``formulation``),
+   ``platform``, ``cpu_count`` and ``workers``.
    ``argv`` contains the command as invoked and defaults to an empty list for a
    library call. ``configuration``, ``observed`` and ``run_dir`` are absolute paths.
    ``settings`` contains the same resolved settings and seed as :file:`result.json`,
@@ -722,8 +723,9 @@ with; :file:`evaluations.csv` is comma-separated.
    The corresponding entry in ``energies`` is the objective, or ``null`` for
    an infeasible member or a failed KGE evaluation. The checkpoint also stores the cumulative generation
    number, resolved settings (including bounds and fixed values), stall
-   history, fingerprints of the inputs and original provenance, and a digest
-   for each evaluation record so resume can detect missing or altered history.
+   history, fingerprints of the inputs and original provenance, the model
+   formulation (``formulation``), and a digest for each evaluation record so
+   resume can detect missing or altered history.
 
 :file:`stations.csv`
    The goodness of fit of the best candidate, one row per station the two series share, with the columns ``station``, ``in_selection``, ``ignored``, ``pairs``, ``mean_observed``, ``std_observed``, ``mean_simulated``, ``std_simulated``, ``r`` (Pearson correlation), ``rmse``, ``nse``, ``kge``, ``kge_prime``, ``alpha``, ``beta`` and ``gamma``.
@@ -846,6 +848,16 @@ generation target, ``--maxiter``. Omitting the target or seed reuses the saved
 value. For example, resuming generation 12 with a total target of 50 allows
 38 more generations. The target must exceed the saved generation. If the saved budget is
 exhausted, increase ``--maxiter`` to continue.
+
+Resume only with the model formulation the search started with. The
+formulation is a number that RUBEM increases with every change to its equations
+that alters simulated values for the same inputs, such as the terrain slope of
+equation S9 in percent (`#413 <https://github.com/LabSid-USP/RUBEM/issues/413>`__).
+Scores computed by two formulations cannot be compared, so a resume stops with
+an error, before any evaluation, when :file:`population.json` records another
+formulation or none, as every checkpoint written before this check does. Start
+a new calibration in another run directory; the old one remains the record of
+its search.
 
 Resume a KGE search with the same ``--efficiency`` value. Checkpoints written before this option existed resume with the default, ``nse``. If an older search silently omitted a gauge because of its observations, resuming it requires ``--allow-undefined-stations``. The resumed result and subsequent checkpoints record that decision. The original provenance is preserved.
 

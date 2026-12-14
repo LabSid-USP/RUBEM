@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from .._formulation import FORMULATION
 from .parameters import DecisionSpace
 
 
@@ -42,6 +43,16 @@ class PopulationCheckpoint:
             if document["provenance_sha256"] != provenance_digest:
                 raise ValueError(
                     "checkpoint belongs to a different calibration (provenance mismatch)"
+                )
+            formulation = document.get("formulation")
+            if formulation != FORMULATION:
+                found = f"model formulation {formulation}"
+                if formulation is None:
+                    found = "no model formulation"
+                raise ValueError(
+                    f"its scores were computed with {found}, and this version of RUBEM "
+                    f"simulates with model formulation {FORMULATION}, so they cannot be "
+                    "compared with new ones. Start a new calibration in another run directory."
                 )
             generation = document["generation"]
             settings = document["settings"]

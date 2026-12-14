@@ -37,11 +37,12 @@ Mandatory path to Digital Elevation Map (DEM) file `[masl] <https://wiki.gis.com
 
 The model derives from the DEM the terrain slope ``S`` of the runoff coefficient of permeable areas, in percent, as equation S9 of the formulation takes it. The horizontal unit of the grid is identified from the coordinate reference system of the clone, else of the georeference raster, else of the DEM:
 
-- **Degrees** (a geographic system): the model warns that the DEM was identified in degrees and converts the cell lengths to metres with the length of a degree of the WGS 84 ellipsoid at the latitude of each row.
+- **Degrees** (a geographic system): the model warns that the DEM was identified in degrees and converts the cell lengths to metres with the length of a degree of the WGS 84 ellipsoid at the latitude of each row. A geographic system in another angular unit, such as the grad, is first converted to degrees.
 - **Metres** (a projected system in metres): the model reports that the DEM was identified in metres and does not convert it. A projected system in another unit, such as the foot, is converted to metres by the factor of that unit, with a warning.
+- **Local system** (not tied to the Earth): its declared linear unit is used as for a projected system, with a warning, in metres too.
 - **No coordinate reference system**: when the user supplies none and there is no GeoTIFF reference, as with PCRaster maps alone, **the default is to assume the grid is in degrees** and the conversion is made, with a warning. A grid whose coordinates cannot be longitudes and latitudes (outside ±180 and ±90, such as UTM) is taken to be in metres instead, also with a warning.
 
-To make the unit explicit, supply the coordinate reference system of the DEM, for example through the ``georeference`` GeoTIFF.
+None of these warnings stops the run. When the coordinate reference system is known, the warning recommends a DEM in a projected system in metres, which needs no conversion. When there is none, the warning asks for it: supply the coordinate reference system of the DEM, for example through the ``georeference`` GeoTIFF, to make the unit explicit.
 
 .. code-block:: json
 

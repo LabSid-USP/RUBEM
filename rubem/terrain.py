@@ -91,11 +91,13 @@ def slope_percent(dem, units: DemUnits, transformation) -> pcr.Field:
     """
     if not units.degrees:
         return 100 * pcr.slope(dem) / units.metres_per_unit
-    x0, width, _, y0, _, height = transformation
+    _, width, _, y0, _, height = transformation
+    # A grid in another angular unit, such as the grad, is converted to degrees first.
+    step = units.degrees_per_unit
     z = pcr.pcr2numpy(dem, np.nan).astype(np.float64)
-    latitude = y0 + (np.arange(z.shape[0]) + 0.5) * height
+    latitude = (y0 + (np.arange(z.shape[0]) + 0.5) * height) * step
     along_x, along_y = metres_per_degree(latitude)
-    ratio = horn_slope(z, abs(width) * along_x, abs(height) * along_y)
+    ratio = horn_slope(z, abs(width) * step * along_x, abs(height) * step * along_y)
     # A slope is never negative, so -1 cannot be a value.
     missing = -1.0
     return pcr.numpy2pcr(pcr.Scalar, np.where(np.isnan(ratio), missing, 100 * ratio), missing)
