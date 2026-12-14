@@ -64,7 +64,7 @@ class SurfaceRunoff:
         :param rootzone_depth: Depth Rootzone [cm]
         :type rootzone_depth: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
-        :param land_surface_slope: Land surfafe slope [%]
+        :param land_surface_slope: Land surface slope [%]
         :type land_surface_slope: Field ``PCRASTER_VALUESCALE=VS_SCALAR``
 
         :param manning: Manning's roughness coefficient [-]

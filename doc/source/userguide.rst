@@ -35,6 +35,14 @@ Digital Elevation Map (DEM)
 
 Mandatory path to Digital Elevation Map (DEM) file `[masl] <https://wiki.gis.com/wiki/index.php/Meters_above_sea_level>`_ in PCRaster map format :file:`*.map`: this map contains topographic ground elevation in meters. Must be a valid file path to a PCRaster map format :file:`*.map` file. :ref:`See more. <fileformats:Digital Elevation Map (DEM) raster>`
 
+The model derives from the DEM the terrain slope ``S`` of the runoff coefficient of permeable areas, in percent, as equation S9 of the formulation takes it. The horizontal unit of the grid is identified from the coordinate reference system of the clone, else of the georeference raster, else of the DEM:
+
+- **Degrees** (a geographic system): the model warns that the DEM was identified in degrees and converts the cell lengths to metres with the length of a degree of the WGS 84 ellipsoid at the latitude of each row.
+- **Metres** (a projected system in metres): the model reports that the DEM was identified in metres and does not convert it. A projected system in another unit, such as the foot, is converted to metres by the factor of that unit, with a warning.
+- **No coordinate reference system**: when the user supplies none and there is no GeoTIFF reference, as with PCRaster maps alone, **the default is to assume the grid is in degrees** and the conversion is made, with a warning. A grid whose coordinates cannot be longitudes and latitudes (outside ±180 and ±90, such as UTM) is taken to be in metres instead, also with a warning.
+
+To make the unit explicit, supply the coordinate reference system of the DEM, for example through the ``georeference`` GeoTIFF.
+
 .. code-block:: json
 
    {
@@ -883,7 +891,7 @@ Mandatory float value [dimensionless quantity] that contributes to calculating p
 :raw-html:`Slope Factor Weight (w<sub>3</sub>)`
 '''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''
 
-Mandatory float value [dimensionless quantity] that contributes to calculating of permeables areas runoff, and is related to pixel slope. It measures the effect of the slope on the potential runoff produced.
+Mandatory float value [dimensionless quantity] that contributes to calculating of permeables areas runoff, and is related to pixel slope. It measures the effect of the slope on the potential runoff produced. The slope enters as ``S / (10 + S)`` with ``S`` in percent (see the DEM section above), so values of ``w3`` calibrated before the slope was computed in percent are not comparable and must be calibrated again.
 
 .. code-block:: json
 
