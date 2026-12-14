@@ -187,7 +187,6 @@ Use ``rubem preprocess check-stations`` on monthly rainfall depths from gauges i
 
 .. code-block:: console
 
-    rubem preprocess check-stations stations.csv --start-year 1990 -o summary.csv --series series.csv
     rubem preprocess check-stations monthly.csv --stations-format long --delimiter , --start-year 1990 --start-month 7 --year-start-month 10 -o summary.csv --series series.csv
 
 The same check is available from Python. It returns the summary path and raises a ``ValueError`` for invalid station data.
@@ -202,6 +201,61 @@ The same check is available from Python. It returns the summary path and raises 
 Step 1 is the specified calendar year and month (January by default). Each step advances one month. For an October water year, the label 1990 covers October 1990 through September 1991. Both kriging layouts are supported: ``x;y;v1;v2;...`` with station IDs numbered from 1, and ``step;id;x;y;value`` with a header. The checker accepts blank rainfall cells and, in the long layout, absent station observations and internal step gaps. Use zero only for an observed dry month.
 
 By default a station-year needs 12 observations. Lowering ``--min-months`` includes the sum of the available months, including at either end of the record. Such a partial total may be low because of missing wet-season observations, and a wet month missing in many years can itself look like a break. The checker never scales up a partial total or fills a missing month.
+
+Worked example with eight rain gauges
+"""""""""""""""""""""""""""""""""""""
+
+One of eight synthetic gauges started recording less rain. Download :download:`stations.csv <examples/check-stations/stations.csv>` into an empty directory and run the check there. Each row gives one gauge's coordinates followed by monthly rainfall in mm from January 1990 through December 2009. The row number is the station ID.
+
+.. code-block:: console
+
+    rubem preprocess check-stations stations.csv --start-year 1990 -o summary.csv --series series.csv
+
+**Read the flags.** Open :file:`summary.csv` and filter for ``flagged`` equal to ``True``. These two rows match (selected columns, rounded).
+
+========  ====  ==========  ====  ==========  ============  ======
+station   q     q_critical  r     r_critical  extreme_year  shift
+========  ====  ==========  ====  ==========  ============  ======
+4         2.02  1.42        2.02  1.60        1999          -0.173
+7         1.45  1.42        1.45  1.60        1999           0.038
+========  ====  ==========  ====  ==========  ============  ======
+
+Station 4 exceeds both 1% thresholds for the cumulative sum tests of Buishand (1982) described by Leander and Buishand (2004, section 2.1). Station 7 exceeds only the threshold for :math:`Q`.
+
+For a single break, ``extreme_year`` marks the last year **before** the suspected change. Here ``shift`` compares 2000–2009 with 1990–1999. The mean observed-to-expected ratio fell by 17.3% at station 4 and rose by 3.8% at station 7.
+
+**Locate the change.** For each ``station`` in :file:`series.csv`, plot ``cumulative_observed`` against ``cumulative_expected`` in year order (the double mass curve of Searcy and Hardison, 1960, p. 36). Plot ``cumulative_deviation`` against ``year`` below it.
+
+To reproduce the figure, save :download:`plot_stations.py <examples/check-stations/plot_stations.py>` beside the reports. Install Matplotlib if needed (``python -m pip install matplotlib``), then run ``python plot_stations.py`` to write :file:`stations.png`.
+
+.. figure:: examples/check-stations/stations.png
+   :width: 100%
+   :alt: Eight pairs of curves. After 1999 the double mass curve flattens at station 4 and steepens slightly at station 7. Their cumulative deviations peak and bottom out respectively in 1999.
+
+   Dots mark 1999. Dashed lines extend the slope from the origin through each flagged gauge's 1999 point.
+
+Station 4's double mass curve flattens after 1999. Its ``annual_total`` rose from 804 mm in 1999 to 1,157.6 mm in 2000, but ``ratio`` fell from 1.12 to 0.93 because expected rainfall rose more.
+
+The lower plots make the bends easier to date. In 1999, station 4 reaches a maximum of 2.02 and station 7 reaches a minimum of −1.45. Look for turning points as on the residual-mass curve of Searcy and Hardison (1960, p. 50). Their curve accumulates observed minus expected values. RUBEM accumulates standardized deviations of annual ratios.
+
+**Check the reference.** Both gauges have 12 months and seven reference stations every year. RUBEM leaves each gauge out of its own reference (Leander and Buishand, 2004, section 2.4) and fits the regional vector of Hiez (1977) to the others. Station 4 therefore influences station 7's reference. Rerun without station 4 in any reference to see whether station 7's flag persists (Searcy and Hardison, 1960, p. 36).
+
+.. code-block:: console
+
+    rubem preprocess check-stations stations.csv --start-year 1990 --exclude-from-reference 4 \
+        -o revised.csv --series revised-series.csv
+
+All eight gauges are still tested. In :file:`revised.csv` only station 4 remains flagged. Station 7's :math:`Q` drops to 1.24, below 1.42. In :file:`revised-series.csv`, ``reference_stations`` is now six for station 7 and still seven for station 4.
+
+**Decide what to use for kriging.** Check the station logs for a relocation, gauge replacement or new observer (Searcy and Hardison, 1960, pp. 35, 38). Suppose station 4 moved in January 2000 and station 7's log shows no change.
+
+* **Station 4.** In this example, omit it from the full-period kriging input because we lack measurements to validate a correction. Keep the earlier segment for a study ending in 1999. Overlapping measurements at the two sites could support a correction instead.
+* **Station 7.** Keep the record unchanged. Its flag disappears when the reference changes, and its history gives no reason to adjust it.
+
+Only station 4's synthetic readings were multiplied by 0.8 from January 2000 onward. Because the gauges also vary relative to one another, the estimated 17.3% drop differs from the imposed 20% reduction. Do not use ``shift`` alone to correct the record.
+
+Reference, tests and report columns
+"""""""""""""""""""""""""""""""""""
 
 **Reference of each station.** The reference is the regional vector of Hiez (1977): annual rainfall at a station is approximated by a dimensionless year index times a station coefficient in rainfall-depth units. For gapped records, overlapping positive observations establish the starting scale. The fit then alternates the modal observed/index ratios for each station and the modal observed/coefficient ratios for each year. RUBEM uses the approximation from equation 27 of the paper, which adjusts the sample mean by the standard deviation and a function of sample skewness. It checks both vectors for convergence and normalizes the final year indices to have mode one, leaving out the zero index of a year dry at every gauge. For each tested station the vector is fitted again on the other stations only, so the tested station takes no part in its own reference. This is the principle of the relative tests of Leander and Buishand (2004, equation 2.5), whose reference is the mean of the remaining stations; the vector takes the place of that mean so that stations with different rainfall levels and records with gaps share one reference. The station coefficient is the modal ratio of the station's annual totals to its reference, and the expected total of a year is the coefficient times the reference index.
 
