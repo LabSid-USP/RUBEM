@@ -52,6 +52,10 @@ pip install -e '.[dev]'
 - Update the documentation when behavior changes; `sphinx-build -W` must stay
   clean (`pip install -e '.[docs]'`, then build `doc/source`).
 
+## Command-line and Python interfaces
+
+Put model, calibration, configuration and preprocessing operations in modules that Python callers can import directly. These operations accept ordinary Python values, return results and raise exceptions. Keep argument parsing, terminal output and exit codes in the command-line entry points. Test the operation directly and use CLI tests for argument handling, output and exit behavior.
+
 ## Commit and pull request style
 
 - Imperative, capitalized commit subjects without a trailing period

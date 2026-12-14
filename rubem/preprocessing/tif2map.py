@@ -32,42 +32,43 @@ warnings.warn(
     stacklevel=2,
 )
 
-import glob
+import fnmatch
 import os
 
 from osgeo import gdal
 
 
-def tif2map(Tifs_Dir):
+def tif2map(Tifs_Dir, *, on_file=None):
     """Convert *.tif to *.map
 
     :param Tifs_Dir: Directory containing the files.
     :Tifs_Dir type: str
+
+    :param on_file: Optional callback invoked with the source path before each conversion.
 
     :returns: files in .map format
     :rtype:*.map
 
     """
 
-    # change the current directory
-    # to specified directory
-    os.chdir(Tifs_Dir)
-
-    # folders containing files to read
-    Raster_path = os.getcwd()
-
-    # files
-    Raster_files = glob.glob(os.path.join(Raster_path, "*.tif"))
+    with os.scandir(os.fspath(Tifs_Dir)) as entries:
+        files = [
+            entry.path
+            for entry in entries
+            if not entry.name.startswith(".") and fnmatch.fnmatch(entry.name, "*.tif")
+        ]
+    if not files:
+        raise FileNotFoundError(f"No .tif files in {Tifs_Dir}")
 
     # Type output data --- options: gdal.GDT_Byte= BOOLEAN ; gdal.GDT_Int32= NOMINAL ; gdal.GDT_Float32=SCALAR
     outputType = gdal.GDT_Int32
 
-    for x in range(len(Raster_files)):
-        print(x)
-        ## convert to PCRaster file format
+    for source in files:
+        if on_file is not None:
+            on_file(source)
         out_map = gdal.Translate(
-            str((Raster_files[x][:-4]) + ".map"),
-            Raster_files[x],
+            source[:-4] + ".map",
+            source,
             format="PCraster",
             outputType=outputType,
         )
@@ -77,4 +78,4 @@ def tif2map(Tifs_Dir):
 
 if __name__ == "__main__":
     # Example invocation; edit the paths before running the module directly.
-    tif2map("/path/to/files/to/be/converted")
+    tif2map("/path/to/files/to/be/converted", on_file=print)

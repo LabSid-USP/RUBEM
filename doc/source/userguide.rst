@@ -730,7 +730,7 @@ Mandatory path to a directory containing the Class A Pan Coefficient map-series 
 Monthly Rainy Days
 ```````````````````
 
-Mandatory path to a tabular file [days/month] with values representing the mean value of rainy days for each month of the simulation period. Must be a valid path to an existing text file :file:`*.txt` or comma-separated values (CSV) file :file:`*.csv`. :ref:`See more. <fileformats:Monthly Rainy Days table>`
+Set this path to the :ref:`Monthly Rainy Days table <fileformats:Monthly Rainy Days table>` in days/month. To build it from daily precipitation, see :ref:`preprocess-rainy-days`.
 
 .. code-block:: json
 
@@ -1171,7 +1171,7 @@ Running RUBEM
 The ``rubem`` command groups its work in subcommands: ``run`` executes a
 simulation, ``calibrate`` fits the calibration parameters to an observed
 series, ``config schema`` prints the JSON Schema of the configuration file and
-``preprocess`` prepares the input rasters. Running it without arguments shows
+``preprocess`` prepares the input rasters and tables. Running it without arguments shows
 the available commands:
 
 .. code-block:: console

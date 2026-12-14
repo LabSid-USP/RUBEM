@@ -64,6 +64,31 @@ class TestCliRun:
     """Exercise the command line in process, where its output can be read."""
 
     @pytest.mark.unit
+    def test_missing_dependencies_exit_with_installation_guidance(
+        self, config_path, monkeypatch, restore_logging
+    ):
+        from rubem import _deps
+
+        monkeypatch.setattr(_deps, "missing_runtime_deps", lambda: ["pcraster"])
+        with pytest.raises(SystemExit) as error:
+            main(["run", "-c", str(config_path)])
+        assert error.value.code == _deps.runtime_deps_message(["pcraster"])
+
+    @pytest.mark.unit
+    def test_an_unexpected_import_error_propagates(self, config_path, monkeypatch, restore_logging):
+        failure = ImportError("unexpected import failure")
+
+        def fail():
+            raise failure
+
+        monkeypatch.setattr("rubem.cli.require_runtime_deps", fail)
+
+        with pytest.raises(ImportError) as error:
+            main(["run", "-c", str(config_path)])
+
+        assert error.value is failure
+
+    @pytest.mark.unit
     def test_run_prints_the_documented_progress(
         self, tmp_path, config_path, capsys, restore_logging
     ):
@@ -134,6 +159,24 @@ class TestCliRun:
         assert "Invalid configuration:" in captured
         assert "SIM_TIME" in captured and "Field required" in captured
         assert "Traceback" not in captured
+
+    @pytest.mark.unit
+    def test_a_value_error_setting_up_the_framework_is_a_configuration_error(
+        self, config_path, monkeypatch, capsys, restore_logging
+    ):
+        def fail(*args, **kwargs):
+            raise ValueError("invalid simulation period")
+
+        monkeypatch.setattr("rubem.core.DynamicFramework", fail)
+
+        with pytest.raises(SystemExit) as error:
+            main(["run", "-c", str(config_path)])
+
+        captured = capsys.readouterr()
+        assert error.value.code == 1
+        assert "Invalid configuration: invalid simulation period" in captured.err
+        assert "Traceback" not in captured.err
+        assert "Simulation started..." not in captured.out
 
     @pytest.mark.unit
     def test_a_value_error_from_the_run_is_not_an_invalid_configuration(
@@ -443,6 +486,37 @@ class TestConfigSchema:
         assert error.value.code == 2
         assert f'Specified file path "{missing}" does not exist.' in captured.err
         assert "Loading configuration" not in captured.out
+
+    @pytest.mark.unit
+    def test_a_configuration_file_the_system_cannot_inspect_is_a_usage_error(
+        self, config_path, monkeypatch, capsys, restore_logging
+    ):
+        def deny(path):
+            raise PermissionError(f"Permission denied: '{path}'")
+
+        monkeypatch.setattr("rubem.cli.validate_config_path", deny)
+
+        with pytest.raises(SystemExit) as error:
+            main(["run", "-c", str(config_path)])
+
+        assert error.value.code == 2
+        assert "Permission denied" in capsys.readouterr().err
+
+    @pytest.mark.unit
+    def test_an_unexpected_error_checking_the_configuration_file_propagates(
+        self, config_path, monkeypatch, restore_logging
+    ):
+        failure = RuntimeError("unexpected failure")
+
+        def fail(path):
+            raise failure
+
+        monkeypatch.setattr("rubem.cli.validate_config_path", fail)
+
+        with pytest.raises(RuntimeError) as error:
+            main(["run", "-c", str(config_path)])
+
+        assert error.value is failure
 
 
 class TestCliSettings:
