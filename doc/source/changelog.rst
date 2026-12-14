@@ -13,6 +13,7 @@ The format follows `Keep a Changelog <https://keepachangelog.com/en/1.1.0/>`__.
 Added
 `````
 
+- Added ``rubem calibrate --sensitivity-check`` and the Python ``sensitivity_check()`` runner to measure each free parameter against the search starting point. The check writes :file:`sensitivity.json` and identifies parameters with unchanged series and simulations that failed (`#362 <https://github.com/LabSid-USP/RUBEM/issues/362>`__).
 - Added the optional coupling with MODFLOW-2005 through the PCRaster MODFLOW
   extension (``MODFLOW`` section, format 1.0 ``modflow``; ignored when absent
   or disabled, and reported as ignored when present but disabled). The

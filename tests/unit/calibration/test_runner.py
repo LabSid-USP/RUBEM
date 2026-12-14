@@ -101,7 +101,8 @@ class Dataset:
         self.config = write_synthetic_dataset(str(tmp_path), timesteps=TIMESTEPS)
         self.config_file = tmp_path / "config.json"
         self.config_file.write_text(json.dumps(self.config), encoding="utf8")
-        written = Model.from_config(self.config).run().time_series["arn"][0]
+        self.series = Model.from_config(self.config).run().time_series
+        written = self.series["arn"][0]
         self.observed = tmp_path / "observed.csv"
         shutil.copyfile(written, self.observed)
         self.run_dir = tmp_path / "calibration"
@@ -3853,3 +3854,314 @@ class TestRecordedParameters:
     @pytest.mark.parametrize("saved", [{}, {"bounds": None, "fixed": [KH]}])
     def test_a_checkpoint_without_modflow_settings_records_the_nine_parameters(self, saved):
         assert runner._recorded_parameters(saved) == set(CALIBRATION_PARAMETERS)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("variable", ["rnf", "arn"])
+def test_sensitivity_cli_measures_the_effect_of_x(dataset, variable):
+    fixed = {name: dataset.parameters[name] for name in FREE_PARAMETERS if name != "x"}
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "rubem",
+            "calibrate",
+            "-c",
+            str(dataset.config_file),
+            "--observed",
+            str(dataset.series[variable][0]),
+            "-o",
+            str(dataset.run_dir),
+            "--sensitivity-check",
+            "--variable",
+            variable,
+            "--workers",
+            "2",
+            "--temp-dir",
+            str(dataset.temp_dir),
+            *(arg for name, value in fixed.items() for arg in ("--fix", f"{name}={value}")),
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    (report,) = dataset.run_dir.iterdir()
+    assert report.name == "sensitivity.json"
+    assert not list(dataset.temp_dir.iterdir())
+    result = json.loads(report.read_text(encoding="utf-8"))
+    assert result["failed"] == []
+    assert list(result["parameters"]) == ["x"]
+    x = result["parameters"]["x"]
+    assert x["moved_value"] != x["reference_value"]
+    assert result["reference"]["nse"] == pytest.approx(1.0)
+    assert result["reference"]["station_metrics"]
+    if variable == "rnf":
+        assert result["without_effect"] == ["x"]
+        assert x["max_abs_difference"] == x["relative_difference"] == 0
+        assert x["nse"] == result["reference"]["nse"]
+        assert "--fix x=" in completed.stderr + completed.stdout
+    else:
+        assert result["without_effect"] == []
+        assert x["max_abs_difference"] > 0
+        assert x["relative_difference"] > 0
+
+
+@needs_mf2005
+@pytest.mark.unit
+def test_coupled_sensitivity_checks_alpha_gw_and_a_bounded_modflow_parameter(tmp_path):
+    data = ModflowDataset(tmp_path)
+    result = runner.sensitivity_check(
+        data.config_file,
+        data.observed,
+        data.run_dir,
+        data.settings(
+            bounds={SPECIFIC_YIELD: (0.05, 0.3)},
+            fixed={name: data.parameters[name] for name in FREE_PARAMETERS if name != "alpha_gw"},
+        ),
+    )
+    assert result.reference.nse == pytest.approx(1.0)
+    assert result.failed == []
+    assert result.without_effect == ["alpha_gw"]
+    assert result.parameters[SPECIFIC_YIELD].max_abs_difference > 0
+
+
+@pytest.mark.unit
+def test_sensitivity_refuses_observations_no_simulation_could_score(dataset, no_pool):
+    dataset.observed.write_text("step;1\n1;3\n2;3\n3;3\n", encoding="utf-8")
+    with pytest.raises(CalibrationError, match="cannot be computed at any selected station"):
+        runner.sensitivity_check(
+            dataset.config_file,
+            dataset.observed,
+            dataset.run_dir,
+            dataset.settings(fixed={n: dataset.parameters[n] for n in FREE_PARAMETERS if n != "x"}),
+        )
+    assert no_pool == []
+    assert not (dataset.run_dir / runner.SENSITIVITY_JSON).exists()
+
+
+@pytest.mark.unit
+def test_sensitivity_refuses_to_resume_a_search(dataset, no_pool):
+    with pytest.raises(CalibrationError, match="cannot resume"):
+        runner.sensitivity_check(
+            dataset.config_file,
+            dataset.observed,
+            dataset.run_dir,
+            dataset.settings(resume=True),
+        )
+    assert no_pool == []
+    assert not (dataset.run_dir / runner.SENSITIVITY_JSON).exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("allow_undefined_stations", [False, True])
+def test_sensitivity_applies_the_undefined_station_rule_of_the_search(
+    dataset, no_pool, monkeypatch, caplog, allow_undefined_stations
+):
+    header, *rows = dataset.observed.read_text(encoding="utf-8").splitlines()
+    column = header.split(";").index("2")
+    with dataset.observed.open("w", encoding="utf-8") as observed:
+        print(header, file=observed)
+        for row in rows:
+            values = row.split(";")
+            values[column] = "-1"
+            print(*values, sep=";", file=observed)
+    monkeypatch.setattr(runner, "_pool", lambda _: ThreadPoolExecutor(max_workers=1))
+    settings = dataset.settings(
+        workers=1,
+        allow_undefined_stations=allow_undefined_stations,
+        fixed={n: dataset.parameters[n] for n in FREE_PARAMETERS if n != "x"},
+    )
+
+    if not allow_undefined_stations:
+        with pytest.raises(CalibrationError, match="station 2"):
+            runner.sensitivity_check(
+                dataset.config_file, dataset.observed, dataset.run_dir, settings
+            )
+        assert not (dataset.run_dir / runner.SENSITIVITY_JSON).exists()
+        return
+
+    with caplog.at_level(logging.WARNING, logger="rubem.calibration.runner"):
+        result = runner.sensitivity_check(
+            dataset.config_file, dataset.observed, dataset.run_dir, settings
+        )
+    assert "station 2" in caplog.text.lower() and "ignor" in caplog.text.lower()
+    assert result.failed == []
+    assert result.reference.nse == pytest.approx(1.0)
+    assert no_pool == []
+
+
+@pytest.mark.unit
+def test_sensitivity_skips_the_solver_checks_of_the_search_and_needs_no_scipy(dataset, monkeypatch):
+    # A KGE search that polishes both free weights is refused, and building its
+    # weights constraint imports SciPy. The check runs no search and does neither.
+    for name in ("scipy", "scipy.optimize"):
+        monkeypatch.setitem(sys.modules, name, None)
+    monkeypatch.setattr(runner, "_pool", lambda _: ThreadPoolExecutor(max_workers=1))
+    result = runner.sensitivity_check(
+        dataset.config_file,
+        dataset.observed,
+        dataset.run_dir,
+        dataset.settings(
+            workers=1,
+            efficiency="kge",
+            polish=True,
+            fixed={n: dataset.parameters[n] for n in FREE_PARAMETERS if n not in ("w_1", "w_2")},
+        ),
+    )
+    assert result.reference.error is None
+    assert list(result.parameters) == ["w_1", "w_2"]
+    assert (dataset.run_dir / runner.SENSITIVITY_JSON).exists()
+
+
+@pytest.mark.unit
+def test_sensitivity_preserves_the_error_when_the_reference_and_move_fail(dataset, monkeypatch):
+    from rubem.calibration import _worker
+
+    def fail_every_run(context, parameters, output_dir):
+        raise RuntimeError("the model diverged")
+
+    # Observations no simulation could score are refused before any run, so
+    # the failure is injected into the runs, made serially in this interpreter.
+    monkeypatch.setattr(_worker, "_derived_document", fail_every_run)
+    monkeypatch.setattr(runner, "_pool", lambda _: ThreadPoolExecutor(max_workers=1))
+    result = runner.sensitivity_check(
+        dataset.config_file,
+        dataset.observed,
+        dataset.run_dir,
+        dataset.settings(
+            workers=1,
+            fixed={n: dataset.parameters[n] for n in FREE_PARAMETERS if n != "x"},
+        ),
+    )
+    assert result.reference.error == "RuntimeError: the model diverged"
+    assert result.parameters["x"].error == "RuntimeError: the model diverged"
+    assert result.parameters["x"].nse is None
+    assert result.failed == ["x"]
+    assert result.without_effect == []
+
+
+@pytest.mark.unit
+def test_sensitivity_records_one_failed_move_and_compares_the_others(dataset, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rubem.calibration import _worker
+
+    original = _worker._derived_document
+    calls = []
+
+    def fail_changed_alpha(context, parameters, output_dir):
+        calls.append(parameters)
+        if parameters["alpha"] != dataset.parameters["alpha"]:
+            raise RuntimeError("candidate did not converge")
+        return original(context, parameters, output_dir)
+
+    # Run workers serially in this interpreter so the injected model failure
+    # reaches just one candidate. The CLI tests exercise the real spawn pool.
+    monkeypatch.setattr(_worker, "_derived_document", fail_changed_alpha)
+    monkeypatch.setattr(runner, "_pool", lambda _: ThreadPoolExecutor(max_workers=1))
+    result = runner.sensitivity_check(
+        dataset.config_file,
+        dataset.observed,
+        dataset.run_dir,
+        dataset.settings(
+            workers=1,
+            fixed={n: dataset.parameters[n] for n in FREE_PARAMETERS if n not in ("alpha", "x")},
+        ),
+    )
+    assert len(calls) == 3
+    assert result.failed == ["alpha"]
+    assert result.parameters["alpha"].error == "RuntimeError: candidate did not converge"
+    assert result.parameters["alpha"].max_abs_difference is None
+    assert result.parameters["x"].max_abs_difference > 0
+    assert result.without_effect == []
+    assert not list(dataset.temp_dir.iterdir())
+
+
+@pytest.mark.unit
+def test_sensitivity_refuses_to_replace_an_input(tmp_path):
+    config = tmp_path / "sensitivity.json"
+    original = '{"version": "1.0"}'
+    config.write_text(original, encoding="utf-8")
+    with pytest.raises(CalibrationError, match="overwrite an input"):
+        runner.sensitivity_check(config, tmp_path / "observed.csv", tmp_path)
+    assert config.read_text(encoding="utf-8") == original
+
+
+def _crash_changed_alpha(vector, context):
+    """A native process exit bypasses the candidate's exception and cleanup handlers."""
+    from rubem.calibration._worker import evaluate_sensitivity
+
+    if context.space.to_parameters(vector)["alpha"] != 4.5:
+        (Path(context.temp_dir) / "unfinished-output").touch()
+        os._exit(70)
+    return evaluate_sensitivity(vector, context)
+
+
+@pytest.mark.unit
+def test_a_native_crash_leaves_the_next_move_runnable(dataset, monkeypatch):
+    monkeypatch.setattr(runner, "evaluate_sensitivity", _crash_changed_alpha)
+    result = runner.sensitivity_check(
+        dataset.config_file,
+        dataset.observed,
+        dataset.run_dir,
+        dataset.settings(
+            workers=1,
+            fixed={n: dataset.parameters[n] for n in FREE_PARAMETERS if n not in ("alpha", "x")},
+        ),
+    )
+    assert result.failed == ["alpha"]
+    assert "BrokenProcessPool" in result.parameters["alpha"].error
+    assert result.parameters["x"].max_abs_difference > 0
+    assert not list(dataset.temp_dir.iterdir())
+
+
+@pytest.mark.unit
+def test_routed_check_reuses_one_generated_network(dataset, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    del dataset.config["RASTERS"]["ldd"]
+    dataset.config_file.write_text(json.dumps(dataset.config), encoding="utf-8")
+    paths = []
+    evaluate = runner.evaluate_sensitivity
+
+    def record_network(vector, context):
+        ldd = Path(context.document["rasters"]["ldd"])
+        assert ldd.is_file()
+        paths.append(ldd)
+        return evaluate(vector, context)
+
+    monkeypatch.setattr(runner, "evaluate_sensitivity", record_network)
+    monkeypatch.setattr(runner, "_pool", lambda _: ThreadPoolExecutor(max_workers=1))
+    result = runner.sensitivity_check(
+        dataset.config_file,
+        dataset.observed,
+        dataset.run_dir,
+        dataset.settings(
+            workers=1, fixed={n: dataset.parameters[n] for n in FREE_PARAMETERS if n != "x"}
+        ),
+    )
+    assert result.failed == []
+    assert len(paths) == 2 and paths[0] == paths[1]
+    assert not paths[0].exists()
+
+
+@pytest.mark.unit
+def test_shared_drainage_failure_is_recorded_without_running_candidates(dataset, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def broken_drainage(*_):
+        raise BrokenProcessPool("drainage worker exited")
+
+    del dataset.config["RASTERS"]["ldd"]
+    dataset.config_file.write_text(json.dumps(dataset.config), encoding="utf-8")
+    monkeypatch.setattr(runner, "write_reference_ldd", broken_drainage)
+    monkeypatch.setattr(runner, "_pool", lambda _: ThreadPoolExecutor(max_workers=1))
+    monkeypatch.setattr(runner, "evaluate_sensitivity", lambda *_: pytest.fail("unexpected run"))
+    result = runner.sensitivity_check(
+        dataset.config_file, dataset.observed, dataset.run_dir, dataset.settings()
+    )
+    assert "drainage worker exited" in result.reference.error
+    assert result.failed == list(FREE_PARAMETERS)
+    assert result.without_effect == []
+    assert json.loads((dataset.run_dir / "sensitivity.json").read_text())["failed"] == result.failed

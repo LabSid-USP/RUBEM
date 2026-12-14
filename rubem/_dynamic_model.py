@@ -30,6 +30,11 @@ MODFLOW_RUN_DIRECTORY = "modflow"
 """Directory of the output directory MODFLOW runs in; removed after the last step."""
 
 
+def drainage_from_dem(dem: Field) -> Field:
+    """Derive the local drainage network used for routing and subcatchment sampling."""
+    return pcrfw.lddcreate(dem, 1e31, 1e31, 1e31, 1e31)
+
+
 class RainfallRunoffBalanceEnhancedModel(pcrfw.DynamicModel):
     """Rainfall-Runoff Balance Enhanced Model.
 
@@ -144,7 +149,7 @@ class RainfallRunoffBalanceEnhancedModel(pcrfw.DynamicModel):
             self.logger.info(
                 "Local Drain Direction (LDD) raster map not specified, generating one based on DEM..."
             )
-            self.ldd = pcrfw.lddcreate(self.dem, 1e31, 1e31, 1e31, 1e31)
+            self.ldd = drainage_from_dem(self.dem)
 
         self.logger.info("Creating slope map based on DEM...")
         self.slope = pcrfw.slope(self.dem)

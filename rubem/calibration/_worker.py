@@ -16,9 +16,13 @@ and an isolated run inside it would nest one process pool in another.
 :func:`evaluate` never raises: a candidate outside the admissible region is
 rejected without a run, and any failure of the run or of the evaluation is
 recorded and assigned the failure cost of the selected efficiency, so that one failing
-candidate does not end the calibration. :func:`simulate_best`, which the search
-calls once at the end to keep the series of the candidate it chose, does raise:
-there is one named candidate and nothing to rank a failure behind.
+candidate does not end the calibration. :func:`evaluate_sensitivity` is that
+same run for a sensitivity check. It returns the efficiency, the station
+statistics and the objective sample, and it writes no record, so a check does
+not add a file or a series to the search. It never raises either.
+:func:`simulate_best`, which the search calls once at the end to keep the
+series of the candidate it chose, does raise: there is one named candidate and
+nothing to rank a failure behind.
 """
 
 import copy
@@ -43,8 +47,10 @@ from . import Efficiency
 from .modflow_parameters import ModflowCatalog
 from .objective import (
     INADMISSIBLE_OBJECTIVE,
+    ObjectiveSample,
     Series,
     StationMetrics,
+    evaluate_sensitivity_series,
     evaluate_series,
     mean_efficiency,
     objective,
@@ -222,6 +228,123 @@ def evaluate(vector: Sequence[float] | np.ndarray, context: EvaluationContext) -
     return value
 
 
+@dataclass(frozen=True)
+class SensitivityEvaluation:
+    """One sensitivity simulation: its fit, its objective sample and its error.
+
+    The class is frozen data so a worker process can return it. The statistics
+    are plain dictionaries, the same ones an evaluation record stores under
+    ``station_metrics``, so the sensitivity report can write them as JSON
+    without a second conversion. The sample is absent when the simulation was
+    not evaluated.
+
+    :param nse: Mean Nash-Sutcliffe efficiency of the stations in the
+        objective sample, whichever efficiency the objective averages.
+        ``None`` when the simulation was not evaluated or none of those
+        stations has one.
+    :type nse: float | None
+
+    :param station_metrics: Goodness of fit of every station the simulated and
+        the observed series share. Empty when the simulation was not evaluated.
+    :type station_metrics: dict[str, dict[str, float | int | None]]
+
+    :param series: Simulated values on the pairs the objective averaged,
+        ``None`` when the simulation was not evaluated.
+    :type series: rubem.calibration.objective.ObjectiveSample | None
+
+    :param error: Why the simulation was not evaluated, ``None`` when it was.
+        ``inadmissible`` when the candidate was rejected without a run;
+        otherwise the exception type and its message.
+    :type error: str | None
+    """
+
+    nse: float | None
+    station_metrics: dict[str, dict[str, float | int | None]]
+    series: ObjectiveSample | None
+    error: str | None
+
+
+def evaluate_sensitivity(
+    vector: Sequence[float] | np.ndarray, context: EvaluationContext
+) -> SensitivityEvaluation:
+    """Run one candidate and return the sample the objective compared.
+
+    The run is the run :func:`evaluate` makes, including the MODFLOW catalog of
+    the context: one simulation, into a temporary directory that is removed
+    again. Nothing is written to the evaluations directory. A candidate outside
+    the admissible region is rejected before the run, and a failure of the run
+    or of the comparison with the observations is returned in
+    :attr:`SensitivityEvaluation.error` instead of being raised.
+
+    :param vector: The candidate, the free values in the order of the
+        :attr:`~rubem.calibration.parameters.DecisionSpace.free_names` of the
+        decision space of the context.
+    :type vector: collections.abc.Sequence[float] | numpy.ndarray
+
+    :param context: What the simulation runs against. Its evaluations directory
+        is not used.
+    :type context: EvaluationContext
+
+    :return: The efficiency, the station statistics, the objective sample and
+        the error. The error is ``None`` when the simulation was evaluated.
+    :rtype: SensitivityEvaluation
+    """
+    try:
+        parameters = context.space.to_parameters(vector)
+    except ValueError as error:
+        return _no_sensitivity(_describe(error))
+
+    if not context.space.is_admissible(vector):
+        logger.debug("Rejecting an inadmissible candidate without running the model.")
+        return _no_sensitivity(_INADMISSIBLE_ERROR)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="candidate-", dir=context.temp_dir) as output_dir:
+            simulated = _simulate(context, parameters, output_dir)
+        score, metrics, sample = evaluate_sensitivity_series(
+            simulated,
+            context.observed,
+            context.spinup_steps,
+            context.stations,
+            context.efficiency,
+        )
+        # The search ranks this run as a failure, so the check reports it as one.
+        if not math.isfinite(objective(score)):
+            raise ValueError(f"The {context.efficiency} score produced a non-finite objective.")
+        nse = (
+            score
+            if context.efficiency == Efficiency.nse
+            else mean_efficiency(metrics, tuple(sample.stations), Efficiency.nse)
+        )
+        station_metrics = _station_metrics_document(metrics)
+        for statistics in station_metrics.values():
+            for key, value in statistics.items():
+                if value is not None and not math.isfinite(value):
+                    statistics[key] = None
+    except Exception as error:
+        # One failing simulation must not end the check: the caller reports it
+        # and compares the simulations that did run.
+        logger.warning("The sensitivity simulation of a candidate failed: %s", error)
+        return _no_sensitivity(_describe(error))
+    return SensitivityEvaluation(nse, station_metrics, sample, None)
+
+
+def _no_sensitivity(error: str) -> SensitivityEvaluation:
+    """Return a sensitivity simulation that was not evaluated."""
+    return SensitivityEvaluation(None, {}, None, error)
+
+
+def write_reference_ldd(clone: str, dem: str, projection: str, destination: str) -> None:
+    """Prepare one network for the entire screen in a fresh native process."""
+    import pcraster as pcr
+
+    from .._dynamic_model import drainage_from_dem
+    from ..file._readers import FieldScale, read_field, set_clone
+
+    set_clone(clone, projection)
+    pcr.report(drainage_from_dem(read_field(dem, FieldScale.SCALAR)), destination)
+
+
 def simulate_best(
     document: dict,
     base_dir: str | None,
@@ -281,13 +404,7 @@ def _run_and_evaluate(
     output_dir: str,
 ) -> tuple[float, dict[str, StationMetrics]]:
     """Run the candidate and return its mean efficiency and the statistics per station."""
-    from ..api import Model
-
-    document = _derived_document(context, parameters, output_dir)
-    result = Model.from_config(
-        document, validate_input=context.validate_input, base_dir=context.base_dir
-    ).run()
-    simulated = read_series(_time_series_table(result, context.variable))
+    simulated = _simulate(context, parameters, output_dir)
     return evaluate_series(
         simulated,
         context.observed,
@@ -295,6 +412,26 @@ def _run_and_evaluate(
         context.stations,
         efficiency=context.efficiency,
     )
+
+
+def _simulate(
+    context: EvaluationContext,
+    parameters: dict[str, float],
+    output_dir: str,
+) -> Series:
+    """Run the candidate once and return the series it wrote.
+
+    The series is read before the caller removes ``output_dir``. The search
+    drops it after the efficiency is computed; a sensitivity simulation keeps
+    the objective sample taken from it.
+    """
+    from ..api import Model
+
+    document = _derived_document(context, parameters, output_dir)
+    result = Model.from_config(
+        document, validate_input=context.validate_input, base_dir=context.base_dir
+    ).run()
+    return read_series(_time_series_table(result, context.variable))
 
 
 def _time_series_table(result, variable: str) -> Path:
@@ -374,6 +511,13 @@ def _document_for(
     return document
 
 
+def _station_metrics_document(
+    metrics: dict[str, StationMetrics],
+) -> dict[str, dict[str, float | int | None]]:
+    """Return the station statistics as the dictionaries an evaluation record stores."""
+    return {station: dataclasses.asdict(measured) for station, measured in metrics.items()}
+
+
 def _describe(error: BaseException) -> str:
     """Return the recorded description of an exception: its type and its message."""
     return f"{type(error).__name__}: {error}"
@@ -403,9 +547,7 @@ def _write_record(
     records are consolidated in the order of the candidates they evaluated, and
     this is what puts them back in the order they were made in.
     """
-    station_metrics = {
-        station: dataclasses.asdict(measured) for station, measured in metrics.items()
-    }
+    station_metrics = _station_metrics_document(metrics)
     record = {
         "id": uuid.uuid4().hex,
         "attempt": context.attempt,

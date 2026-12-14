@@ -454,6 +454,23 @@ the search continues. Successful runs integrate river exchange over every
 substep before returning monthly baseflow to RUBEM. See
 :ref:`groundwater:Time discretization` and :ref:`groundwater:Solver`.
 
+Sensitivity check
+-----------------
+
+Before spending a population of simulations, check which free parameters change the series used by the objective::
+
+   rubem calibrate -c project-config.json --observed observed.csv -o screening --variable rnf --sensitivity-check
+
+The check uses the starting point of the search, including fixed values and narrowed bounds. It runs that reference and one simulation per free parameter, up to ``--workers`` at a time. Each simulation runs in its own spawned process so that a native crash affects only its candidate. Each move changes one coordinate by a quarter of its bound width toward the side with more room. The move is clipped to the admissible interval, with :math:`w_3` derived as usual. Bounded MODFLOW parameters participate in a coupled run. A coordinate that cannot move on its own is recorded as a failure.
+
+The check compares the stations and pairs the chosen ``--efficiency`` averages, after the observation checks of `Undefined stations`_. Whichever efficiency is chosen, the reported NSE is the mean over those stations that have one, and ``null`` when none does. It screens the starting point of a new search, so ``--resume`` cannot be combined with ``--sensitivity-check``.
+
+The only report is :file:`screening/sensitivity.json`. The reference includes the parameters, mean NSE and station metrics. Each parameter entry gives its reference and moved values, the moved NSE, the maximum absolute change across the objective sample and that change relative to the maximum absolute reference value. When a series changes from an all-zero reference, the absolute change is reported and the undefined relative change is ``null``. Both runs must have the same valid station-step pairs after spin-up. A simulation or comparison error appears in the entry and the parameter is listed under ``failed``. A failed reference prevents every comparison. If the shared drainage network cannot be prepared, the report records that error for the reference and each affected parameter. A finished check exits successfully even when the report contains failures.
+
+An exactly identical series puts the parameter under ``without_effect``. This finding applies to the tested move, stations, period and variable. For example, ``x`` affects routed runoff (``arn``) and leaves cell runoff (``rnf``) unchanged. For ``arn`` or subcatchment aggregation, the check uses the configured drainage network or derives a single temporary network from the DEM for every candidate. Supply a fixed LDD to reproduce that network across invocations. To start the search, run the calibration command again with a separate run directory and the suggested ``--fix NAME=VALUE`` options, which replace any ``--bound`` of the same parameters. When every free parameter is without effect, fixing them all leaves nothing to search, and the command says so.
+
+Python callers can pass the same paths and ``CalibrationSettings`` to ``rubem.calibration.runner.sensitivity_check()``. The returned result exposes the reference, parameter entries and both lists.
+
 The search
 ----------
 
