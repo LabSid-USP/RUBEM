@@ -11,7 +11,7 @@ class TestRequireRuntimeDeps:
     @pytest.mark.unit
     def test_missing_dependencies_are_named_with_an_actionable_source(self, monkeypatch):
         monkeypatch.setattr(_deps.importlib.util, "find_spec", lambda name: None)
-        with pytest.raises(SystemExit) as error:
+        with pytest.raises(_deps.MissingDependencyError) as error:
             _deps.require_runtime_deps()
         message = str(error.value)
         for name in _deps._CONDA_ONLY_DEPENDENCIES:
@@ -62,7 +62,7 @@ class TestRequireCalibrationDeps:
     def test_missing_dependencies_are_named_with_an_actionable_extra(self, monkeypatch):
         monkeypatch.setattr(_deps.importlib.util, "find_spec", lambda name: None)
 
-        with pytest.raises(SystemExit) as error:
+        with pytest.raises(_deps.MissingDependencyError) as error:
             _deps.require_calibration_deps()
 
         message = str(error.value)
@@ -174,3 +174,28 @@ class TestGroundwaterDeps:
 
         assert _deps.ensure_mf2005_on_path() is None
         assert _deps.os.environ["PATH"] == "elsewhere"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failure", [ImportError, ValueError])
+def test_broken_kriging_dependency_gives_installation_guidance(monkeypatch, failure):
+    def broken_spec(name):
+        raise failure(name)
+
+    monkeypatch.setattr(_deps.importlib.util, "find_spec", broken_spec)
+    with pytest.raises(_deps.MissingDependencyError, match="pykrige, skgstat") as error:
+        _deps.require_preprocessing_deps()
+    assert "rubem[preprocessing]" in str(error.value)
+
+
+@pytest.mark.unit
+def test_missing_kriging_dependencies_give_installation_guidance(monkeypatch):
+    monkeypatch.setattr(_deps.importlib.util, "find_spec", lambda name: None)
+
+    with pytest.raises(_deps.MissingDependencyError) as error:
+        _deps.require_preprocessing_deps()
+
+    assert str(error.value) == (
+        "This preprocessing tool needs the optional dependencies pykrige, skgstat. "
+        "Install them with 'pip install \"rubem[preprocessing]\"'."
+    )

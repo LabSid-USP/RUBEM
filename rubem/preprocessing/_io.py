@@ -61,6 +61,15 @@ class AllNoDataPolicy(StrEnum):
 
 
 @dataclass(frozen=True)
+class RasterStatistics:
+    """Count and range of the valid cells in one band."""
+
+    valid_cells: int
+    minimum: np.generic | None
+    maximum: np.generic | None
+
+
+@dataclass(frozen=True)
 class RasterData:
     """The content and geometry of one single-band raster."""
 
@@ -69,6 +78,10 @@ class RasterData:
     geotransform: tuple[float, float, float, float, float, float]
     projection: str
     source: str = ""
+    scale: float = 1.0
+    offset: float = 0.0
+    #: Cells a mask or alpha band leaves valid, recorded by ``read_raster(apply_mask_band=True)``.
+    mask_band: np.ndarray | None = None
 
     @property
     def rows(self) -> int:
@@ -103,7 +116,16 @@ class RasterData:
         )
         if self.nodata is not None:
             valid &= self.array != self.nodata
+        if self.mask_band is not None:
+            valid &= self.mask_band
         return valid
+
+    def statistics(self) -> RasterStatistics:
+        """Summarize valid cells, leaving the range empty for an all-missing band."""
+        values = self.array[self.mask()]
+        if values.size == 0:
+            return RasterStatistics(0, None, None)
+        return RasterStatistics(values.size, values.min(), values.max())
 
     def all_nodata(self) -> bool:
         return not self.mask().any()
@@ -117,11 +139,12 @@ def _gdal():
     return gdal
 
 
-def _open_raster(path: PathInput, band: int):
+def _open_raster(path: PathInput, band: int, *, single_band: bool = False):
     """Open a raster read-only after checking that it has ``band``; the caller closes it.
 
     :raises FileNotFoundError: If the file does not exist.
-    :raises PreprocessingError: If the raster cannot be opened or has no such band.
+    :raises PreprocessingError: If the raster cannot be opened or has no such band, or,
+        with ``single_band``, if it does not have exactly one band.
     """
     file = as_path(path)
     if not file.is_file():
@@ -132,6 +155,9 @@ def _open_raster(path: PathInput, band: int):
     except RuntimeError as e:
         raise PreprocessingError(f"{file} cannot be opened as a raster: {e}") from e
     count = dataset.RasterCount
+    if single_band and count != 1:
+        dataset = None
+        raise PreprocessingError(f"{file}: expected a single-band raster, got {count} bands.")
     if band < 1 or band > count:
         dataset = None  # Close it before the traceback can keep the file open.
         raise PreprocessingError(f"{file} has {count} band(s); band {band} does not exist.")
@@ -183,24 +209,104 @@ def read_band_type(path: PathInput, band: int = 1) -> BandType:
         dataset = None
 
 
-def read_raster(path: PathInput, band: int = 1) -> RasterData:
+def read_raster(
+    path: PathInput, band: int = 1, *, physical_values: bool = False, apply_mask_band: bool = False
+) -> RasterData:
     """Read one band of a GDAL-readable raster and close it.
 
+    With ``physical_values``, require a single-band raster, apply its scale and
+    offset, and represent no-data cells and the cells GDAL's mask band marks
+    invalid as NaN. Otherwise keep the stored values and record the band scale
+    and offset on the result. With ``apply_mask_band``, :meth:`RasterData.mask`
+    also excludes the cells that an explicit mask band or a last alpha band
+    marks invalid, as ``rubem preprocess align`` does; the no-data value still
+    has to match exactly.
+
     :raises FileNotFoundError: If the file does not exist.
-    :raises PreprocessingError: If the raster cannot be opened or has no such band.
+    :raises PreprocessingError: If the raster cannot be opened or has no such band,
+        or, with ``physical_values``, if its scale is zero or not finite or its
+        offset is not finite.
     """
-    file, dataset = _open_raster(path, band)
+    file, dataset = _open_raster(path, band, single_band=physical_values)
+    gdal = _gdal()
     try:
         raster_band = dataset.GetRasterBand(band)
+        array = raster_band.ReadAsArray()
+        nodata = raster_band.GetNoDataValue()
+        scale, offset = raster_band.GetScale(), raster_band.GetOffset()
+        if physical_values:
+            if np.iscomplexobj(array):
+                raise PreprocessingError(f"{file}: expected real-valued raster data.")
+            # Match raw no-data before applying the conversion to physical units.
+            values = array.astype(np.float64)
+            if nodata is not None:
+                values[array == nodata] = np.nan
+            # The mask band holds the cells of a mask or alpha band or, without one,
+            # the no-data cells as GDAL finds them, which include floating-point
+            # readings within its tolerance of the no-data value.
+            if raster_band.GetMaskFlags() != gdal.GMF_ALL_VALID:
+                values[raster_band.GetMaskBand().ReadAsArray() == 0] = np.nan
+            # A zero or non-finite scale, or a non-finite offset, would turn every
+            # reading into one constant or NaN, hiding even an infinite raw value.
+            if (scale is not None and (scale == 0 or not np.isfinite(scale))) or (
+                offset is not None and not np.isfinite(offset)
+            ):
+                raise PreprocessingError(
+                    f"{file}: band scale {scale} and offset {offset} cannot decode "
+                    "physical values; the scale must be finite and nonzero and the "
+                    "offset finite."
+                )
+            if scale is not None:
+                values *= scale
+            if offset is not None:
+                values += offset
+            # The values are now decoded; no scale or offset remains to record.
+            array, nodata, scale, offset = values, None, None, None
+        mask_band = None
+        if apply_mask_band and not physical_values:
+            mask_band = _mask_and_alpha(file, dataset, band, array.shape)
+
         return RasterData(
-            array=raster_band.ReadAsArray(),
-            nodata=raster_band.GetNoDataValue(),
+            array=array,
+            nodata=nodata,
             geotransform=tuple(dataset.GetGeoTransform()),
             projection=dataset.GetProjection() or "",
             source=str(file),
+            scale=scale if scale is not None else 1.0,
+            offset=offset if offset is not None else 0.0,
+            mask_band=mask_band,
         )
+    except RuntimeError as e:
+        raise PreprocessingError(f"{file}: could not read raster band {band}: {e}") from e
     finally:
         dataset = None
+
+
+def _mask_and_alpha(file: Path, dataset, band: int, shape: tuple) -> np.ndarray | None:
+    """Cells an explicit mask band or a last alpha band leaves valid, or ``None`` if neither.
+
+    The rule is the one :mod:`.alignment` follows. GDAL's mask band of a band
+    with a no-data value only repeats that value, with a floating-point
+    tolerance, so it is not used; as in gdalwarp, a last alpha band masks the
+    other bands even when GDAL's mask band does not report it.
+    """
+    gdal = _gdal()
+    raster_band = dataset.GetRasterBand(band)
+    valid = None
+    if raster_band.GetMaskFlags() not in (gdal.GMF_ALL_VALID, gdal.GMF_NODATA):
+        valid = raster_band.GetMaskBand().ReadAsArray() != 0
+        # GDAL opens a stale external mask of another size without complaint.
+        if valid.shape != shape:
+            raise PreprocessingError(
+                f"{file}: its mask band has {valid.shape[1]} x {valid.shape[0]} cells, "
+                f"not {shape[1]} x {shape[0]}."
+            )
+    last = dataset.GetRasterBand(dataset.RasterCount)
+    if band != dataset.RasterCount and last.GetColorInterpretation() == gdal.GCI_AlphaBand:
+        # Zero, negative and NaN alpha are transparent.
+        opaque = last.ReadAsArray() > 0
+        valid = opaque if valid is None else valid & opaque
+    return valid
 
 
 def check_same_geometry(reference: RasterData, other: RasterData, label: str) -> None:
@@ -335,6 +441,9 @@ def write_geotiff(
     projection: str = "",
     nodata: float | None = None,
     gdal_type: str | None = None,
+    *,
+    scale: float = 1.0,
+    offset: float = 0.0,
 ) -> Path:
     """Write a single-band LZW GeoTIFF atomically and return its path.
 
@@ -372,6 +481,10 @@ def write_geotiff(
                 band.SetNoDataValue(
                     int(nodata) if type_code in (gdal.GDT_Int64, gdal.GDT_UInt64) else float(nodata)
                 )
+            if scale != 1:
+                band.SetScale(scale)
+            if offset != 0:
+                band.SetOffset(offset)
             band.WriteArray(array)
             dataset.SetGeoTransform(tuple(float(v) for v in geotransform))
             if projection:

@@ -41,6 +41,7 @@ from rubem.calibration.runner import (
     STATION_COLUMNS,
     CalibrationError,
     CalibrationSettings,
+    CalibrationWorkerError,
     _observed_window,
     _population_size,
     _Progress,
@@ -2034,7 +2035,12 @@ class TestInterruptedSearch:
         ("error", "termination", "expected", "generation"),
         [
             (KeyboardInterrupt(), "interrupted", KeyboardInterrupt, 0),
-            (BrokenProcessPool("a worker was terminated"), "worker_died", CalibrationError, 1),
+            (
+                BrokenProcessPool("a worker was terminated"),
+                "worker_died",
+                CalibrationWorkerError,
+                1,
+            ),
             (RuntimeError("boom"), "error", RuntimeError, 2),
         ],
     )
@@ -2060,11 +2066,13 @@ class TestInterruptedSearch:
             for advice in (
                 "died before finishing",
                 "memory",
-                "--workers",
+                "fewer workers",
                 "evaluations.csv",
                 "result.json",
             ):
                 assert advice in str(failure.value)
+            # The library names no command-line option; the CLI adds the hint.
+            assert "--workers" not in str(failure.value)
         else:
             assert failure.value is error
 
@@ -2704,7 +2712,7 @@ class TestModflowRefusals:
             _record_then_raise(BrokenProcessPool("A process in the process pool was terminated")),
         )
 
-        with pytest.raises(CalibrationError, match="memory") as failure:
+        with pytest.raises(CalibrationWorkerError, match="memory") as failure:
             calibrate(
                 modflow_dataset.config_file,
                 modflow_dataset.observed,
@@ -2712,7 +2720,8 @@ class TestModflowRefusals:
                 modflow_dataset.settings(),
             )
 
-        assert "--workers" in str(failure.value)
+        assert "fewer workers" in str(failure.value)
+        assert "--workers" not in str(failure.value)
         assert "dis.nstp" not in str(failure.value)
 
     @pytest.mark.unit
