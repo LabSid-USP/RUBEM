@@ -6,7 +6,6 @@ import csv
 import json
 import logging
 from collections.abc import Sequence
-from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -93,9 +92,20 @@ def project_land_cover(
         raise PreprocessingError("Supply at least one land use lookup table.")
     fixed = set(fixed_classes)
 
-    read_input = partial(
-        read_raster, output_paths=frozenset(path for path in targets if path.exists())
-    )
+    existing_targets = {path for path in targets if path.exists()}
+
+    def read_input(path: Path) -> RasterData:
+        if existing_targets:
+            # A rerun must also preserve files behind nested VRTs and their masks.
+            from .alignment import _backing_files
+
+            conflicts = existing_targets & _backing_files(path)
+            if conflicts:
+                raise PreprocessingError(
+                    f"Input {path} depends on {min(conflicts)}, which would be overwritten."
+                )
+        return read_raster(path)
+
     grid = read_input(clone)
 
     def values(path: Path) -> np.ndarray:

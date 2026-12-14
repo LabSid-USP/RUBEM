@@ -1,7 +1,8 @@
 """The ``rubem preprocess`` sub-application.
 
-Native libraries and optional packages are loaded only by the commands that
-use them, so ``rubem preprocess --help`` works without those dependencies.
+Only the standard library and Typer are imported at module level, so that
+``rubem preprocess --help`` works in an environment without PCRaster and GDAL;
+each command imports what it needs when it runs.
 """
 
 from decimal import Decimal, InvalidOperation
@@ -9,8 +10,6 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
-
-from .._cli_deps import require_preprocessing_deps, require_runtime_deps
 
 app = typer.Typer(
     help=(
@@ -27,21 +26,24 @@ def info(
     raster: Annotated[Path, typer.Argument(exists=True, dir_okay=False, help="A raster file.")],
 ) -> None:
     """Print the geometry, no-data value and type of a raster."""
+    from .._deps import require_runtime_deps
+
     require_runtime_deps()
     from ._io import read_raster
 
     def operation():
         data = read_raster(raster)
-        stats = data.statistics()
+        valid = data.mask()
         print(f"File: {data.source}")
         print(f"Size: {data.cols} columns x {data.rows} rows")
         print(f"Cell: {data.cell_size} (west {data.west}, north {data.north})")
         print(f"Rotated: {'yes' if data.is_rotated else 'no'}")
         print(f"Type: {data.array.dtype}")
         print(f"No-data value: {data.nodata}")
-        print(f"Valid cells: {stats.count} of {data.array.size}")
-        if stats.count:
-            print(f"Range: {stats.minimum} to {stats.maximum}")
+        print(f"Valid cells: {int(valid.sum())} of {valid.size}")
+        if valid.any():
+            values = data.array[valid]
+            print(f"Range: {values.min()} to {values.max()}")
         print(f"Projection: {data.projection or 'none'}")
 
     _run(operation)
@@ -89,6 +91,8 @@ def tif2map_command(
     nodata: InputNoData = None,
 ) -> None:
     """Convert GeoTIFF files to PCRaster maps."""
+    from .._deps import require_runtime_deps
+
     require_runtime_deps()
     from ._io import AllNoDataPolicy, ValueScale
     from .conversions import tif2map
@@ -137,6 +141,8 @@ def tif2mapseries_command(
     nodata: InputNoData = None,
 ) -> None:
     """Convert a directory of GeoTIFF files to a PCRaster map series."""
+    from .._deps import require_runtime_deps
+
     require_runtime_deps()
     from ._io import AllNoDataPolicy, ValueScale
     from .conversions import tif2mapseries
@@ -184,6 +190,8 @@ def mapseries2tif_command(
     ] = -9999.0,
 ) -> None:
     """Convert a PCRaster map series to GeoTIFF files."""
+    from .._deps import require_runtime_deps
+
     require_runtime_deps()
     from .conversions import mapseries2tif
 
@@ -215,6 +223,8 @@ def minmax_command(
     ] = -9999.0,
 ) -> None:
     """Write the per-cell minimum and maximum of a raster series (for NDVI extremes)."""
+    from .._deps import require_runtime_deps
+
     require_runtime_deps()
     from .minmax_series import minmax
 
@@ -345,6 +355,8 @@ def krige_command(
     ] = -9999.0,
 ) -> None:
     """Interpolate station series onto the clone grid with ordinary kriging."""
+    from .._deps import require_preprocessing_deps, require_runtime_deps
+
     require_runtime_deps()
     require_preprocessing_deps()
     from .kriging_series import CoordinatesType, NegativePolicy, krige_file
@@ -424,6 +436,8 @@ def kp_command(
     ] = -9999.0,
 ) -> None:
     """Build the Class A pan coefficient (kp) series from wind speed and relative humidity."""
+    from .._deps import require_runtime_deps
+
     require_runtime_deps()
     from .pan_coefficient_series import OutputFormat, kp_series
 
@@ -495,6 +509,8 @@ def align_command(
     ] = None,
 ) -> None:
     """Reproject and resample rasters onto the clone grid."""
+    from .._deps import require_runtime_deps
+
     require_runtime_deps()
     from ._io import ValueScale
     from .alignment import AlignmentArgumentError, align
@@ -602,6 +618,8 @@ def project_land_cover_command(
     ] = None,
 ) -> None:
     """Project NDVI and land cover for one soil loss tolerance scenario."""
+    from .._deps import require_runtime_deps
+
     require_runtime_deps()
     from .land_cover import project_land_cover
 

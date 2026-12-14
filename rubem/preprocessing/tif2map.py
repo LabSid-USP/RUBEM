@@ -33,12 +33,9 @@ warnings.warn(
 )
 
 import glob
-import logging
 import os
 
 from osgeo import gdal
-
-logger = logging.getLogger(__name__)
 
 
 def tif2map(Tifs_Dir):
@@ -66,7 +63,7 @@ def tif2map(Tifs_Dir):
     outputType = gdal.GDT_Int32
 
     for x in range(len(Raster_files)):
-        logger.info("%s", x)
+        print(x)
         ## convert to PCRaster file format
         out_map = gdal.Translate(
             str((Raster_files[x][:-4]) + ".map"),
@@ -80,7 +77,4 @@ def tif2map(Tifs_Dir):
 
 if __name__ == "__main__":
     # Example invocation; edit the paths before running the module directly.
-    import sys
-
-    logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(message)s")
     tif2map("/path/to/files/to/be/converted")

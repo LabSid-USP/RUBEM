@@ -15,6 +15,7 @@ import math
 import sys
 import warnings
 from collections.abc import Sequence
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
@@ -22,15 +23,21 @@ import typer
 from pydantic import ValidationError
 
 from . import __release__
-from ._cli_deps import require_calibration_deps, require_runtime_deps
+from ._deps import require_calibration_deps, require_runtime_deps
 from .calibration import Efficiency, InitMethod
 from .configuration._problems import ConfigurationError
 from .configuration.app_settings import AppSettings
-from .configuration.schema import SchemaFormat, configuration_schema
 from .preprocessing.cli import app as preprocess_app
 from .validation.cli_validators import file_path_cli_arg_validator
 
 logger = logging.getLogger(__name__)
+
+# Serilog Like {Level:u3}
+logging.addLevelName(logging.DEBUG, "DBG")
+logging.addLevelName(logging.INFO, "INF")
+logging.addLevelName(logging.WARNING, "WRN")
+logging.addLevelName(logging.ERROR, "ERR")
+logging.addLevelName(logging.FATAL, "FTL")
 
 EPILOG = (
     f"RUBEM {__release__} Copyright (C) 2020-2024 - LabSid/PHA/EPUSP - "
@@ -57,6 +64,13 @@ config_app = typer.Typer(
 )
 app.add_typer(config_app, name="config")
 app.add_typer(preprocess_app, name="preprocess")
+
+
+class SchemaFormat(StrEnum):
+    """Configuration file formats whose schema can be printed."""
+
+    v1 = "v1"
+    legacy = "legacy"
 
 
 def _parse_bounds(values: list[str] | None) -> dict[str, tuple[float, float]]:
@@ -526,7 +540,15 @@ def config_schema(
     ] = SchemaFormat.v1,
 ) -> None:
     """Print the JSON Schema of the configuration file."""
-    print(json.dumps(configuration_schema(schema_format), indent=2))
+    if schema_format is SchemaFormat.legacy:
+        from .configuration.model_configuration_file import ModelConfigurationFile
+
+        schema = ModelConfigurationFile.model_json_schema(by_alias=True)
+    else:
+        from .configuration.model_configuration_file_v1 import ModelConfigurationFileV1
+
+        schema = ModelConfigurationFileV1.model_json_schema(by_alias=True)
+    print(json.dumps(schema, indent=2))
 
 
 @config_app.command("migrate")
@@ -549,7 +571,7 @@ def config_migrate(
     try:
         written = migrate_legacy_file(configfile, output, force=force)
     except FileExistsError as e:
-        logger.critical("%s Pass --force to overwrite it.", e)
+        logger.critical("%s", e)
         raise typer.Exit(code=1) from e
     except (ValidationError, ValueError) as e:
         logger.critical("Invalid configuration: %s", e)
@@ -649,13 +671,6 @@ def _run_cli(arguments: Sequence[str], invocation: Sequence[str]) -> None:
 
 
 def setup_logging(custom_logging_config: dict | None = None):
-    # Serilog Like {Level:u3}
-    logging.addLevelName(logging.DEBUG, "DBG")
-    logging.addLevelName(logging.INFO, "INF")
-    logging.addLevelName(logging.WARNING, "WRN")
-    logging.addLevelName(logging.ERROR, "ERR")
-    logging.addLevelName(logging.FATAL, "FTL")
-
     log_format = "%(asctime)s.%(msecs)03d [%(levelname)s] %(name)s: %(message)s"
     console_handler_config = {
         "class": "logging.StreamHandler",

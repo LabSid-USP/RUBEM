@@ -31,8 +31,7 @@ from tests.helpers.config import (  # noqa: E402
 )
 
 
-def regenerate_golden() -> None:
-    """Regenerate the reference files and their checksums from the synthetic dataset."""
+def main():
     with tempfile.TemporaryDirectory() as temp_dir:
         config_path = os.path.join(temp_dir, "config.json")
         with open(config_path, "w", encoding="utf8") as config_file:
@@ -47,7 +46,7 @@ def regenerate_golden() -> None:
             name for name in GOLDEN_FILES if not os.path.isfile(os.path.join(temp_dir, name))
         ]
         if missing:
-            raise FileNotFoundError(f"run did not produce: {', '.join(missing)}")
+            raise SystemExit(f"run did not produce: {', '.join(missing)}")
 
         os.makedirs(GOLDEN_DIR, exist_ok=True)
         for name in GOLDEN_FILES:
@@ -58,12 +57,6 @@ def regenerate_golden() -> None:
             digest = sha256_of(os.path.join(GOLDEN_DIR, name))
             sums_file.write(f"{digest}  {name}\n")
 
-
-def main():
-    try:
-        regenerate_golden()
-    except FileNotFoundError as error:
-        raise SystemExit(str(error)) from error
     print(f"regenerated {len(GOLDEN_FILES)} golden files in {GOLDEN_DIR}")
     print(f"checksums written to {SHA256SUMS_PATH}")
 

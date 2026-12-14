@@ -32,14 +32,11 @@ warnings.warn(
     stacklevel=2,
 )
 
-import logging
 import os
 
 import numpy as np
 import pcraster as pcr
 from osgeo import gdal
-
-logger = logging.getLogger(__name__)
 
 
 def numpy2tif(sourceTif, outpath, numpy_array):
@@ -88,10 +85,10 @@ def pcrTss2Tif(inputFolder, demSrc):
 
     src = demSrc
     outpath = inputFolder
-    logger.info("%s", outpath)
+    print(outpath)
     files_path = [os.path.join(outpath, fn) for fn in next(os.walk(outpath))[2]]
     for i in range(len(files_path)):
-        logger.info("%s", files_path[i])
+        print(files_path[i])
         readFile = pcr.readmap(files_path[i])
         npFile = pcr.pcr2numpy(readFile, -9999)
         outfile = str(files_path[i][:-4]) + str("-") + str(i + 1) + ".tif"
@@ -100,7 +97,4 @@ def pcrTss2Tif(inputFolder, demSrc):
 
 if __name__ == "__main__":
     # Example invocation; edit the paths before running the module directly.
-    import sys
-
-    logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(message)s")
     pcrTss2Tif("/path/to/files/to/be/converted", "/path/to/DEM.tif")

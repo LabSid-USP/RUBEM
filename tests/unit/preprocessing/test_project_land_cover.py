@@ -203,6 +203,30 @@ def test_vrt_source_is_preserved_on_rerun(scenario, tmp_path, nested):
     assert (out / "manifest.csv").is_file()
 
 
+def test_history_vrt_mask_source_is_preserved_on_rerun(scenario, tmp_path):
+    from osgeo import gdal
+
+    manifest = project_land_cover(**scenario)
+    previous_cover = manifest.parent / "projected_cover.map"
+    original = previous_cover.read_bytes()
+    vrt = tmp_path / "history.vrt"
+    gdal.Translate(str(vrt), str(scenario["base_ndvi"]), format="VRT").Close()
+    tree = ElementTree.parse(vrt)
+    mask = ElementTree.SubElement(tree.getroot(), "MaskBand")
+    band = ElementTree.SubElement(mask, "VRTRasterBand", dataType="Byte")
+    source = ElementTree.SubElement(band, "SimpleSource")
+    ElementTree.SubElement(source, "SourceFilename").text = str(previous_cover)
+    ElementTree.SubElement(source, "SourceBand").text = "1"
+    tree.write(vrt, encoding="utf-8")
+    del scenario["samples"]
+    scenario["history"] = [(vrt, scenario["base_cover"])]
+
+    with pytest.raises(PreprocessingError, match="would be overwritten"):
+        project_land_cover(**scenario)
+    assert previous_cover.read_bytes() == original
+    assert manifest.is_file()
+
+
 @pytest.mark.parametrize(("fixed", "expected"), [([], 3), ([9], np.nan)])
 def test_base_cover_gap_needs_base_class_only_for_preservation(scenario, tmp_path, fixed, expected):
     scenario["base_cover"] = raster(tmp_path / "gap.tif", [NODATA, 4, 9, 4, 4])
