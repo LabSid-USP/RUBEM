@@ -1,5 +1,80 @@
 # Golden fixture audit
 
+## 2026-12: the terrain slope of S9 in percent, in metres on a DEM in degrees (#413)
+
+Equation S9 takes the terrain slope `S` in percent, as WetSpass-M, where the
+equation comes from, does. The model passed PCRaster's rise over run, and the
+regression dataset is a DEM in degrees without a coordinate reference system
+(`dem.map`, cells of 1/216 degree near 25.5 S), so PCRaster divided the rise
+in metres by a run in degrees: `S` had a median of about 2,372 and
+`S / (10 + S)` was close to 1 on almost every cell. The DEM is now
+identified as being in degrees (the default for a grid without a coordinate
+reference system whose coordinates can be longitudes and latitudes), its cell
+lengths are converted to metres with the length of a degree of the WGS 84
+ellipsoid at the latitude of each row, and `S` is in percent.
+
+Only the 12 goldens of the variables downstream of the permeable runoff
+coefficient at timestep 2 were replaced, with `SHA256SUMS`; the other 33
+keep their bytes:
+
+- `srn`, `smc`, `rnf` and `arn` at timestep 2, as `.002` maps and
+  `.tif`, and their four `tss_*.csv` series.
+
+Timestep 1 is untouched because the dataset starts saturated (`t_ini = 1`),
+where S4 takes `SR = P - I` and the runoff coefficient does not enter, and
+the variables of timestep 2 that do not read the surface runoff of that step
+(`itp`, `eta`, `lfw`, `rec`, `bfw`) are bit-identical.
+
+### Generating environment of the replaced files
+
+- Base commit: branch `fix/413-slope-in-percent` (`86d8239`, on `main`
+  `24de0d4`).
+- Generator: `python tests/fixtures/regenerate_golden.py` in the environment
+  created from `ci/golden-env.lock` plus `ci/golden-pip.lock` (micromamba,
+  environment name `golden`; linux-64, Python 3.13.7, numpy 2.3.4, gdal
+  3.11.5), run in a Docker container of the `ubuntu:24.04` image (glibc
+  2.39-0ubuntu8.12, x86_64, 12th Gen Intel Core i7-12700H) on a developer
+  workstation, from `git archive` trees of both commits.
+- Why this host is acceptable as the generator: before regenerating, the
+  container reproduced the goldens of `main` `24de0d4` byte for byte
+  (`RUBEM_EXACT_GOLDEN=1 pytest tests -m exact` passed), and it reproduced
+  the regenerated set byte for byte as well.
+- Pending: the digests of the `exact` job on `ubuntu-24.04` for this
+  branch, which remains the canonical reference. If it disagrees with these
+  bytes, the runner is right and the goldens must be regenerated there.
+
+### Impact of the correction (previous goldens vs regenerated)
+
+Maximum absolute difference over valid (non-nodata) cells at timestep 2. The
+change is a correction of the formulation, not numerical noise.
+
+| Variable | Cells changed | Max abs diff | Mean before | Mean after |
+| --- | --- | --- | --- | --- |
+| `srn` (mm) | 13,868 / 14,048 | 61.68 | 41.18 | 20.49 |
+| `smc` (mm) | 13,868 / 14,048 | 61.68 | 846.0 | 866.7 |
+| `rnf` (mm) | 13,868 / 14,048 | 61.68 | 71.48 | 50.78 |
+| `arn` (m3/s) | 13,811 / 13,843 | 12.69 | 0.4432 | 0.3708 |
+
+The sampled series change only at timestep 2, by at most 23.43 (`srn`,
+`smc`, `rnf`) and 9.407 (`arn`).
+
+### Checksums replaced by this change
+
+```
+srn00000.002    5a816daf6ab93c21b0ea54cad56c00a52a1ca013da54681cf35aa81643fc4c69 -> 81ac23f2e6c0e38d72ae00761daaf2e1a7ea6a299b4631387edb0caaff704c21
+smc00000.002    06b243cb7506be05ab28ccd42dd9308bf959a4f22de73e681e37945fbc74e2a6 -> a255a1cc906d86db171538677329e3b2c1683b33272e17b82c8598eb181d7056
+rnf00000.002    5050acb87e16ae3fa887d8c3d382ba4c2687670ea06a24c3383a7daa9b1abf74 -> 296b628f3db2c20da2222c306f2c720c0a4c27d72d80636973c04234cc5a2ec9
+arn00000.002    42f869b0d426de4c9001d270d988dc8831f4e56633c75d4d688021309b016938 -> 8eb86f0d182cca2cb27428e721b21916f3dd9217c4a0d113e1b0c57ef3c3a8f1
+srn0000002.tif  6df7eedabfdc7be1be614ab5edd80406291da71267f74c1c0b9b86ed67ac253d -> 81a7c8efc903d9613265bf3710af7cf6acc08a228c1bab6fc2efbf67af084306
+smc0000002.tif  efcec70afcf36c1be13225c4b044bffb9eaea887d1837247b01189840bc38a13 -> bc7145cc2563e7b6d9c4dc274397c345a4feb24803468819e3fcbd91bffba319
+rnf0000002.tif  cec71d479de16248ab43390e67754e7bec0faad670ed358c51c012db3bf2395a -> e37e91c68875b20161ea235f320e37202f515fe3175438f6569316e4949d0b09
+arn0000002.tif  d20f9aea086718715e1df574903a6b42ad1eb5e8e4169f92aaeeb2ac17094661 -> ef955676755f714725942e58a2463139b4a32bc059f2c28f742ab34cf3f06688
+tss_srn.csv     66da9bb684f1873d1739588853c1f8109b35f295354022c32f8975499357e5fe -> ffe182b2347ef93a0a06e4fa4c05cd6bda6704b92a62c92bf5f97373c1d0fb76
+tss_smc.csv     95c54fc37ae5f5ff7e277aabe3d2fe0ebb2101aae620971c0e86065b87a94e9c -> f35379f4eb8c24897c42cdbcbf97b9152e8129987c9d41707bea7b6320a94237
+tss_rnf.csv     2882d376e33facd35295ccf2d059e843316252a69489080382bab33f21e6c1ba -> 3a657f54cff1413435b41533852d08187957f9c837e9cdf62a0dc8edf3deaa99
+tss_arn.csv     a51bdb9c3ca82657f10ea5bb545bf8036fd35716b5c9db6bcd751b1485428531 -> fce0af2f85c3424a702da99babe42a4e443438e9749e044cb8098210ef7c4c28
+```
+
 ## 2026-09: the interception zero-precipitation guard (partial regeneration)
 
 `Interception.get_interception` protects the interception-rate equation

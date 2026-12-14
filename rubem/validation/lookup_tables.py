@@ -427,8 +427,8 @@ def check_runoff_coefficient_domain(tables, w1, w2, w3) -> list[Problem]:
 
     Blocking: ``B >= 1`` for a pair of a land use class and a soil class, and a
     wilting point ``T_w >= 1``. Warning: ``B < 1 <= B + (1 - A) w3``, where the
-    coefficient reaches 1 above the slope ``S* = 10 r / (1 - r)`` with
-    ``r = (1 - B) / ((1 - A) w3)``.
+    coefficient reaches 1 above the slope ``S* = 10 r / (1 - r)``, in percent,
+    with ``r = (1 - B) / ((1 - A) w3)``.
 
     Land use classes with ``A >= 1`` (fully impervious or open water) carry no
     permeable term and are skipped, as are classes whose roughness or area
@@ -496,8 +496,7 @@ def check_runoff_coefficient_domain(tables, w1, w2, w3) -> list[Problem]:
                             f"Land use class {_class_name(land_use)} and soil class "
                             f"{_class_name(soil)}: C_wp is {b:.4f} without the slope term of "
                             f"S9 and the slope term adds up to {slope_room:.4f}, so C_wp "
-                            f"reaches 1 {threshold}, in the slope units the model computes "
-                            "(PCRaster slope of the DEM)."
+                            f"reaches 1 {threshold} (slope in percent, as S9 takes it)."
                         ),
                         implication=(
                             "On those cells the denominator of the actual runoff coefficient "

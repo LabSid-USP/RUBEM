@@ -35,6 +35,7 @@ from ..configuration.raster_series_resolver import (
     validate_resolved_series,
 )
 from ..configuration.simulation_period import SimulationPeriod
+from ..validation.dem_units import check_dem_units, dem_horizontal_units
 from ..validation.grid_cell_size import check_grid_cell_size
 from ..validation.lookup_tables import check_lookup_tables, check_runoff_coefficient_domain
 
@@ -271,6 +272,7 @@ class ModelConfiguration:
             allow_rotation=OutputFileFormat.PCRASTER not in output_formats,
         )
         self.__check_grid_cell_size(validate_input)
+        self.__identify_dem_units(validate_input)
 
     def __build_from_v1(self, validate_input: bool) -> None:
         self.logger.debug("Loading configuration (format 1.0)...")
@@ -411,6 +413,24 @@ class ModelConfiguration:
             allow_rotation=OutputFileFormat.PCRASTER not in output_formats,
         )
         self.__check_grid_cell_size(validate_input)
+        self.__identify_dem_units(validate_input)
+
+    def __identify_dem_units(self, validate_input: bool) -> None:
+        """Identify the horizontal unit the slope of the DEM is computed in.
+
+        The unit is identified on every load, since the model needs it to
+        compute the slope; the warning that reports it belongs to the input
+        validation. See :mod:`rubem.validation.dem_units`.
+        """
+        base = self.output_raster_base
+        self.dem_units = dem_horizontal_units(
+            self.reference_crs, base.transformation, base.cols, base.rows
+        )
+        if not validate_input:
+            return
+        problem = check_dem_units(self.dem_units, self.raster_files.dem)
+        if problem is not None:
+            self.problems.append(problem)
 
     def __check_grid_cell_size(self, validate_input: bool) -> None:
         """Compare the declared cell size with the geometry of the clone.

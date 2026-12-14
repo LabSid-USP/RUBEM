@@ -18,6 +18,7 @@ from .file._file_generators import report
 from .file._readers import FieldScale, is_geotiff, read_field, set_clone
 from .file._timeoutput import TimeoutputTimeseriesAdapter
 from .hydrological_processes import Evapotranspiration, Interception, Soil, SurfaceRunoff
+from .terrain import slope_percent
 
 MISSING_VALUE_DEFAULT = -9999
 
@@ -128,8 +129,11 @@ class RainfallRunoffBalanceEnhancedModel(pcrfw.DynamicModel):
             )
             self.ldd = pcrfw.lddcreate(self.dem, 1e31, 1e31, 1e31, 1e31)
 
-        self.logger.info("Creating slope map based on DEM...")
-        self.slope = pcrfw.slope(self.dem)
+        self.logger.info("Creating slope map based on DEM, in percent...")
+        self.logger.info(self.config.dem_units.message)
+        self.slope = slope_percent(
+            self.dem, self.config.dem_units, self.config.output_raster_base.transformation
+        )
 
         if self.__time_series_requested():
             self.logger.info("Setting up TSS output files...")

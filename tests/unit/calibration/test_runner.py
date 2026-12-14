@@ -24,8 +24,10 @@ import numpy as np
 import pytest
 
 from rubem import _deps
+from rubem._formulation import FORMULATION
 from rubem.api import Model
 from rubem.calibration import runner
+from rubem.calibration._checkpoint import PopulationCheckpoint
 from rubem.calibration._provenance import lock_provenance
 from rubem.calibration._worker import _INADMISSIBLE_ERROR, _write_record
 from rubem.calibration.objective import INADMISSIBLE_OBJECTIVE, Series, evaluate_series, objective
@@ -1095,6 +1097,7 @@ class TestProvenance:
         assert f"Seed: {seed} (drawn, none was given)" in progress_log.text
         assert started.utcoffset() == datetime.timedelta(0)
         assert document["rubem"] == rubem.__version__
+        assert document["settings"]["formulation"] == FORMULATION
         assert document["python"] == platform.python_version()
         assert document["scipy"] == scipy.__version__
         assert document["numpy"] == np.__version__
@@ -1153,6 +1156,39 @@ class TestResumeIntegrity:
         with pytest.raises(CalibrationError, match=message):
             calibrate(data.config_file, data.observed, directory, data.settings(resume=True))
         assert summary.read_bytes() == original
+        assert no_pool == []
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("formulation", "found"),
+        [(None, "no model formulation"), (FORMULATION - 1, f"model formulation {FORMULATION - 1}")],
+        ids=["unversioned", "other"],
+    )
+    def test_a_checkpoint_of_another_model_formulation_is_refused(
+        self, calibrated, tmp_path, no_pool, formulation, found
+    ):
+        # Scores computed by another formulation of the model cannot be compared
+        # with new ones: neither the best record nor the stall history may carry over.
+        data, result = calibrated
+        directory = tmp_path / "copy"
+        shutil.copytree(result.run_dir, directory)
+        population = directory / "population.json"
+        document = json.loads(population.read_text(encoding="utf-8"))
+        assert document["settings"]["formulation"] == FORMULATION
+        if formulation is None:
+            del document["settings"]["formulation"]
+        else:
+            document["settings"]["formulation"] = formulation
+        population.write_text(json.dumps(document), encoding="utf-8")
+        before = {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+
+        with pytest.raises(CalibrationError) as failure:
+            calibrate(data.config_file, data.observed, directory, data.settings(resume=True))
+
+        assert found in str(failure.value)
+        assert f"simulates with model formulation {FORMULATION}" in str(failure.value)
+        assert "Start a new calibration in another run directory" in str(failure.value)
+        assert {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()} == before
         assert no_pool == []
 
 
@@ -2583,6 +2619,45 @@ def interrupted_run(dataset, monkeypatch):
 
 
 class TestPopulationCheckpoint:
+    @pytest.mark.unit
+    def test_the_formulation_is_a_setting_that_a_version_without_it_refuses(self, interrupted_run):
+        dataset, _, _ = interrupted_run
+        saved = json.loads((dataset.run_dir / "population.json").read_text())
+        assert saved["settings"]["formulation"] == FORMULATION
+        assert "formulation" not in saved
+        checkpoint = PopulationCheckpoint(
+            saved["generation"],
+            np.asarray(saved["members"]),
+            saved["settings"],
+            saved["inputs"],
+            [],
+            saved["record_digests"],
+            [],
+        )
+        # A version of RUBEM that predates the formulation resolves the same settings
+        # without it, and its check_settings, the same as this one, refuses a setting
+        # only the checkpoint holds: it cannot add scores of its own equations.
+        older = {name: value for name, value in saved["settings"].items() if name != "formulation"}
+
+        with pytest.raises(ValueError) as failure:
+            checkpoint.check_settings(older, saved["inputs"])
+
+        assert str(failure.value) == (
+            "Cannot resume: formulation differs from the population checkpoint."
+        )
+
+    @pytest.mark.unit
+    def test_a_search_resumes_with_the_same_formulation(self, interrupted_run):
+        dataset, _, _ = interrupted_run
+
+        result = dataset.calibrate(**_checkpoint_overrides(resume=True))
+
+        summary = json.loads(result.result_json.read_bytes())
+        assert summary["resumed_from"] == 1
+        assert summary["settings"]["formulation"] == FORMULATION
+        saved = json.loads((dataset.run_dir / "population.json").read_bytes())
+        assert saved["settings"]["formulation"] == FORMULATION
+
     @pytest.mark.unit
     def test_resuming_kge_restores_its_stall_window(self, dataset, monkeypatch, progress_log):
         _install_cheap_evaluations(monkeypatch)

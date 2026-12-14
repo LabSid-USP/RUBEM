@@ -208,14 +208,14 @@ def _run_model_and_reference(base_dir, config):
     """Run the model on ``config`` and the reference recursion beside it.
 
     The static rasters are taken exactly as ``initial()`` takes them: the slope
-    is ``pcr.slope(dem)``, and the drain directions are read from the configured
+    is ``100 * pcr.slope(dem)``, and the drain directions are read from the configured
     LDD raster, which is the branch ``initial()`` follows whenever the
     configuration names one (it falls back to
     ``lddcreate(dem, 1e31, 1e31, 1e31, 1e31)`` only when it does not, and the
     dataset built that very raster with that call).
 
-    The slope is used as ``pcr.slope(dem)`` returns it (rise over run); S9
-    prints S in %, and the unit question is open.
+    S9 prints S in %. The synthetic grid is in metres (its coordinates cannot be
+    degrees), so the model takes PCRaster's rise over run times 100.
 
     The initial state is the one ``initial()`` establishes from
     ``INITIAL_SOIL_CONDITIONS``: ``TU_R,0 = t_ini * TU_SAT`` built with
@@ -233,7 +233,8 @@ def _run_model_and_reference(base_dir, config):
         "ndvi_min": _read_field(config["RASTERS"]["ndvi_min"]),
         "ndvi_max": _read_field(config["RASTERS"]["ndvi_max"]),
         "soil": soil,
-        "slope": pcr.pcr2numpy(pcr.slope(pcr.readmap(config["RASTERS"]["dem"])), np.nan).astype(
+        "slope": 100
+        * pcr.pcr2numpy(pcr.slope(pcr.readmap(config["RASTERS"]["dem"])), np.nan).astype(
             np.float64
         ),
         "ldd": pcr.pcr2numpy(pcr.readmap(config["RASTERS"]["ldd"]), 0).astype(np.uint8),
