@@ -964,7 +964,6 @@ def _calibrate(
             "inputs": inputs,
             "provenance_sha256": file_digest(provenance_json),
             "discarded_probes": sorted(discarded_probes),
-            "formulation": FORMULATION,
         },
         resumed_from=resumed_from,
         attempt=attempt,
@@ -2090,7 +2089,9 @@ def _settings_document(
 ) -> dict[str, Any]:
     """Return the settings as JSON-able data, resolved the way the run used them.
 
-    The number of workers, the temporary directory and the bounds are the values
+    The model formulation is recorded with the search settings because scores of
+    two formulations cannot be compared. The number of workers, the temporary
+    directory and the bounds are the values
     the run actually used, not the ``None`` the caller may have left them at, so
     that the summary describes a calibration that can be repeated: the bounds are
     the effective ones, one entry per searched parameter, the ranges of the
@@ -2123,6 +2124,10 @@ def _settings_document(
         "stations": list(settings.stations) if settings.stations is not None else None,
         "allow_blocking_problems": settings.allow_blocking_problems,
         "allow_undefined_stations": settings.allow_undefined_stations,
+        # A setting, not only a field of the checkpoint: a version of RUBEM that
+        # predates it refuses a setting it does not know, so it cannot resume this
+        # search with other equations either.
+        "formulation": FORMULATION,
     }
 
 

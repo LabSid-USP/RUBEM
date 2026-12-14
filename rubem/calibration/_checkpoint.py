@@ -44,7 +44,7 @@ class PopulationCheckpoint:
                 raise ValueError(
                     "checkpoint belongs to a different calibration (provenance mismatch)"
                 )
-            formulation = document.get("formulation")
+            formulation = document["settings"].get("formulation")
             if formulation != FORMULATION:
                 found = f"model formulation {formulation}"
                 if formulation is None:

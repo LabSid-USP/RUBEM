@@ -679,11 +679,11 @@ with; :file:`evaluations.csv` is comma-separated.
    Written before the search starts, alongside :file:`observed.csv`. Even if
    the first evaluation is interrupted, this file records the UTC start time
    (``started_at``), software versions (``rubem``, ``python``, ``scipy``,
-   ``numpy``, ``pcraster``, ``gdal``), the model formulation (``formulation``),
-   ``platform``, ``cpu_count`` and ``workers``.
+   ``numpy``, ``pcraster``, ``gdal``), ``platform``, ``cpu_count`` and ``workers``.
    ``argv`` contains the command as invoked and defaults to an empty list for a
    library call. ``configuration``, ``observed`` and ``run_dir`` are absolute paths.
    ``settings`` contains the same resolved settings and seed as :file:`result.json`,
+   the model formulation (``formulation``) included,
    and ``ignored_stations`` lists the selected stations excluded by
    ``--allow-undefined-stations``, empty when none were.
 
@@ -722,10 +722,10 @@ with; :file:`evaluations.csv` is comma-separated.
    Each row of ``members`` contains the values of ``free_parameters`` in order.
    The corresponding entry in ``energies`` is the objective, or ``null`` for
    an infeasible member or a failed KGE evaluation. The checkpoint also stores the cumulative generation
-   number, resolved settings (including bounds and fixed values), stall
-   history, fingerprints of the inputs and original provenance, the model
-   formulation (``formulation``), and a digest for each evaluation record so
-   resume can detect missing or altered history.
+   number, resolved settings (including bounds, fixed values and the model
+   formulation), stall history, fingerprints of the inputs and original
+   provenance, and a digest for each evaluation record so resume can detect
+   missing or altered history.
 
 :file:`stations.csv`
    The goodness of fit of the best candidate, one row per station the two series share, with the columns ``station``, ``in_selection``, ``ignored``, ``pairs``, ``mean_observed``, ``std_observed``, ``mean_simulated``, ``std_simulated``, ``r`` (Pearson correlation), ``rmse``, ``nse``, ``kge``, ``kge_prime``, ``alpha``, ``beta`` and ``gamma``.
@@ -744,7 +744,7 @@ with; :file:`evaluations.csv` is comma-separated.
    station metrics and calibrated configuration are already available.
 
 :file:`result.json`
-   The summary: ``best_parameters`` (the nine parameters, the derived ``w_3`` included), ``best_nse``, ``best_efficiency`` — the mean of the efficiency ``--efficiency`` selected over the selected stations that have one, the same number as ``best_nse`` for the default — ``best_objective``, ``termination``, ``success``, ``message``, ``nfev``, ``nit``, ``population_size``, ``ignored_stations`` (the selected stations excluded from the mean by ``--allow-undefined-stations``, an empty list otherwise), ``resumed_from`` (present only on a resumed search: the checkpoint generation used for this attempt), an ``artifacts`` object naming every file that was written, :file:`provenance.json` included, and a ``settings`` object with ``variable``, ``efficiency``, ``spinup_steps``, ``maxiter``, ``popsize``, ``tol``, ``atol``, ``stall_generations``, ``stall_min_delta_nse``, ``seed``, ``workers``, ``temp_dir``, ``init``, ``strategy``, ``mutation``, ``recombination``, ``polish``, ``bounds``, ``fixed``, ``stations`` and ``allow_undefined_stations``. The workers, the
+   The summary: ``best_parameters`` (the nine parameters, the derived ``w_3`` included), ``best_nse``, ``best_efficiency`` — the mean of the efficiency ``--efficiency`` selected over the selected stations that have one, the same number as ``best_nse`` for the default — ``best_objective``, ``termination``, ``success``, ``message``, ``nfev``, ``nit``, ``population_size``, ``ignored_stations`` (the selected stations excluded from the mean by ``--allow-undefined-stations``, an empty list otherwise), ``resumed_from`` (present only on a resumed search: the checkpoint generation used for this attempt), an ``artifacts`` object naming every file that was written, :file:`provenance.json` included, and a ``settings`` object with ``variable``, ``efficiency``, ``spinup_steps``, ``maxiter``, ``popsize``, ``tol``, ``atol``, ``stall_generations``, ``stall_min_delta_nse``, ``seed``, ``workers``, ``temp_dir``, ``init``, ``strategy``, ``mutation``, ``recombination``, ``polish``, ``bounds``, ``fixed``, ``stations``, ``allow_undefined_stations`` and ``formulation``, the model formulation. The workers, the
    temporary directory and the bounds are the values the run resolved and used
    — the bounds one entry per searched parameter, the settings ranges already
    narrowed — and not the defaults left unset on the command line, so the
@@ -854,12 +854,13 @@ formulation is a number that RUBEM increases with every change to its equations
 that alters simulated values for the same inputs, such as the terrain slope of
 equation S9 in percent (`#413 <https://github.com/LabSid-USP/RUBEM/issues/413>`__).
 Scores computed by two formulations cannot be compared, so a resume stops with
-an error, before any evaluation, when :file:`population.json` records another
-formulation or none, as every checkpoint written before this check does. Start
-a new calibration in another run directory; the old one remains the record of
-its search.
+an error, before any evaluation, when the settings in :file:`population.json`
+record another formulation or none, as every checkpoint written before this
+check does. Start a new calibration in another run directory; the old one
+remains the record of its search. A version of RUBEM that predates the check
+refuses to resume a newer checkpoint too, because it does not know the setting.
 
-Resume a KGE search with the same ``--efficiency`` value. Checkpoints written before this option existed resume with the default, ``nse``. If an older search silently omitted a gauge because of its observations, resuming it requires ``--allow-undefined-stations``. The resumed result and subsequent checkpoints record that decision. The original provenance is preserved.
+Resume a search with the same ``--efficiency`` value it started with. Checkpoints written before this option existed record no model formulation either, so they cannot be resumed: start a new calibration in another run directory. The original provenance is preserved.
 
 SciPy re-evaluates the feasible checkpoint members before evolving the
 population. Budget for that extra population of model runs. The random
