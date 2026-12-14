@@ -147,6 +147,35 @@ def test_incompatible_raster_fails_before_writing(
     assert not scenario["output_dir"].exists()
 
 
+def test_base_ndvi_outside_the_range_stops_before_writing(scenario, tmp_path):
+    # NDVI still scaled by 10 000; the last cell is outside the clone.
+    scaled = raster(tmp_path / "ndvi_scaled.tif", [6500, 0.5, -1.5, NODATA, 9000])
+    scenario["base_ndvi"] = scaled
+
+    with pytest.raises(PreprocessingError) as error:
+        project_land_cover(**scenario)
+
+    message = str(error.value)
+    assert str(scaled) in message
+    assert "2 cell(s) in the clone have NDVI outside [-1, 1]" in message
+    assert not scenario["output_dir"].exists()
+
+
+def test_historical_ndvi_outside_the_range_stops_before_writing(scenario, tmp_path):
+    del scenario["samples"]
+    valid = raster(tmp_path / "ndvi_2020.tif", [0.25] * 5)
+    scaled = raster(tmp_path / "ndvi_2021.tif", [7500, 0.75, 0.75, 0.75, 7500])
+    scenario["history"] = [(valid, scenario["base_cover"]), (scaled, scenario["base_cover"])]
+
+    with pytest.raises(PreprocessingError) as error:
+        project_land_cover(**scenario)
+
+    message = str(error.value)
+    assert str(scaled) in message
+    assert "1 cell(s) in the clone have NDVI outside [-1, 1]" in message
+    assert not scenario["output_dir"].exists()
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_vrt_source_is_preserved_on_rerun(scenario, tmp_path, nested):
     from osgeo import gdal

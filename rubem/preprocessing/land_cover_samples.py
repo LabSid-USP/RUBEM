@@ -19,6 +19,22 @@ from .land_cover_model import Triangle
 _INT32_MAX = int(np.iinfo(np.int32).max)
 
 
+def check_ndvi_range(values: np.ndarray, source: object) -> None:
+    """Stop when an NDVI cell with data lies outside [-1, 1]; nothing is rescaled.
+
+    :param values: NDVI of the clone cells, with NaN where the clone or the
+        raster has no data.
+    :param source: The raster the values were read from, named in the message.
+    :raises PreprocessingError: If any finite value lies outside [-1, 1].
+    """
+    outside = int(np.count_nonzero(np.isfinite(values) & ((values < -1) | (values > 1))))
+    if outside:
+        raise PreprocessingError(
+            f"{source}: {outside} cell(s) in the clone have NDVI outside [-1, 1]. "
+            "Correct the raster before projecting the land cover."
+        )
+
+
 @dataclass
 class _ClassStats:
     count: int = 0
@@ -90,6 +106,9 @@ def _accumulate_pair(
     check_same_geometry(ndvi, cover, "historical raster pair")
     if any(raster.array.dtype.kind not in "iuf" for raster in (cover, ndvi)):
         raise PreprocessingError("Historical NDVI and cover must be real-valued rasters.")
+    check_ndvi_range(
+        np.where(clone.mask() & ndvi.mask(), ndvi.array.astype(np.float64), np.nan), ndvi.source
+    )
     # Promote before comparing: Float32 rounds the largest Int32 up to 2**31.
     ids = cover.array.astype(np.float64, copy=False)
     joint = (

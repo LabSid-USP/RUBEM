@@ -25,7 +25,7 @@ from ._io import (
     write_pcraster_map,
 )
 from .land_cover_model import classify, projected_ndvi
-from .land_cover_samples import fit_triangles
+from .land_cover_samples import check_ndvi_range, fit_triangles
 
 logger = logging.getLogger(__name__)
 
@@ -106,9 +106,13 @@ def project_land_cover(
     if np.any((ids != np.trunc(ids)) | (ids < 0) | (ids > np.iinfo(np.int32).max)):
         raise PreprocessingError(f"{base_cover}: land cover IDs must be nonnegative Int32 values.")
 
+    base_ndvi_values = None
+    if base_ndvi is not None:
+        base_ndvi_values = values(base_ndvi)
+        check_ndvi_range(base_ndvi_values, base_ndvi)
     triangles = fit_triangles(grid, samples, history, fixed, read=read_input)
     ndvi = projected_ndvi(
-        values(base_ndvi) if base_ndvi is not None else None,
+        base_ndvi_values,
         values(base_erosivity) if base_erosivity is not None else None,
         values(projected_erosivity),
         values(erodibility),

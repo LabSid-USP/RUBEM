@@ -159,11 +159,12 @@ class TestHistoricalRasters:
             assert left.c == pytest.approx(right.c)
         assert_population(forward[0], [-1, 0, 1])
 
-    def test_joint_mask_drops_nodata_range_clone_and_fixed_classes(self, tmp_path):
+    def test_joint_mask_drops_nodata_clone_and_fixed_classes(self, tmp_path):
+        # The NDVI of 2.0 lies in a cell outside the clone, so it is not checked.
         pair = write_pair(
             tmp_path,
             "masked",
-            [[-1.0, 2.0], [0.0, 0.9]],
+            [[-1.0, -9999.0], [0.0, 2.0]],
             [[3, 3], [3, 3]],
         )
         later = write_pair(
@@ -177,6 +178,18 @@ class TestHistoricalRasters:
 
         assert [item.class_id for item in fitted] == [3]
         assert_population(fitted[0], [-1.0, 0.0, 0.5])
+
+    def test_ndvi_outside_the_range_in_the_clone_stops_the_fit(self, tmp_path):
+        valid = write_pair(tmp_path, "valid", [[0.2, 0.4], [0.6, 0.8]], [[3, 3], [3, 3]])
+        # NDVI still scaled by 10 000; the cell of 9000 is outside the clone.
+        scaled = write_pair(tmp_path, "scaled", [[6500.0, -1.5], [0.5, 9000.0]], [[3, 3], [3, 3]])
+
+        with pytest.raises(PreprocessingError) as error:
+            fit_triangles(clone(invalid=((1, 1),)), None, [valid, scaled], set())
+
+        message = str(error.value)
+        assert str(scaled[0]) in message
+        assert "2 cell(s) in the clone have NDVI outside [-1, 1]" in message
 
     def test_sentinels_are_not_classes_and_zero_is(self, tmp_path):
         missing = int(np.iinfo(np.int32).min)
@@ -240,7 +253,7 @@ class TestHistoricalRasters:
         pair = write_pair(
             tmp_path,
             "empty",
-            [[2.0, -9999.0], [-9999.0, 0.2]],
+            [[-9999.0, -9999.0], [-9999.0, 0.2]],
             [[1, 1], [1, 4]],
         )
 
