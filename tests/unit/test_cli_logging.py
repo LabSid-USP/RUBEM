@@ -1,4 +1,6 @@
 import logging
+import subprocess
+import sys
 
 import pytest
 
@@ -6,6 +8,20 @@ from rubem.cli import setup_logging
 
 
 class TestSetupLogging:
+    @pytest.mark.unit
+    def test_importing_the_cli_preserves_the_hosts_log_level_names(self):
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import logging\n"
+                "original = logging.getLevelNamesMapping()\n"
+                "import rubem.cli\n"
+                "assert logging.getLevelNamesMapping() == original",
+            ],
+            check=True,
+        )
+
     @pytest.mark.unit
     def test_default_config_keeps_existing_loggers_enabled(self, restore_logging):
         """The packaged ``appsettings.json`` has no ``logging`` block, so this path

@@ -298,7 +298,7 @@ This file is the result of pre-processing the corresponding TIFF/GeoTIFF raster 
 Monthly Rainy Days table
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-- Filetype: Text :file:`*.txt` or Comma-separated values (CSV) :file:`*.csv` file.
+- Filetype: Whitespace-separated PCRaster lookup table without a header.
 - Unit: rainy days/month
 - Restrictions:
 
@@ -316,7 +316,7 @@ Monthly Rainy Days table
      - Rainy Days
 
    * - Int <1-12>
-     - Int <1-31>
+     - Positive historical mean (fractional values allowed)
 
 .. _impervious-area-fraction-table:
 

@@ -70,7 +70,7 @@ def numpy2tif(sourceTif, outpath, numpy_array):
     outDs = None
 
 
-def pcrTss2Tif(inputFolder, demSrc):
+def pcrTss2Tif(inputFolder, demSrc, *, on_file=None):
     """Convert all PCRaster Time Series (*.tss) files present in the specified directory to (*.tif).
 
     :param inputFolder: Directory containing the files.
@@ -79,22 +79,25 @@ def pcrTss2Tif(inputFolder, demSrc):
     :param demSrc: Path to Digital Elevetion Model (DEM) with same resolution and size that tss files
     :demSrc type: .tif  file
 
+    :param on_file: Optional callback invoked with the source path before each conversion.
+
     :returns: files in .tif format
     :rtype:*.tif
     """
 
-    src = demSrc
-    outpath = inputFolder
-    print(outpath)
-    files_path = [os.path.join(outpath, fn) for fn in next(os.walk(outpath))[2]]
-    for i in range(len(files_path)):
-        print(files_path[i])
-        readFile = pcr.readmap(files_path[i])
+    files = next(os.walk(inputFolder))[2]
+    for step, name in enumerate(files, start=1):
+        source = os.path.join(inputFolder, name)
+        if on_file is not None:
+            on_file(source)
+        readFile = pcr.readmap(source)
         npFile = pcr.pcr2numpy(readFile, -9999)
-        outfile = str(files_path[i][:-4]) + str("-") + str(i + 1) + ".tif"
-        numpy2tif(src, outfile, npFile)
+        outfile = f"{source[:-4]}-{step}.tif"
+        numpy2tif(demSrc, outfile, npFile)
 
 
 if __name__ == "__main__":
     # Example invocation; edit the paths before running the module directly.
-    pcrTss2Tif("/path/to/files/to/be/converted", "/path/to/DEM.tif")
+    input_folder = "/path/to/files/to/be/converted"
+    print(input_folder)
+    pcrTss2Tif(input_folder, "/path/to/DEM.tif", on_file=print)

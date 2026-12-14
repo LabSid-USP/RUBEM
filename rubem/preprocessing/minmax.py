@@ -91,19 +91,15 @@ def numpy2tif(sourceTif, outpath, numpy_array):
     return ()
 
 
+def write_minmax(input_dir, reference, minimum_path, maximum_path):
+    """Write both extrema of the legacy TIFF series and return its raster count."""
+    files = glob.glob(os.path.join(input_dir, "*.tif"))
+    dataset = np.asarray([readfile(file) for file in files])
+    numpy2tif(reference, minimum_path, dataset.min(0))
+    numpy2tif(reference, maximum_path, dataset.max(0))
+    return len(files)
+
+
 if __name__ == "__main__":
     # Edit the paths above before running the module directly.
-    Raster_files = glob.glob(os.path.join(Input_path, "*.tif"))
-    # apply function, and convert type list to type array
-    dataset = np.asarray([readfile(x) for x in Raster_files])
-
-    # length of list has to be the number of files on the given path
-    print(len(dataset))
-
-    # converts the input (list) to an array before finding the minimum along that axis 0
-    min_data = dataset.min(0)
-    numpy2tif(dem_source, outpath_min, min_data)
-
-    # converts the input to an array before finding the minimum along that axis 0
-    max_data = dataset.max(0)
-    numpy2tif(dem_source, outpath_max, max_data)
+    print(write_minmax(Input_path, dem_source, outpath_min, outpath_max))
