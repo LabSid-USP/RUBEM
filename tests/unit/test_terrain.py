@@ -109,6 +109,23 @@ def test_a_grid_in_grads_gives_the_slope_of_the_same_grid_in_degrees():
     assert 1.0 < float(np.mean(slopes[0][1:-1, 1:-1])) < 100.0
 
 
+def test_a_ramp_without_a_system_has_the_same_slope_in_both_longitude_conventions():
+    # The same 1/216 degree grid at 49.69 W, written as -49.69 and as 310.31.
+    from rubem.validation.dem_units import dem_horizontal_units
+
+    step = 1 / 216
+    north = -25.5 + 1.5 * step
+    ramp = np.tile([0.0, 4.655, 9.31], (3, 1))
+    slopes = []
+    for west in (-49.69, 310.31):
+        transformation = (west, step, 0.0, north, 0.0, -step)
+        pcr.setclone(3, 3, step, west, north)
+        units = dem_horizontal_units(None, transformation, 3, 3)
+        slopes.append(float(_array(slope_percent(_field(ramp), units, transformation))[1, 1]))
+
+    np.testing.assert_allclose(slopes, [1.0, 1.0], atol=0.001)
+
+
 def test_missing_cells_stay_missing_in_degrees():
     cell = 1 / 216
     pcr.setclone(4, 4, cell, -49.69, -25.2259)

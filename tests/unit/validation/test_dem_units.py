@@ -1,3 +1,5 @@
+import math
+
 import pytest
 from osgeo import osr
 
@@ -7,6 +9,9 @@ pytestmark = pytest.mark.unit
 
 DEGREE_GRID = (-49.6871, 1 / 216, 0.0, -25.2259, 0.0, -1 / 216)
 UTM_GRID = (650000.0, 500.0, 0.0, 7200000.0, 0.0, -500.0)
+# 30 m cells at the origin: the corners fit longitudes and latitudes only while
+# the north edge is within 90.
+SMALL_METRIC_GRID = (0.0, 30.0, 0.0, 90.0, 0.0, -30.0)
 
 
 def _wkt(epsg=None, *, local_unit=None):
@@ -75,6 +80,40 @@ class TestHorizontalUnits:
         assert (units.degrees, units.metres_per_unit, units.basis) == (False, 1.0, "coordinates")
         assert "coordinates cannot be degrees" in units.message
 
+    @pytest.mark.parametrize("west", [-49.69, 310.31], ids=["180", "360"])
+    def test_without_a_system_both_longitude_conventions_are_degrees(self, west):
+        units = dem_horizontal_units(None, (west, 1 / 216, 0.0, -25.5, 0.0, -1 / 216), 3, 3)
+
+        assert (units.degrees, units.basis) == (True, "assumed")
+
+    @pytest.mark.parametrize("value", [math.nan, math.inf])
+    def test_without_a_system_nonfinite_coordinates_cannot_be_degrees(self, value):
+        units = dem_horizontal_units(None, (value, 1 / 216, 0.0, -25.5, 0.0, -1 / 216), 3, 3)
+
+        assert units.basis == "coordinates"
+
+    def test_without_a_system_a_cell_size_equal_to_the_grid_size_is_ambiguous(self):
+        units = dem_horizontal_units(None, SMALL_METRIC_GRID, 3, 3, grid_size=30.0)
+
+        assert (units.degrees, units.basis) == (True, "ambiguous")
+        assert "can be in degrees or in metres" in units.message
+        assert "taken to be in degrees, the default" in units.message
+
+    @pytest.mark.parametrize(
+        ("wkt", "grid", "grid_size", "basis"),
+        [
+            (None, (0.0, 30.0, 0.0, 91.0, 0.0, -30.0), 30.0, "coordinates"),
+            (_wkt(31983), SMALL_METRIC_GRID, 30.0, "crs"),
+            (None, DEGREE_GRID, 500.0, "assumed"),
+            (None, SMALL_METRIC_GRID, None, "assumed"),
+        ],
+        ids=["cannot-be-degrees", "known-system", "degree-cells", "no-grid-size"],
+    )
+    def test_the_grid_is_ambiguous_only_without_a_system_in_both_readings(
+        self, wkt, grid, grid_size, basis
+    ):
+        assert dem_horizontal_units(wkt, grid, 3, 3, grid_size=grid_size).basis == basis
+
     def test_an_unreadable_system_counts_as_none(self):
         assert dem_horizontal_units("not a WKT", DEGREE_GRID, 158, 133).basis == "assumed"
 
@@ -125,6 +164,17 @@ class TestWarning:
         )
         assert "Supply the coordinate reference system" not in problem.implication
 
+    def test_an_ambiguous_grid_blocks_and_asks_for_the_system(self):
+        units = dem_horizontal_units(None, SMALL_METRIC_GRID, 3, 3, grid_size=30.0)
+
+        problem = check_dem_units(units, "dem.map")
+
+        assert problem is not None
+        assert problem.blocking
+        assert problem.reason == units.ambiguity
+        assert "Supply the coordinate reference system of the DEM" in problem.implication
+        assert problem.file == "dem.map"
+
     @pytest.mark.parametrize("grid", [DEGREE_GRID, UTM_GRID], ids=["degrees", "metres"])
     def test_a_unit_inferred_without_a_system_asks_for_the_system(self, grid):
         problem = check_dem_units(dem_horizontal_units("", grid, 10, 10), "dem.map")
@@ -158,3 +208,45 @@ class TestConfiguration:
 
         assert configuration.dem_units.degrees
         assert not [p for p in configuration.problems if p.description.startswith("Horizontal")]
+
+    @staticmethod
+    def _small_metric_configuration(tmp_path, monkeypatch, north):
+        """The 30 m synthetic dataset with a 10 % eastward ramp, its north edge at ``north``."""
+        import numpy as np
+        import pcraster as pcr
+
+        from tests.helpers import synthetic
+
+        monkeypatch.setattr(synthetic, "CELL_SIZE", 30.0)
+        monkeypatch.setattr(synthetic, "WEST", 0.0)
+        monkeypatch.setattr(synthetic, "NORTH", north)
+        config = synthetic.write_synthetic_dataset(str(tmp_path))
+        config["GENERATE_FILE"]["tss"] = False
+        ramp = np.tile(np.array([0, 3, 6], dtype=np.float32), (3, 1))
+        pcr.report(pcr.numpy2pcr(pcr.Scalar, ramp, -9999), config["RASTERS"]["dem"])
+        return config
+
+    def test_a_small_metric_grid_that_cannot_be_degrees_keeps_its_slope(
+        self, tmp_path, monkeypatch
+    ):
+        import numpy as np
+        import pcraster as pcr
+
+        from rubem._dynamic_model import RainfallRunoffBalanceEnhancedModel
+        from rubem.configuration.model_configuration import ModelConfiguration
+
+        config = self._small_metric_configuration(tmp_path, monkeypatch, 91.0)
+        model = RainfallRunoffBalanceEnhancedModel(ModelConfiguration(config))
+        model.initial()
+
+        assert model.config.dem_units.basis == "coordinates"
+        assert float(pcr.pcr2numpy(model.slope, np.nan)[1, 1]) == pytest.approx(10.0, rel=1e-6)
+
+    def test_a_small_metric_grid_that_can_be_degrees_stops(self, tmp_path, monkeypatch):
+        from rubem.configuration._problems import ConfigurationError
+        from rubem.configuration.model_configuration import ModelConfiguration
+
+        config = self._small_metric_configuration(tmp_path, monkeypatch, 90.0)
+
+        with pytest.raises(ConfigurationError, match="Horizontal unit of the DEM is ambiguous"):
+            ModelConfiguration(config)

@@ -438,7 +438,11 @@ class ModelConfiguration:
         """
         base = self.output_raster_base
         self.dem_units = dem_horizontal_units(
-            self.reference_crs, base.transformation, base.cols, base.rows
+            self.reference_crs,
+            base.transformation,
+            base.cols,
+            base.rows,
+            grid_size=self.grid.size,
         )
         if not validate_input:
             return
