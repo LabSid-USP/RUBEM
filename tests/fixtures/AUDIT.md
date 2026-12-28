@@ -39,9 +39,8 @@ the variables of timestep 2 that do not read the surface runoff of that step
   container reproduced the goldens of `main` `24de0d4` byte for byte
   (`RUBEM_EXACT_GOLDEN=1 pytest tests -m exact` passed), and it reproduced
   the regenerated set byte for byte as well.
-- Pending: the digests of the `exact` job on `ubuntu-24.04` for this
-  branch, which remains the canonical reference. If it disagrees with these
-  bytes, the runner is right and the goldens must be regenerated there.
+- The [`exact` job on Ubuntu 24.04](https://github.com/LabSid-USP/RUBEM/actions/runs/49325714443/job/151780859375)
+  reproduced all 45 golden outputs byte for byte for PR #416 at `59cb8d39`.
 
 ### Impact of the correction (previous goldens vs regenerated)
 
