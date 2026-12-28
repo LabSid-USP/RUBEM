@@ -21,11 +21,11 @@ subcommand, for example ``rubem preprocess tif2map --help``, to see its
 arguments and options.
 
 The commands that write series (``tif2mapseries``, ``mapseries2tif``, ``krige``
-and ``kp``) and ``align`` with a directory input remove any previous
-:file:`manifest.csv` in the output directory before writing the first member.
-They write a new manifest with source and target columns after all members
-have been processed. If validation fails before writing starts, an earlier
-manifest may still be present.
+and ``kp``), ``align`` with a directory input and ``project-land-cover`` remove
+any previous :file:`manifest.csv` in the output directory before writing their
+first output. They write a new manifest with source and target columns after
+all outputs have been written. If validation fails before writing starts, an
+earlier manifest may still be present.
 
 Except for ``align`` and the commands named below, the commands that read
 rasters use only the first band of each input raster. Extract any other band
@@ -187,7 +187,6 @@ Use ``rubem preprocess check-stations`` on monthly rainfall depths from gauges i
 
 .. code-block:: console
 
-    rubem preprocess check-stations stations.csv --start-year 1990 -o summary.csv --series series.csv
     rubem preprocess check-stations monthly.csv --stations-format long --delimiter , --start-year 1990 --start-month 7 --year-start-month 10 -o summary.csv --series series.csv
 
 The same check is available from Python. It returns the summary path and raises a ``ValueError`` for invalid station data.
@@ -202,6 +201,61 @@ The same check is available from Python. It returns the summary path and raises 
 Step 1 is the specified calendar year and month (January by default). Each step advances one month. For an October water year, the label 1990 covers October 1990 through September 1991. Both kriging layouts are supported: ``x;y;v1;v2;...`` with station IDs numbered from 1, and ``step;id;x;y;value`` with a header. The checker accepts blank rainfall cells and, in the long layout, absent station observations and internal step gaps. Use zero only for an observed dry month.
 
 By default a station-year needs 12 observations. Lowering ``--min-months`` includes the sum of the available months, including at either end of the record. Such a partial total may be low because of missing wet-season observations, and a wet month missing in many years can itself look like a break. The checker never scales up a partial total or fills a missing month.
+
+Worked example with eight rain gauges
+"""""""""""""""""""""""""""""""""""""
+
+One of eight synthetic gauges started recording less rain. Download :download:`stations.csv <examples/check-stations/stations.csv>` into an empty directory and run the check there. Each row gives one gauge's coordinates followed by monthly rainfall in mm from January 1990 through December 2009. The row number is the station ID.
+
+.. code-block:: console
+
+    rubem preprocess check-stations stations.csv --start-year 1990 -o summary.csv --series series.csv
+
+**Read the flags.** Open :file:`summary.csv` and filter for ``flagged`` equal to ``True``. These two rows match (selected columns, rounded).
+
+========  ====  ==========  ====  ==========  ============  ======
+station   q     q_critical  r     r_critical  extreme_year  shift
+========  ====  ==========  ====  ==========  ============  ======
+4         2.02  1.42        2.02  1.60        1999          -0.173
+7         1.45  1.42        1.45  1.60        1999           0.038
+========  ====  ==========  ====  ==========  ============  ======
+
+Station 4 exceeds both 1% thresholds for the cumulative sum tests of Buishand (1982) described by Leander and Buishand (2004, section 2.1). Station 7 exceeds only the threshold for :math:`Q`.
+
+For a single break, ``extreme_year`` marks the last year **before** the suspected change. Here ``shift`` compares 2000–2009 with 1990–1999. The mean observed-to-expected ratio fell by 17.3% at station 4 and rose by 3.8% at station 7.
+
+**Locate the change.** For each ``station`` in :file:`series.csv`, plot ``cumulative_observed`` against ``cumulative_expected`` in year order (the double mass curve of Searcy and Hardison, 1960, p. 36). Plot ``cumulative_deviation`` against ``year`` below it.
+
+To reproduce the figure, save :download:`plot_stations.py <examples/check-stations/plot_stations.py>` beside the reports. Install Matplotlib if needed (``python -m pip install matplotlib``), then run ``python plot_stations.py`` to write :file:`stations.png`.
+
+.. figure:: examples/check-stations/stations.png
+   :width: 100%
+   :alt: Eight pairs of curves. After 1999 the double mass curve flattens at station 4 and steepens slightly at station 7. Their cumulative deviations peak and bottom out respectively in 1999.
+
+   Dots mark 1999. Dashed lines extend the slope from the origin through each flagged gauge's 1999 point.
+
+Station 4's double mass curve flattens after 1999. Its ``annual_total`` rose from 804 mm in 1999 to 1,157.6 mm in 2000, but ``ratio`` fell from 1.12 to 0.93 because expected rainfall rose more.
+
+The lower plots make the bends easier to date. In 1999, station 4 reaches a maximum of 2.02 and station 7 reaches a minimum of −1.45. Look for turning points as on the residual-mass curve of Searcy and Hardison (1960, p. 50). Their curve accumulates observed minus expected values. RUBEM accumulates standardized deviations of annual ratios.
+
+**Check the reference.** Both gauges have 12 months and seven reference stations every year. RUBEM leaves each gauge out of its own reference (Leander and Buishand, 2004, section 2.4) and fits the regional vector of Hiez (1977) to the others. Station 4 therefore influences station 7's reference. Rerun without station 4 in any reference to see whether station 7's flag persists (Searcy and Hardison, 1960, p. 36).
+
+.. code-block:: console
+
+    rubem preprocess check-stations stations.csv --start-year 1990 --exclude-from-reference 4 \
+        -o revised.csv --series revised-series.csv
+
+All eight gauges are still tested. In :file:`revised.csv` only station 4 remains flagged. Station 7's :math:`Q` drops to 1.24, below 1.42. In :file:`revised-series.csv`, ``reference_stations`` is now six for station 7 and still seven for station 4.
+
+**Decide what to use for kriging.** Check the station logs for a relocation, gauge replacement or new observer (Searcy and Hardison, 1960, pp. 35, 38). Suppose station 4 moved in January 2000 and station 7's log shows no change.
+
+* **Station 4.** In this example, omit it from the full-period kriging input because we lack measurements to validate a correction. Keep the earlier segment for a study ending in 1999. Overlapping measurements at the two sites could support a correction instead.
+* **Station 7.** Keep the record unchanged. Its flag disappears when the reference changes, and its history gives no reason to adjust it.
+
+Only station 4's synthetic readings were multiplied by 0.8 from January 2000 onward. Because the gauges also vary relative to one another, the estimated 17.3% drop differs from the imposed 20% reduction. Do not use ``shift`` alone to correct the record.
+
+Reference, tests and report columns
+"""""""""""""""""""""""""""""""""""
 
 **Reference of each station.** The reference is the regional vector of Hiez (1977): annual rainfall at a station is approximated by a dimensionless year index times a station coefficient in rainfall-depth units. For gapped records, overlapping positive observations establish the starting scale. The fit then alternates the modal observed/index ratios for each station and the modal observed/coefficient ratios for each year. RUBEM uses the approximation from equation 27 of the paper, which adjusts the sample mean by the standard deviation and a function of sample skewness. It checks both vectors for convergence and normalizes the final year indices to have mode one, leaving out the zero index of a year dry at every gauge. For each tested station the vector is fitted again on the other stations only, so the tested station takes no part in its own reference. This is the principle of the relative tests of Leander and Buishand (2004, equation 2.5), whose reference is the mean of the remaining stations; the vector takes the place of that mean so that stations with different rainfall levels and records with gaps share one reference. The station coefficient is the modal ratio of the station's annual totals to its reference, and the expected total of a year is the coefficient times the reference index.
 
@@ -354,6 +408,49 @@ provides one, rather than the model domain, which can include zero-filled
 cells. The tool reads only cell values and the declared no-data value, not
 GDAL mask bands. Do not declare ``0`` as the no-data value of the wind speed
 series, because calm cells within the coverage would become missing.
+
+Project land cover from a soil loss tolerance
+---------------------------------------------
+
+Use ``rubem preprocess project-land-cover`` to produce one land cover and NDVI pair for the period represented by the projected rainfall erosivity. Supply the erosivity rasters directly, using consistent USLE units in which soil loss is measured in tonnes per hectare per year. Run the command again in a different directory for another period or scenario. All raster inputs must already share the clone grid. Cells with missing clone values are outside the study area.
+
+.. code-block:: console
+
+    rubem preprocess project-land-cover --clone clone.map --base-ndvi ndvi.map \
+      --base-cover cover.map --base-erosivity r_base.map --projected-erosivity r_future.map \
+      --erodibility k.map --ls ls.map --samples historical.csv --percent-change -20 \
+      --fixed-class 24 --fixed-class 33 --protected-mask app.map \
+      --lookup-table a_v.tbl --lookup-table kc_max.tbl --output-dir conservation
+
+Python callers can run a scenario with :func:`rubem.preprocessing.land_cover.project_land_cover`. Pass paths and numeric values directly. The return value is the path to the completed manifest. For example, to project one period with a basin-wide absolute tolerance:
+
+.. code-block:: python
+
+    from pathlib import Path
+
+    from rubem.preprocessing.land_cover import project_land_cover
+
+    manifest = project_land_cover(
+        clone=Path("clone.map"),
+        base_cover=Path("cover.map"),
+        projected_erosivity=Path("r_future.map"),
+        erodibility=Path("k.map"),
+        ls=Path("ls.map"),
+        samples=Path("historical.csv"),
+        absolute_tolerance=5,
+        lookup_tables=[Path("a_v.tbl"), Path("kc_max.tbl")],
+        output_dir=Path("absolute_5"),
+    )
+
+**Tolerance.** With support practice factor P = 1, the base cover factor is C = (1 − NDVI) / 2 and the base soil loss is W = R_base × K × LS × C. Choose exactly one tolerance. For example, ``--percent-change -20`` sets T = 0.8 × W separately for each cell. With ``--absolute-tolerance 5``, every cell receives the same T of 5 tonnes per hectare per year. In both cases CP = T / (R_projected × K × LS) and NDVI_CP = 1 − 2 × CP. The percentage mode requires valid base NDVI and nonnegative base erosivity. A base NDVI cell in the clone outside [−1, 1] stops the command before it writes anything, naming the raster and the number of such cells; the command does not rescale NDVI. The absolute mode needs only the projected R, K and LS rasters for this calculation. In both modes, missing or nonpositive denominator factors and CP outside [0, 1] yield a missing projected NDVI. A valid negative NDVI participates in classification.
+
+**Historical samples.** Provide a CSV with header ``class_id,ndvi`` and one observation per row, or repeat ``--history-ndvi`` and ``--history-cover`` once per historical period, in matching order. For example, pair two years with ``--history-ndvi ndvi_2020.map --history-cover cover_2020.map --history-ndvi ndvi_2021.map --history-cover cover_2021.map``. Scale NDVI to [−1, 1] before use. Use nonnegative Int32 class IDs from the land use lookup tables. CSV rows with invalid values are rejected. A historical NDVI cell in the clone outside [−1, 1] stops the command in the same way as a base NDVI cell. A historical raster cell contributes only when the clone, NDVI and cover all carry data and the cover is a valid class ID. Each eligible class receives a triangle with lower endpoint a = min − population standard deviation, peak b = mean and upper endpoint c = min(1, max + population standard deviation). A constant sample has unit membership at its peak.
+
+**Classification.** For each cell the method evaluates the triangular memberships μ and computes the weighted mean Σμ² / Σμ (equations 7, 10 and 11). Following the paper's worked example, it selects the class whose peak b is closest to this mean across all candidate classes, including those with zero membership at the projected NDVI. For NDVI = 0.65 and all 24 triangles in Table 1, the rounded vertices give 18 positive memberships and a weighted mean of about 0.805. The closest peak belongs to class 9 (forestry). Equal distances select the lowest class ID. A cell outside every triangle receives a missing class. Fixed classes are excluded from the candidate triangles and retain their original locations. If all historical observations belong to fixed classes, the triangle table is empty and only fixed or protected base cover can be assigned. Protected cells (1) also retain their base cover, including where projected NDVI is missing. Use 0 for unprotected cells. Missing protection information leaves the cover unknown unless the base class is fixed. At a gap in base cover, the projected class is unknown if fixed classes were requested or the cell is protected. Otherwise the NDVI classifier can still assign a class. These overrides affect only the land cover map.
+
+**Outputs.** The output directory contains the scalar :file:`ndvi_cp.map`, nominal :file:`projected_cover.map`, :file:`triangles.csv` with columns ``class_id,a,b,c``, and :file:`provenance.json` with input paths, tolerance, fixed classes, missing NDVI count and any projected class IDs missing from each supplied lookup table. Repeat ``--lookup-table`` for each land use table needed by the model. An uncovered ID generates a warning so the analyst can complete that table. The command writes :file:`manifest.csv` after all four outputs are complete.
+
+Méllo Júnior et al. (2023), `Projeção da cobertura do solo por meio da análise difusa do NDVI e da USLE <https://anais.abrhidro.org.br/job.php?Job=14898>`__, XXV Simpósio Brasileiro de Recursos Hídricos, paper XXV-SBRH0231, pp. 3–7.
 
 align
 -----
