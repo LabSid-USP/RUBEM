@@ -44,7 +44,11 @@ class PopulationCheckpoint:
                 raise ValueError(
                     "checkpoint belongs to a different calibration (provenance mismatch)"
                 )
+            if not isinstance(document["settings"], dict):
+                raise ValueError("invalid settings")
             formulation = document["settings"].get("formulation")
+            if formulation is not None and type(formulation) is not int:
+                raise ValueError("invalid model formulation")
             if formulation != FORMULATION:
                 found = f"model formulation {formulation}"
                 if formulation is None:

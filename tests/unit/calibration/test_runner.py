@@ -1198,6 +1198,41 @@ class TestResumeIntegrity:
         assert {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()} == before
         assert no_pool == []
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("settings", "formulation", "message"),
+        [
+            (None, None, "invalid settings"),
+            ([], None, "invalid settings"),
+            ({}, True, "invalid model formulation"),
+            ({}, 1.0, "invalid model formulation"),
+        ],
+        ids=["null", "list", "boolean", "float"],
+    )
+    def test_malformed_checkpoint_settings_are_refused_before_the_workers(
+        self, calibrated, tmp_path, no_pool, settings, formulation, message
+    ):
+        # JSON true and 1.0 compare equal to the integer version 1, and settings
+        # that are not an object have no keys to read: both are malformed.
+        data, result = calibrated
+        directory = tmp_path / "copy"
+        shutil.copytree(result.run_dir, directory)
+        population = directory / "population.json"
+        document = json.loads(population.read_text(encoding="utf-8"))
+        if settings is None or isinstance(settings, list):
+            document["settings"] = settings
+        else:
+            document["settings"]["formulation"] = formulation
+        population.write_text(json.dumps(document), encoding="utf-8")
+        before = {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+
+        with pytest.raises(CalibrationError, match="Cannot resume") as failure:
+            calibrate(data.config_file, data.observed, directory, data.settings(resume=True))
+
+        assert message in str(failure.value)
+        assert {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()} == before
+        assert no_pool == []
+
 
 class TestFailures:
     @pytest.mark.unit
