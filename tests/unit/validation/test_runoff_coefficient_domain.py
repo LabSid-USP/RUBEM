@@ -155,7 +155,7 @@ class TestCheckRunoffCoefficientDomain:
         assert "soil class 5" in problem.reason
         assert_quotes(problem.reason, b)
         assert_quotes(problem.reason, expected_threshold)
-        assert "PCRaster" in problem.reason
+        assert "slope in percent" in problem.reason
 
     @pytest.mark.unit
     def test_an_open_water_class_is_not_reported(self, tmp_path):

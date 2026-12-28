@@ -98,14 +98,13 @@ def _rational_method_coefficients(config, precipitation):
     rainy-days table for January as ``lookupscalar(rainydays, month)`` reads it.
     theta_PM is the tabulated wilting point Tw of the soil class, and S is the
     terrain slope raster the model builds in ``initial()``. S9 lists S as "terrain
-    slope in each cell (%)" while the model feeds ``pcr.slope(dem)``, a dimensionless
-    rise-over-run gradient, into S / (10 + S); this evaluation uses the slope as
-    ``pcr.slope(dem)`` returns it, the unit question is open.
+    slope in each cell (%)"; the synthetic grid is in metres (its coordinates cannot
+    be degrees), so S is ``100 * pcr.slope(dem)``.
     """
     landuse = _read_input(config, _series_path(config, "landuse", "cob", 1))
     assert np.unique(landuse).tolist() == [3], "step 1 must be the class the tables describe"
     pcr.setclone(config["RASTERS"]["clone"])
-    slope = pcr.pcr2numpy(pcr.slope(pcr.readmap(config["RASTERS"]["dem"])), np.nan).astype(
+    slope = 100 * pcr.pcr2numpy(pcr.slope(pcr.readmap(config["RASTERS"]["dem"])), np.nan).astype(
         np.float64
     )
     calibration = config["CALIBRATION"]

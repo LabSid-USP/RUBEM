@@ -74,6 +74,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .. import _deps
+from .._formulation import FORMULATION
 from .._paths import PathInput, as_path
 from ..configuration._ranges import variable_range
 from ..configuration.model_configuration_file_v1 import (
@@ -2413,7 +2414,9 @@ def _settings_document(
 ) -> dict[str, Any]:
     """Return the settings as JSON-able data, resolved the way the run used them.
 
-    The number of workers, the temporary directory and the bounds are the values
+    The model formulation is recorded with the search settings because scores of
+    two formulations cannot be compared. The number of workers, the temporary
+    directory and the bounds are the values
     the run actually used, not the ``None`` the caller may have left them at, so
     that the summary describes a calibration that can be repeated: the bounds are
     the effective ones, one entry per searched parameter, the ranges of the
@@ -2447,6 +2450,10 @@ def _settings_document(
         "stations": list(settings.stations) if settings.stations is not None else None,
         "allow_blocking_problems": settings.allow_blocking_problems,
         "allow_undefined_stations": settings.allow_undefined_stations,
+        # A setting, not only a field of the checkpoint: a version of RUBEM that
+        # predates it refuses a setting it does not know, so it cannot resume this
+        # search with other equations either.
+        "formulation": FORMULATION,
     }
 
 

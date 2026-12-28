@@ -52,10 +52,8 @@ class TestRunoffCoefPermeableAreas:
         code receives the wilting point as a moisture content in mm
         (TU_w = θ_PM dg Zr 10, the same volumetric conversion as S11) and
         converts it back, so the argument is built from θ_PM here and the
-        expectation uses θ_PM itself. S is passed as ``pcr.slope(dem)``
-        returns it (rise over run); the unit question is open, since S9 calls S
-        a percentage while the model feeds a dimensionless gradient, so both
-        magnitudes are exercised.
+        expectation uses θ_PM itself. S is in percent, as S9 prints it and
+        the model computes it (#413); small and large values are exercised.
         """
         # S9: C_per = w1 (0.02 / n) + w2 (θ_PM / (1 - θ_PM)) + w3 (S / (10 + S))
         expected = (

@@ -90,8 +90,7 @@ class Inputs:
     ndvi_max: np.ndarray  # NDVI_max (S19 through RS_max, S23)
     landuse: np.ndarray  # land use class raster (integer)
     soil: np.ndarray  # soil class raster (integer)
-    # S of S9: slope as pcr.slope(dem) returns it; the unit question is open,
-    # since S9 prints S as a percentage while pcr.slope returns a rise over run.
+    # S of S9: terrain slope in percent, as S9 prints it (#413).
     slope: np.ndarray
     ldd: np.ndarray  # local drain direction codes of ``pcr.lddcreate`` (uint8)
     rainy_days: float  # d_P (S16) and the denominator of P_MD (S5)
