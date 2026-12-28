@@ -876,6 +876,19 @@ class TestMinimumRootDepth:
         assert Path(problems[0].file) == Path(table)
 
 
+def _modflow_problems(problems):
+    """The problems other than the report of the DEM unit, which every synthetic grid carries.
+
+    The synthetic maps have no coordinate reference system, so the horizontal
+    unit of the DEM is always reported (see :mod:`rubem.validation.dem_units`).
+    """
+    return [
+        p
+        for p in problems
+        if p.description != "Horizontal unit of the DEM identified for the slope."
+    ]
+
+
 class TestModelConfiguration:
     @pytest.fixture(name="plain")
     def plain_fixture(self, tmp_path):
@@ -893,7 +906,7 @@ class TestModelConfiguration:
     ):
         """The problems of a configuration without the section are the ones of main."""
         baseline = [
-            ModelConfiguration(source, validate_input=validate_input).problems
+            _modflow_problems(ModelConfiguration(source, validate_input=validate_input).problems)
             for source in self.formats(plain)
         ]
 
@@ -903,7 +916,7 @@ class TestModelConfiguration:
         monkeypatch.setattr("rubem.configuration.model_configuration.check_modflow_inputs", refuse)
         for source, expected in zip(self.formats(plain), baseline, strict=True):
             loaded = ModelConfiguration(source, validate_input=validate_input)
-            assert loaded.problems == expected
+            assert _modflow_problems(loaded.problems) == expected
         assert baseline == [[], []]
 
     @pytest.mark.unit
@@ -917,12 +930,14 @@ class TestModelConfiguration:
         monkeypatch.setattr("rubem.configuration.model_configuration.check_modflow_inputs", refuse)
         for source in self.formats(config):
             loaded = ModelConfiguration(source)
-            assert [p.description for p in loaded.problems] == ["MODFLOW section is ignored."]
+            assert [p.description for p in _modflow_problems(loaded.problems)] == [
+                "MODFLOW section is ignored."
+            ]
 
     @pytest.mark.unit
     def test_valid_inputs_load_without_problems(self, config):
         for source in self.formats(config):
-            assert ModelConfiguration(source).problems == []
+            assert _modflow_problems(ModelConfiguration(source).problems) == []
 
     @pytest.mark.unit
     @pytest.mark.parametrize("validate_input", [True, False])
